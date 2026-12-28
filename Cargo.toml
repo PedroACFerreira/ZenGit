@@ -1,0 +1,31 @@
+[package]
+name = "zengit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Pedro Ferreira"]
+description = "A drop-in git that remembers your repo's history. Millisecond git log -S and -G, with output identical to stock git."
+repository = "https://github.com/PedroACFerreira/ZenGit"
+documentation = "https://github.com/PedroACFerreira/ZenGit#readme"
+readme = "README.md"
+license = "MIT OR Unlicense"
+keywords = ["git", "pickaxe", "bloom-filter", "cli", "ai-agents"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "zgit"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memmap2 = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

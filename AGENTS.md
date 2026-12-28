@@ -1,0 +1,20 @@
+# ZenGit (`zgit`) Repository Guide
+
+`ZenGit` is a lean Rust (`src/`, 3 direct crate dependencies, stripped LTO `gnu` and static `musl` targets) drop-in `git` accelerator and headless coding-agent supervisor.
+
+## Architecture Map
+
+- `src/main.rs`: Minimal top-level entrypoint, self-shim loop guard invocation, route dispatch (`DirectExec`, `ZgitMeta`, `GuardedReadOnly`, `AcceleratedLog`), and opt-in telemetry recording.
+- `src/sys.rs` & `src/auth.rs`: Cross-platform OS/filesystem primitives (`O_NOFOLLOW | O_NONBLOCK`, `0700`/`0600` private cache files, setuid/setgid guard, endian readers) and keyed cryptographic cache authentication (8-lane NH-SipHash-2-4, SipHash-2-4, FNV-1a, OS CSPRNG `zgit.key`).
+- `src/wrapper.rs` & `src/cli.rs`: `16 MiB` `.rodata` self-marker (`ZGIT_SELF_9F4A2C`) + PID-chain loop breaker, strict allowlist parser for `git` global flags and history/interrogator subcommands, relative/absolute date parsers, singleflight storm classification, and unified `.git/config` + `[include]` + global/worktree `ConfigFacts` INI validator.
+- `src/odb.rs` & `src/needle.rs`: Zero-copy mmap Git packfile (`.idx` v1/v2 + `.pack`), 5-hop `alternates`, split `CommitGraph` (`CGPH` + `BDAT` + `EDGE`), `MultiPackIdx` (`MIDX` v1/v2), loose object reader, and multi-domain literal / POSIX BRE / POSIX ERE / PCRE2 (`-P`) CNF gram compilers (`src/regex_valid.rs` provides portable POSIX BRE/ERE syntax validation).
+- `src/index/`: External `ZGITIDX1` (`v35`) 7-domain tagged Bloom + `16 B/commit` DAG index split into cohesive submodules: `mod.rs` (constants & format layout), `probe.rs` (idle-priority background auto-warmer & zero-hit setup memoization), `cache.rs` (`512 MiB` LRU cache budget & `.zgmeta` sidecars), `refs.rs` (loose, `packed-refs`, and Git 2.45+ `reftable` resolution), `repo.rs` (worktree, `.git/shallow`, and dircache `.gitattributes` stamps), `mapped.rs` (lazy `4 KiB` per-page NH-SipHash verification & `QueryPolicy`), `reach.rs` (pending `<= 64`-commit tip window & `.zgwalk` linked-worktree reuse), `walk.rs` (`FilterSpec` DAG range/date walks & bottom-up Merkle `TREESAME` simplification), `extract.rs` (tree diffing, edit-junction extraction, & structural-first saturation caps), and `build.rs` (streaming parallel `.zgidx` builder & header-only `gc` refresh).
+- `src/plumbing/`, `src/log_engine.rs`, & `src/render.rs`: Pure-Rust ODB shortcuts (`plumbing/odb_fast.rs`: `rev-parse`, `cat-file`, `show`, `ls-tree`, `symbolic-ref`, `branch --show-current`), index-pruned shortcuts (`plumbing/pruned.rs`: `merge-base`, `tag/branch --contains`, `for-each-ref`, `blame`, `last-modified`, `diff -S/-G`, historical `grep`), accelerated `log`/`rev-list`/`shortlog` orchestrator (`log_engine.rs`), and bounded-backpressure streaming verifier/renderer (`render.rs`).
+- `src/guard.rs`, `src/companions.rs`, `src/stats.rs`, & `src/tools.rs`: Direct `execvp` TTY handoff, `pidfd` / `SIGCHLD` / `kqueue` headless orphan reaper, 1,024-slot `ZGITFLT8` linearizable singleflight, optional `ZenFind` (`zf`) / `ZenGrep` (`zrg`) companion bridges, allowlist-redacted local `stats.bin` telemetry, and `--doctor` / `--verify` / `--rebuild-index` / `--bench` / `--cache` / `--audit-agents`.
+- `tests/`: `tests/cross_platform_parity.rs` (Linux/macOS/Windows end-to-end suite) and `tests/differential_parity.rs` + `tests/parity/{harness,core_and_fuzz,cache_pty_and_shims,treesame_ranges_and_regex,filters_worktrees_and_plumbing,odb_submodules_and_resilience,companions}.rs` (42 differential parity & adversarial suites).
+
+## Invariants
+
+1. Never write anything inside `.git/` or `/tmp`.
+2. Any uncertain flag, config (`diff.external`, `log.follow`, promisor partial clones, unknown `extensions.*`, `extensions.objectFormat = sha256`, custom walk-dependent pretty formats), foreign-owned repo (`safe.directory`), or corrupt cache must degrade gracefully to stock `git` with identical exit status, `stdout`, and `stderr`.
+3. Run `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `CARGO_BIN_EXE_zgit="$PWD/target/release/zgit" cargo test --locked` after every change.

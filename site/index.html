@@ -1,0 +1,1245 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZenGit (zgit) | A drop-in git that remembers your repo's history</title>
+  <meta name="description" content="A drop-in git that remembers your repo's history. Millisecond git log -S and -G (up to 177x faster) with output identical to stock git, zero writes inside .git/, and headless coding-agent supervision.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ZenGit (zgit) | A drop-in git that remembers your repo's history">
+  <meta property="og:description" content="7.8 ms vs 642.6 ms searching 25,131 commits with git log -S. Zero writes inside .git/, identical output byte for byte.">
+  <meta property="og:url" content="https://pedroacferreira.github.io/ZenGit/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/assets/brand/social-card-dark.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ZenGit (zgit) | Drop-in git that remembers your history">
+  <meta name="twitter:description" content="7.8 ms vs 642.6 ms searching 25,131 commits with git log -S. Zero writes inside .git/, identical output byte for byte.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/assets/brand/social-card-dark.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23141615'/%3E%3Cpath fill='%23F5F4EE' d='M5 6H27V10L12.5 22H27V26H5V22L19.5 10H5Z'/%3E%3Ccircle cx='24.5' cy='16' r='2.8' fill='%23B8F23A'/%3E%3C/svg%3E">
+  <style>
+    :root, [data-theme="light"] {
+      --bg: #F5F4EE;
+      --surface: #ECEAE1;
+      --panel: #FAF9F5;
+      --ink: #141615;
+      --muted: #565E66;
+      --rule: #D8D5CA;
+      --cell-off: #E0DDD2;
+      --cell-scan: #C9C5B8;
+      --accent: #1E6B24;
+      --accent-soft: rgba(30, 107, 36, 0.12);
+      --accent-ink: #FFFFFF;
+      --bar-stock: #9AA2AD;
+      --warn-bg: #EFECE2;
+    }
+    [data-theme="dark"] {
+      --bg: #111214;
+      --surface: #171A1E;
+      --panel: #1D2127;
+      --ink: #E6EDF3;
+      --muted: #9198A1;
+      --rule: #282D34;
+      --cell-off: #22262C;
+      --cell-scan: #323842;
+      --accent: #B8F23A;
+      --accent-soft: rgba(184, 242, 58, 0.13);
+      --accent-ink: #111214;
+      --bar-stock: #4B535E;
+      --warn-bg: #16191D;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Adwaita Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      overflow-x: hidden;
+    }
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+    a:hover { color: var(--accent); }
+
+    .wrap {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Top bar */
+    header {
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+    .brand svg { width: 28px; height: 28px; flex-shrink: 0; }
+    .brand-tag {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 2px 7px;
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 0.9rem;
+    }
+    .nav-links a { text-decoration: none; color: var(--muted); font-weight: 500; }
+    .nav-links a:hover { color: var(--ink); }
+    .theme-btn {
+      min-height: 36px;
+      padding: 0 12px;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--accent); }
+
+    /* Hero */
+    .hero {
+      padding: 40px 0 44px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 32px;
+      align-items: start;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 14px;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+    .eyebrow-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    h1 {
+      font-size: clamp(2.15rem, 4vw, 3.25rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      font-weight: 750;
+      margin-bottom: 16px;
+    }
+    h1 span { color: var(--muted); display: block; }
+    .lede {
+      font-size: 1.05rem;
+      color: var(--muted);
+      max-width: 56ch;
+      margin-bottom: 22px;
+    }
+    .lede strong { color: var(--ink); font-weight: 600; }
+
+    /* Install box */
+    .install-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 22px;
+    }
+    .install-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      min-height: 32px;
+      padding: 4px 10px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--muted);
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .hero-grid > *, .bench-layout > *, .guard-grid > *, .arch-grid > *, .kpi-row > *, .sim-stats > *, .pipe-flow > * {
+      min-width: 0;
+    }
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+    .cmd-text {
+      font-size: 0.82rem;
+      overflow-x: auto;
+      white-space: nowrap;
+      color: var(--ink);
+      min-width: 0;
+      flex: 1;
+    }
+    .copy-btn {
+      min-height: 32px;
+      padding: 0 11px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink);
+      border-radius: 5px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .install-note {
+      margin-top: 8px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    /* Hero KPI strip */
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .kpi-val {
+      font-size: 1.45rem;
+      font-weight: 800;
+      color: var(--accent);
+      line-height: 1.15;
+    }
+    .kpi-lbl {
+      font-size: 0.84rem;
+      font-weight: 650;
+      margin-top: 3px;
+    }
+    .kpi-sub {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    /* Interactive Bloom Commit Matrix */
+    .sim-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .sim-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .sim-title {
+      font-size: 0.86rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 0.73rem;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .preset-btn {
+      min-height: 30px;
+      padding: 3px 9px;
+      font-size: 0.75rem;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .preset-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      font-weight: 700;
+    }
+    .sim-input-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .flag-select {
+      min-height: 36px;
+      padding: 0 8px;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    .needle-input {
+      flex: 1;
+      min-height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      border-radius: 6px;
+      font-size: 0.84rem;
+    }
+    .grams-box {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      min-height: 28px;
+      margin-bottom: 10px;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .gram-chip {
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      color: var(--ink);
+      font-size: 0.74rem;
+    }
+    .commit-grid {
+      display: grid;
+      grid-template-columns: repeat(32, 1fr);
+      gap: 3px;
+      padding: 10px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      margin-bottom: 10px;
+    }
+    .c-cell {
+      aspect-ratio: 1;
+      border-radius: 2px;
+      background: var(--cell-off);
+      transition: background-color 120ms ease, transform 120ms ease;
+    }
+    .c-cell.hit {
+      background: var(--accent);
+      transform: scale(1.18);
+    }
+    .c-cell.passthrough {
+      background: var(--cell-scan);
+    }
+    .sim-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      font-size: 0.78rem;
+    }
+    .sim-stat {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    .sim-stat-k { color: var(--muted); font-size: 0.71rem; }
+    .sim-stat-v { font-weight: 700; margin-top: 2px; }
+
+    /* Generic sections */
+    section.block {
+      padding: 40px 0;
+      border-bottom: 1px solid var(--rule);
+    }
+    .sec-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    h2 {
+      font-size: clamp(1.45rem, 2.4vw, 1.9rem);
+      letter-spacing: -0.025em;
+      line-height: 1.18;
+    }
+    .sec-sub {
+      color: var(--muted);
+      font-size: 0.95rem;
+      max-width: 64ch;
+      margin-top: 4px;
+    }
+
+    /* Benchmarks + Honest Limits two-column */
+    .bench-layout {
+      display: grid;
+      grid-template-columns: 1.25fr 0.75fr;
+      gap: 24px;
+      align-items: start;
+    }
+    .bench-card, .honest-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .bench-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin-top: 12px;
+    }
+    .b-item {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      padding: 12px 14px;
+    }
+    .b-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .b-cmd { font-size: 0.83rem; font-weight: 650; }
+    .b-gain { font-size: 0.85rem; font-weight: 800; color: var(--accent); white-space: nowrap; }
+    .b-bar-line {
+      display: grid;
+      grid-template-columns: 58px 1fr 148px;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.76rem;
+      margin-top: 5px;
+    }
+    .b-track {
+      height: 12px;
+      background: var(--surface);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .b-fill-zgit { height: 100%; background: var(--accent); border-radius: 3px; min-width: 4px; }
+    .b-fill-git { height: 100%; background: var(--bar-stock); border-radius: 3px; }
+    .b-metric { text-align: right; color: var(--muted); }
+    .b-metric strong { color: var(--ink); }
+
+    .honest-card h3 {
+      font-size: 1.05rem;
+      margin-bottom: 10px;
+    }
+    .honest-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      font-size: 0.86rem;
+    }
+    .honest-list li {
+      padding-top: 10px;
+      border-top: 1px solid var(--rule);
+      color: var(--muted);
+    }
+    .honest-list li:first-child { border-top: none; padding-top: 0; }
+    .honest-list strong { color: var(--ink); display: block; margin-bottom: 2px; }
+
+    /* Agent Guard interactive 3-lane explorer */
+    .guard-grid {
+      display: grid;
+      grid-template-columns: 0.9fr 1.1fr;
+      gap: 24px;
+      align-items: stretch;
+    }
+    .mode-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mode-card {
+      text-align: left;
+      padding: 14px 16px;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .mode-card.active {
+      border-color: var(--accent);
+      background: var(--panel);
+    }
+    .mode-kicker {
+      font-size: 0.73rem;
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .mode-name {
+      font-size: 0.98rem;
+      font-weight: 700;
+      margin: 3px 0;
+    }
+    .mode-desc {
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+    .diagram-stage {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .pipe-flow {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .pipe-node {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      padding: 12px;
+    }
+    .pipe-node.highlight {
+      border-color: var(--accent);
+    }
+    .pipe-step {
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .pipe-label {
+      font-size: 0.88rem;
+      font-weight: 700;
+      margin: 4px 0;
+    }
+    .pipe-detail {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .term-box {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      padding: 12px 14px;
+      font-size: 0.79rem;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .term-acc { color: var(--accent); font-weight: 700; }
+
+    /* Architecture module strip */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .arch-item {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .arch-file {
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .arch-title {
+      font-size: 0.9rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .arch-body {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    footer {
+      padding: 26px 0 34px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .foot-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .foot-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    @media (max-width: 960px) {
+      .hero-grid, .bench-layout, .guard-grid {
+        grid-template-columns: 1fr;
+      }
+      .arch-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+      .nav-links a.hide-sm { display: none; }
+      .hero { padding: 20px 0 24px; }
+      section.block { padding: 22px 0; }
+      .sec-head { margin-bottom: 14px; gap: 10px; }
+      .kpi-row, .sim-stats, .pipe-flow, .arch-grid {
+        grid-template-columns: 1fr;
+      }
+      .commit-grid {
+        grid-template-columns: repeat(16, 1fr);
+      }
+      .b-top {
+        flex-direction: column;
+        gap: 4px;
+      }
+      .b-cmd {
+        word-break: break-word;
+      }
+      .b-bar-line {
+        grid-template-columns: 46px 1fr 112px;
+        gap: 6px;
+      }
+      .term-box {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .tab-btn, .preset-btn, .copy-btn, .theme-btn {
+        min-height: 40px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#top">
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <path fill="currentColor" d="M2 2 L30 2 L30 6 L10 26 L30 26 L30 30 L2 30 L2 26 L22 6 L2 6 Z"/>
+          <rect x="2" y="11" width="7.5" height="4" fill="currentColor"/>
+          <circle cx="9.5" cy="13" r="3" fill="currentColor"/>
+          <rect x="22.5" y="17" width="7.5" height="4" fill="var(--accent)"/>
+          <circle cx="22.5" cy="19" r="3" fill="var(--accent)"/>
+        </svg>
+        <span>ZenGit</span>
+        <span class="brand-tag mono">v0.1.0</span>
+      </a>
+      <div class="nav-links">
+        <a class="hide-sm" href="#benchmarks">Benchmarks</a>
+        <a class="hide-sm" href="#agents">Agent Guard</a>
+        <a class="hide-sm" href="#architecture">Architecture</a>
+        <a href="https://github.com/PedroACFerreira/ZenGit">GitHub</a>
+        <button class="theme-btn" id="themeToggle" type="button" aria-label="Switch color theme">Dark theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span>~1.7 MiB Rust binary | Zero writes inside .git/</span>
+          </div>
+          <h1>
+            Drop-in git that
+            <span>remembers your history.</span>
+          </h1>
+          <p class="lede">
+            <strong>zgit</strong> accelerates <code>git log -S</code>, <code>git log -G</code>, <code>--grep</code>, and read-only plumbing through an external 7-domain Bloom + DAG index, while supervising headless coding-agent pipes so orphaned processes and statusline diff storms never wedge your machine. Every commit write, merge, and rebase hands straight off to stock <code>git</code>.
+          </p>
+
+          <div class="install-card">
+            <div class="install-tabs" role="tablist" aria-label="Install method">
+              <button class="tab-btn active" type="button" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --auto" data-note="Installs zgit to ~/.local/bin and atomically links ~/.local/bin/git -> zgit (reversible with --uninstall).">Auto-wire (shells + agents)</button>
+              <button class="tab-btn" type="button" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash" data-note="Installs ~/.local/bin/zgit side-by-side without touching your system git binary.">Side-by-side</button>
+              <button class="tab-btn" type="button" data-cmd="irm https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.ps1 | iex" data-note="Installs zgit.exe on Windows (x86_64 and ARM64) into %USERPROFILE%\.local\bin and updates user PATH.">Windows (PowerShell)</button>
+              <button class="tab-btn" type="button" data-cmd="cargo install --locked --git https://github.com/PedroACFerreira/ZenGit zengit" data-note="Builds from source with Rust 1.89+ (3 direct crates, pure-Rust zlib-rs, zero C build dependencies).">Cargo</button>
+              <button class="tab-btn" type="button" data-cmd="nix profile install github:PedroACFerreira/ZenGit" data-note="Reproducible flake build for Linux and macOS.">Nix</button>
+              <button class="tab-btn" type="button" data-cmd="brew tap pedroacferreira/zengit https://github.com/PedroACFerreira/ZenGit && brew install --HEAD pedroacferreira/zengit/zengit" data-note="Builds and installs zgit via Homebrew on macOS and Linux.">Homebrew</button>
+            </div>
+            <div class="cmd-row">
+              <code class="cmd-text" id="installCmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --auto</code>
+              <button class="copy-btn" id="copyBtn" type="button">Copy</button>
+            </div>
+            <div class="install-note" id="installNote">Installs zgit to ~/.local/bin and atomically links ~/.local/bin/git -&gt; zgit (reversible with --uninstall).</div>
+          </div>
+
+          <div class="kpi-row">
+            <div class="kpi">
+              <div class="kpi-val mono">Up to 177x</div>
+              <div class="kpi-lbl">Faster git log -S</div>
+              <div class="kpi-sub mono">3.7 ms vs 658.7 ms (25k commits)</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-val mono">Up to 29x</div>
+              <div class="kpi-lbl">Faster git log -G</div>
+              <div class="kpi-sub mono">31.1 ms vs 907.0 ms regex</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-val mono">Up to 21x</div>
+              <div class="kpi-lbl">Less peak memory</div>
+              <div class="kpi-sub mono">6.5 MiB vs 137.2 MiB RSS</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive 4-Gram Bloom Commit Filter Visualizer -->
+        <div class="sim-card" aria-label="Interactive 4-gram Bloom history filter">
+          <div class="sim-head">
+            <div class="sim-title">
+              <span>Interactive ZGITIDX1 4-Gram Commit Filter</span>
+            </div>
+            <span class="badge mono" id="simRouteBadge">AcceleratedLog</span>
+          </div>
+
+          <div class="preset-row">
+            <button class="preset-btn mono active" type="button" data-flag="-S" data-q="sym_0350_005">-S sym_0350_005</button>
+            <button class="preset-btn mono" type="button" data-flag="-S" data-q="zzz_missing_404">-S zzz_missing_404</button>
+            <button class="preset-btn mono" type="button" data-flag="-G" data-q="sym_035[0-3]_005">-G 'sym_035[0-3]_005'</button>
+            <button class="preset-btn mono" type="button" data-flag="-S" data-q="WalkParallel">-S WalkParallel</button>
+            <button class="preset-btn mono" type="button" data-flag="-S" data-q="x">-S x (1B fallback)</button>
+          </div>
+
+          <div class="sim-input-row">
+            <select class="flag-select mono" id="flagSelect" aria-label="Pickaxe flag">
+              <option value="-S">git log -S</option>
+              <option value="-G">git log -G</option>
+            </select>
+            <input class="needle-input mono" id="needleInput" type="text" value="sym_0350_005" spellcheck="false" aria-label="Search symbol or regex">
+          </div>
+
+          <div class="grams-box" id="gramsBox"></div>
+
+          <div class="commit-grid" id="commitGrid" role="img" aria-label="128 commit blocks representing 25,131 commits"></div>
+
+          <div class="sim-stats">
+            <div class="sim-stat">
+              <div class="sim-stat-k">Commits pruned</div>
+              <div class="sim-stat-v mono" id="statPruned">25,130 / 25,131</div>
+            </div>
+            <div class="sim-stat">
+              <div class="sim-stat-k">Passed to stock git</div>
+              <div class="sim-stat-v mono" id="statSurvived">1 OID (--no-walk)</div>
+            </div>
+            <div class="sim-stat">
+              <div class="sim-stat-k" id="statTimeLabel">Measured latency</div>
+              <div class="sim-stat-v mono" id="statTime">7.8 ms vs 642.6 ms</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="benchmarks">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2>Measured speed and memory across 25k-commit and production repositories</h2>
+            <p class="sec-sub">AMD Ryzen 9 9950X3D, Fedora Linux x86_64, 20-run hyperfine mean against stock git 2.56.1. Every output verified byte-for-byte via <code>zgit --verify</code>.</p>
+          </div>
+          <div class="install-tabs" id="benchTabs" role="tablist" aria-label="Benchmark dataset">
+            <button class="tab-btn active" type="button" data-suite="scale25k">25,131-commit repo</button>
+            <button class="tab-btn" type="button" data-suite="zengrep">ZenGrep Rust repo (2,395 commits)</button>
+            <button class="tab-btn" type="button" data-suite="patches">Parallel -p patches (6,076 commits)</button>
+          </div>
+        </div>
+
+        <div class="bench-layout">
+          <div class="bench-card">
+            <div class="sim-head">
+              <span class="sim-title" id="suiteTitle">25,131-commit repository (2.64 MiB ZGITIDX1 cache)</span>
+              <span class="badge mono" id="suiteCold">Cold build: 257.5 ms @ 85.4 MiB RSS</span>
+            </div>
+            <div class="bench-rows" id="benchRows"></div>
+          </div>
+
+          <aside class="honest-card" aria-label="When zgit will not help">
+            <h3>When zgit won't help</h3>
+            <ul class="honest-list">
+              <li>
+                <strong>1-byte needles or unconstrained regexes</strong>
+                Single-line <code>-S</code> indexes down to 2-byte and 3-byte needles; 1-byte <code>-S x</code> or unconstrained <code>-G '.*'</code> skip the index cleanly and run stock <code>git</code>.
+              </li>
+              <li>
+                <strong>Ubiquitous tokens matching most commits</strong>
+                When 70% of history genuinely touched a token, stock <code>git</code> still formats all matching commits, yielding 1.5x to 4.8x rather than 80x+.
+              </li>
+              <li>
+                <strong>Large packfile -p RSS</strong>
+                When rendering full <code>-p</code> patches on a 25k-commit packfile, child <code>git</code> processes <code>mmap</code> that packfile (~138 to 148 MiB shared read-only pages) while <code>zgit</code> caps concurrency at 8 workers.
+              </li>
+              <li>
+                <strong>Custom diff drivers &amp; SHA-256 repos</strong>
+                Repositories with <code>diff.external</code>, <code>log.follow</code>, promisor partial clones, or <code>objectFormat = sha256</code> automatically route straight to stock <code>git</code>.
+              </li>
+            </ul>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="agents">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2>Headless supervision for autonomous coding agents</h2>
+            <p class="sec-sub">Claude Code, Codex, Cursor, Grok CLI, and OpenCode spawn thousands of background <code>git</code> processes over pipes. Click each scenario to inspect how <code>zgit</code> handles it.</p>
+          </div>
+        </div>
+
+        <div class="guard-grid">
+          <div class="mode-stack" role="tablist" aria-label="Supervision scenarios">
+            <button class="mode-card active" type="button" data-mode="orphan">
+              <div class="mode-kicker mono">01  Non-TTY Pipe Guard</div>
+              <div class="mode-name">Timed-out agent leaves an orphaned git log -p</div>
+              <div class="mode-desc">Detects parent death (/proc/&lt;ppid&gt;/cmdline or PID 1 adoption) plus stalled pipe progress and reaps wedged children cleanly.</div>
+            </button>
+            <button class="mode-card" type="button" data-mode="storm">
+              <div class="mode-kicker mono">02  ZGITFLT8 Singleflight</div>
+              <div class="mode-name">16 concurrent empty-tree git diff --numstat calls</div>
+              <div class="mode-desc">Linearizable start-after-arrival coalescing shares one live git run across simultaneous statusline and hook invocations.</div>
+            </button>
+            <button class="mode-card" type="button" data-mode="mutation">
+              <div class="mode-kicker mono">03  Zero-Risk Write &amp; TTY Handoff</div>
+              <div class="mode-name">git commit, rebase, push, or interactive less pager</div>
+              <div class="mode-desc">Mutating commands and non-indexed interactive sessions immediately execvp into stock git with zero resident wrapper process.</div>
+            </button>
+          </div>
+
+          <div class="diagram-stage">
+            <div class="pipe-flow" id="pipeFlow"></div>
+            <pre class="term-box mono" id="guardTerm"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="architecture">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2>Lean inside and out: 27 focused Rust modules, 3 direct crates</h2>
+            <p class="sec-sub">Only <code>flate2</code> (pure-Rust <code>zlib-rs</code>), <code>memmap2</code>, and <code>libc</code> on Unix. No async runtime, no SQLite, no daemon, and zero network calls.</p>
+          </div>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-item">
+            <div class="arch-file mono">src/odb.rs + plumbing/</div>
+            <div class="arch-title">Zero-copy Git ODB reader</div>
+            <div class="arch-body">Reads packfiles (.idx v1 &amp; v2 + .pack), split commit-graph chains (with BASE &amp; SHA-1 trailer checks), MIDX v1 &amp; Git 2.56 MIDX v2, and direct ODB plumbing shortcuts.</div>
+          </div>
+          <div class="arch-item">
+            <div class="arch-file mono">src/index/ + needle.rs</div>
+            <div class="arch-title">Authenticated ZGITIDX1 cache</div>
+            <div class="arch-body">7-domain 2/3/4-gram Bloom + TREESAME DAG path graph in ~/.cache/zgit/v1 (0600), authenticated via lazy per-4 KiB page 8-lane NH-SipHash-2-4 over zgit.key.</div>
+          </div>
+          <div class="arch-item">
+            <div class="arch-file mono">src/log_engine.rs + render.rs</div>
+            <div class="arch-title">Strict exactness &amp; streaming</div>
+            <div class="arch-body">16 MiB .rodata loop marker, unified global/worktree ConfigFacts INI validator, bounded-backpressure -p streamer, and multi-locale rename-warning dedup.</div>
+          </div>
+          <div class="arch-item">
+            <div class="arch-file mono">src/guard.rs + tools.rs</div>
+            <div class="arch-title">Orphan, TTY &amp; audit tools</div>
+            <div class="arch-body">pidfd / SIGCHLD self-pipe / kqueue headless orphan reaper, direct TTY execvp, 1,024-slot ZGITFLT8 singleflight, plus built-in --doctor, --verify, --bench, and --audit-agents.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-row">
+      <div>ZenGit (<code>zgit</code>) is dual-licensed under the MIT License or The Unlicense.</div>
+      <div class="foot-links">
+        <a href="https://github.com/PedroACFerreira/ZenGit">GitHub Repository</a>
+        <a href="https://github.com/PedroACFerreira/ZenGit/blob/main/docs/BENCHMARKS.md">Benchmarks</a>
+        <a href="https://github.com/PedroACFerreira/ZenGit/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+        <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a>
+        <a href="https://github.com/PedroACFerreira/ZenFind">ZenFind (zf)</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("themeToggle");
+      function syncThemeBtn() {
+        const dark = root.getAttribute("data-theme") === "dark";
+        themeBtn.textContent = dark ? "Light theme" : "Dark theme";
+      }
+      try {
+        const saved = localStorage.getItem("zengit-theme");
+        if (saved === "dark" || saved === "light") root.setAttribute("data-theme", saved);
+      } catch (_) {}
+      syncThemeBtn();
+      themeBtn.addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        try { localStorage.setItem("zengit-theme", next); } catch (_) {}
+        syncThemeBtn();
+      });
+
+      // Install tabs & copy
+      const cmdEl = document.getElementById("installCmd");
+      const noteEl = document.getElementById("installNote");
+      const copyBtn = document.getElementById("copyBtn");
+      document.querySelectorAll(".install-card .tab-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll(".install-card .tab-btn").forEach(function (b) { b.classList.remove("active"); });
+          btn.classList.add("active");
+          cmdEl.textContent = btn.getAttribute("data-cmd");
+          noteEl.textContent = btn.getAttribute("data-note");
+        });
+      });
+      copyBtn.addEventListener("click", function () {
+        const txt = cmdEl.textContent || "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(function () {
+            copyBtn.textContent = "Copied";
+            setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
+          });
+        }
+      });
+
+      // Commit Bloom Matrix (128 cells = 25,131 commits, ~196 commits/cell)
+      const gridEl = document.getElementById("commitGrid");
+      const gramsEl = document.getElementById("gramsBox");
+      const flagEl = document.getElementById("flagSelect");
+      const inputEl = document.getElementById("needleInput");
+      const badgeEl = document.getElementById("simRouteBadge");
+      const prunedEl = document.getElementById("statPruned");
+      const survEl = document.getElementById("statSurvived");
+      const timeLabelEl = document.getElementById("statTimeLabel");
+      const timeEl = document.getElementById("statTime");
+
+      const CELLS = 128;
+      const TOTAL_COMMITS = 25131;
+      const cellNodes = [];
+      for (let i = 0; i < CELLS; i++) {
+        const d = document.createElement("div");
+        d.className = "c-cell";
+        gridEl.appendChild(d);
+        cellNodes.push(d);
+      }
+
+      const PRESET_METRICS = {
+        "-S:sym_0350_005": { total: 25131, hits: [94], surv: 1, time: "7.8 ms vs 642.6 ms (82x)" },
+        "-S:zzz_missing_404": { total: 25131, hits: [], surv: 0, time: "3.7 ms vs 658.7 ms (177x)" },
+        "-G:sym_035[0-3]_005": { total: 25131, hits: [21, 58, 94, 113], surv: 4, time: "31.1 ms vs 907.0 ms (29x)" },
+        "-S:WalkParallel": { total: 2395, hits: [12, 37, 64, 83, 102, 118, 124], surv: 7, time: "62.0 ms vs 160.7 ms (ZenGrep)" }
+      };
+
+      function extractGrams(flag, raw) {
+        let cleaned = raw;
+        if (flag === "-G") {
+          cleaned = raw.replace(/\[[^\]]+\]/g, "#").replace(/[.*+?^${}()|\\]/g, "#");
+        }
+        const grams = [];
+        const parts = flag === "-G" ? cleaned.split("#") : [cleaned];
+        parts.forEach(function (seg) {
+          if (seg.length >= 4) {
+            for (let i = 0; i + 4 <= seg.length && grams.length < 7; i++) {
+              const g = seg.slice(i, i + 4);
+              if (grams.indexOf(g) === -1) grams.push(g);
+            }
+          } else if (flag === "-S" && (seg.length === 2 || seg.length === 3)) {
+            grams.push(seg);
+          }
+        });
+        return grams;
+      }
+
+      function hashStr(s) {
+        let h = 2166136261;
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return h >>> 0;
+      }
+
+      function updateSimulation() {
+        const flag = flagEl.value;
+        const q = inputEl.value.trim();
+        const grams = extractGrams(flag, q);
+        gramsEl.innerHTML = "";
+
+        if (grams.length === 0) {
+          badgeEl.textContent = "GuardedReadOnly";
+          const msg = document.createElement("span");
+          msg.textContent = "1-byte needle or unconstrained regex: skips Bloom index cleanly and streams stock git.";
+          gramsEl.appendChild(msg);
+          cellNodes.forEach(function (c) { c.className = "c-cell passthrough"; });
+          prunedEl.textContent = "0 (stock git walk)";
+          survEl.textContent = "Direct stream";
+          timeLabelEl.textContent = "Fallback behavior";
+          timeEl.textContent = "Stock git speed";
+          return;
+        }
+
+        badgeEl.textContent = "AcceleratedLog";
+        const lbl = document.createElement("span");
+        lbl.textContent = "4-gram CNF:";
+        gramsEl.appendChild(lbl);
+        grams.forEach(function (g) {
+          const chip = document.createElement("code");
+          chip.className = "gram-chip";
+          chip.textContent = g;
+          gramsEl.appendChild(chip);
+        });
+
+        const key = flag + ":" + q;
+        let hitCells = [];
+        let survCount = 0;
+        let totalCommits = TOTAL_COMMITS;
+        let timing = "";
+        if (PRESET_METRICS[key]) {
+          hitCells = PRESET_METRICS[key].hits;
+          survCount = PRESET_METRICS[key].surv;
+          totalCommits = PRESET_METRICS[key].total;
+          timing = PRESET_METRICS[key].time;
+          timeLabelEl.textContent = "Measured latency";
+        } else {
+          const h = hashStr(key);
+          survCount = q.toLowerCase().indexOf("missing") !== -1 || q.indexOf("404") !== -1 ? 0 : ((h % 4) + 1);
+          for (let k = 0; k < survCount; k++) {
+            hitCells.push((h + k * 37) % CELLS);
+          }
+          timing = survCount === 0 ? "Illustrative (~3.7 ms)" : "Illustrative (~8 to 31 ms)";
+          timeLabelEl.textContent = "Illustrative simulation";
+        }
+
+        cellNodes.forEach(function (c, idx) {
+          c.className = hitCells.indexOf(idx) !== -1 ? "c-cell hit" : "c-cell";
+        });
+        const pruned = totalCommits - survCount;
+        prunedEl.textContent = pruned.toLocaleString("en-US") + " / " + totalCommits.toLocaleString("en-US");
+        survEl.textContent = survCount === 0 ? "0 OIDs (instant exit)" : survCount + (survCount === 1 ? " OID (--no-walk)" : " OIDs (--no-walk)");
+        timeEl.textContent = timing;
+      }
+
+      document.querySelectorAll(".preset-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll(".preset-btn").forEach(function (b) { b.classList.remove("active"); });
+          btn.classList.add("active");
+          flagEl.value = btn.getAttribute("data-flag");
+          inputEl.value = btn.getAttribute("data-q");
+          updateSimulation();
+        });
+      });
+      flagEl.addEventListener("change", updateSimulation);
+      inputEl.addEventListener("input", function () {
+        document.querySelectorAll(".preset-btn").forEach(function (b) { b.classList.remove("active"); });
+        updateSimulation();
+      });
+      updateSimulation();
+
+      // Benchmark Suites
+      const SUITES = {
+        scale25k: {
+          title: "25,131-commit repository (2.64 MiB ZGITIDX1 cache)",
+          cold: "Cold build: 257.5 ms @ 85.4 MiB RSS",
+          maxMs: 920,
+          rows: [
+            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 177x faster", zMs: 3.7, gMs: 658.7, zRam: "6.5 MiB", gRam: "137.2 MiB" },
+            { cmd: "git log --oneline -S <rare_symbol>", gain: "Up to 82x faster", zMs: 7.8, gMs: 642.6, zRam: "17.0 MiB", gRam: "137.5 MiB" },
+            { cmd: "git log --oneline -G 'sym_035[0-3]_005'", gain: "Up to 29x faster", zMs: 31.1, gMs: 907.0, zRam: "71.6 MiB", gRam: "137.4 MiB" }
+          ]
+        },
+        zengrep: {
+          title: "ZenGrep production Rust repository (2,395 commits, 3.36 MiB cache)",
+          cold: "Cold build: 94.0 ms @ 57.9 MiB RSS",
+          maxMs: 360,
+          rows: [
+            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 33.7x faster", zMs: 4.2, gMs: 141.6, zRam: "6.8 MiB", gRam: "84.2 MiB" },
+            { cmd: "git log -p -S WalkParallel (7 patch hits)", gain: "Up to 2.8x faster", zMs: 64.9, gMs: 178.6, zRam: "44.2 MiB", gRam: "84.4 MiB" },
+            { cmd: "git log --oneline -G 'WalkParallel|ZRGIDX'", gain: "Up to 2.8x faster", zMs: 125.8, gMs: 348.1, zRam: "48.6 MiB", gRam: "85.7 MiB" }
+          ]
+        },
+        patches: {
+          title: "Multi-core parallel -p patch verification (6,076 commits, 0.36 MiB cache)",
+          cold: "Cold build: 37.1 ms (<= 8 workers)",
+          maxMs: 75,
+          rows: [
+            { cmd: "git log -p -S <200_hit_symbol> (full patches)", gain: "Up to 6.1x faster", zMs: 9.9, gMs: 59.9, zRam: "8.6 MiB", gRam: "18.4 MiB" },
+            { cmd: "git log -p -S <800_hit_symbol> (full patches)", gain: "Up to 4.5x faster", zMs: 15.3, gMs: 69.1, zRam: "11.2 MiB", gRam: "19.1 MiB" },
+            { cmd: "git status --porcelain (non-log overhead check)", gain: "+0.5 ms shim", zMs: 1.13, gMs: 0.62, zRam: "4.7 MiB", gRam: "4.7 MiB" }
+          ]
+        }
+      };
+
+      const rowsContainer = document.getElementById("benchRows");
+      const suiteTitleEl = document.getElementById("suiteTitle");
+      const suiteColdEl = document.getElementById("suiteCold");
+
+      function renderSuite(name) {
+        const s = SUITES[name];
+        suiteTitleEl.textContent = s.title;
+        suiteColdEl.textContent = s.cold;
+        rowsContainer.innerHTML = s.rows.map(function (r) {
+          const zw = Math.max(1.2, (r.zMs / s.maxMs) * 100).toFixed(1);
+          const gw = Math.max(1.2, (r.gMs / s.maxMs) * 100).toFixed(1);
+          return (
+            '<div class="b-item">' +
+              '<div class="b-top">' +
+                '<code class="b-cmd">' + r.cmd.replace(/</g, "&lt;").replace(/>/g, "&gt;") + '</code>' +
+                '<span class="b-gain mono">' + r.gain + '</span>' +
+              '</div>' +
+              '<div class="b-bar-line">' +
+                '<span class="mono"><strong>zgit</strong></span>' +
+                '<div class="b-track"><div class="b-fill-zgit" style="width:' + zw + '%"></div></div>' +
+                '<span class="b-metric mono"><strong>' + r.zMs + ' ms</strong> (' + r.zRam + ')</span>' +
+              '</div>' +
+              '<div class="b-bar-line">' +
+                '<span class="mono">git 2.56</span>' +
+                '<div class="b-track"><div class="b-fill-git" style="width:' + gw + '%"></div></div>' +
+                '<span class="b-metric mono">' + r.gMs + ' ms (' + r.gRam + ')</span>' +
+              '</div>' +
+            '</div>'
+          );
+        }).join("");
+      }
+      document.querySelectorAll("#benchTabs .tab-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll("#benchTabs .tab-btn").forEach(function (b) { b.classList.remove("active"); });
+          btn.classList.add("active");
+          renderSuite(btn.getAttribute("data-suite"));
+        });
+      });
+      renderSuite("scale25k");
+
+      // Agent Supervision Explorer
+      const MODES = {
+        orphan: {
+          steps: [
+            { s: "Step 1", l: "Agent parent dies", d: "Timed-out subagent exits while git log -p blocks on a full 64 KiB pipe.", hi: false },
+            { s: "Step 2", l: "Orphan & pipe probe", d: "zgit checks PID 1 / systemd --user adoption + poll(POLLOUT) pipe stall.", hi: true },
+            { s: "Step 3", l: "Clean process-group reap", d: "Sends SIGTERM -> SIGKILL after ZGIT_ORPHAN_STALL_SECS (20 ms if pipe closed).", hi: true }
+          ],
+          term:
+            "$ zgit --verify log -p -S WalkParallel\n" +
+            "PASS [accelerated-log] byte-identical (18424 B stdout, 0 B stderr, hash 9c4102f8b7d319e04a6c8211f0e3a92b, status (Some(0), None)) | git: 178.60 ms vs zgit: 64.90 ms (2.8x)\n\n" +
+            "# stdout and stderr stay untouched; stalled orphans are reaped silently via pidfd/kqueue/SIGCHLD."
+        },
+        storm: {
+          steps: [
+            { s: "Step 1", l: "16x statusline storm", d: "16 prompts fire git diff --numstat 4b825dc6... at the same millisecond.", hi: false },
+            { s: "Step 2", l: "ZGITFLT8 slot lock", d: "Followers verify started_mono >= arrival_mono across 1,024 SipHash-keyed slots.", hi: true },
+            { s: "Step 3", l: "1 git run -> 16 streams", d: "Leader runs stock git once via stream_and_tee; all 16 get exact output.", hi: true }
+          ],
+          term:
+            "$ for i in $(seq 1 16); do git diff --numstat 4b825dc642cb6eb9a060e54bf8d69288fbee4904 >/dev/null & done; wait\n" +
+            "$ zgit --stats\n" +
+            "  singleflight_leader   : 1\n" +
+            "  singleflight_follower : 15  (replayed from authenticated ZGITFLT8 slot)"
+        },
+        mutation: {
+          steps: [
+            { s: "Step 1", l: "Classify argv in 50 us", d: "Allowlist spots git commit / push / rebase or interactive TTY session.", hi: false },
+            { s: "Step 2", l: "Direct execvp handoff", d: "Writes and non-indexed TTYs call execvp('/usr/bin/git') with zero wrapper.", hi: true },
+            { s: "Step 3", l: "Untouched .git/ state", d: "Stock git owns every lockfile, hook, GPG prompt, editor, and less pager.", hi: true }
+          ],
+          term:
+            "$ zgit --doctor\n" +
+            "zgit 0.1.0 doctor\n" +
+            "  stock git binary : /usr/bin/git\n" +
+            "  cache directory  : ~/.cache/zgit/v1 (external; never touches .git)\n" +
+            "  ZGITIDX1 index   : 25131 commits (0 saturated, 1842 merges), 2.64 MiB (warm & current (full-body checksum verified))"
+        }
+      };
+
+      const flowEl = document.getElementById("pipeFlow");
+      const termEl = document.getElementById("guardTerm");
+      function renderMode(m) {
+        const cfg = MODES[m];
+        flowEl.innerHTML = cfg.steps.map(function (st) {
+          return (
+            '<div class="pipe-node' + (st.hi ? ' highlight' : '') + '">' +
+              '<div class="pipe-step mono">' + st.s + '</div>' +
+              '<div class="pipe-label">' + st.l + '</div>' +
+              '<div class="pipe-detail">' + st.d + '</div>' +
+            '</div>'
+          );
+        }).join("");
+        termEl.textContent = cfg.term;
+      }
+      document.querySelectorAll(".mode-card").forEach(function (card) {
+        card.addEventListener("click", function () {
+          document.querySelectorAll(".mode-card").forEach(function (c) { c.classList.remove("active"); });
+          card.classList.add("active");
+          renderMode(card.getAttribute("data-mode"));
+        });
+      });
+      renderMode("orphan");
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,176 @@
+name: ci
+on:
+  workflow_dispatch:
+  pull_request:
+    paths-ignore:
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - "AI_POLICY.md"
+      - "docs/**"
+      - "site/DESIGN.md"
+      - "skills/zengit/**"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - "AI_POLICY.md"
+      - "docs/**"
+      - "site/DESIGN.md"
+      - "skills/zengit/**"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-matrix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            check_extras: true
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            check_extras: false
+          - name: macos-x86_64
+            os: macos-26-intel
+            target: x86_64-apple-darwin
+            check_extras: false
+          - name: windows-x86_64-msvc
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            check_extras: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify repository slug consistency
+        if: matrix.check_extras
+        run: ./scripts/set-repo-url.sh --check
+      - name: Check Clippy on target
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Run differential & integration test suite
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo test --locked --release --target ${{ matrix.target }}
+      - name: Smoke-test Unix installer
+        if: matrix.check_extras
+        run: |
+          stage="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-unix-stage.XXXXXX")"
+          prefix="$stage/prefix/bin"
+          mkdir -p "$stage/pkg" "$prefix"
+          cp target/x86_64-unknown-linux-gnu/release/zgit "$stage/pkg/zgit"
+          cp scripts/install.sh "$stage/pkg/install.sh"
+          chmod 0755 "$stage/pkg/zgit" "$stage/pkg/install.sh"
+          printf '#!/bin/sh\necho foreign-git\n' > "$prefix/git"
+          chmod 0755 "$prefix/git"
+          "$stage/pkg/install.sh" --dry-run --auto --prefix "$prefix"
+          test ! -e "$prefix/zgit"
+          "$stage/pkg/install.sh" --auto --prefix "$prefix"
+          "$prefix/zgit" --zgit-version
+          test -L "$prefix/git"
+          test -f "$prefix/git.bak-pre-zgit"
+          "$stage/pkg/install.sh" --uninstall --prefix "$prefix"
+          test ! -e "$prefix/zgit"
+          test "$("$prefix/git")" = "foreign-git"
+          rm -rf "$stage"
+      - name: Smoke-test Windows PowerShell installer (PS 7 & Windows PS 5.1)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          & .\ci\test-install.ps1 -BinDir "target\x86_64-pc-windows-msvc\release"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ci\test-install.ps1 -BinDir "target\x86_64-pc-windows-msvc\release"
+      - name: Verify static Linux ARM64 musl build
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          cargo clippy --locked --release --target aarch64-unknown-linux-musl -- -D warnings
+          cargo build --locked --release --target aarch64-unknown-linux-musl
+      - name: Verify Apple Silicon ARM64 build & ad-hoc signature
+        if: matrix.target == 'x86_64-apple-darwin'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
+          cargo build --locked --release --target aarch64-apple-darwin
+          codesign --force --sign - target/aarch64-apple-darwin/release/zgit
+          codesign --verify --verbose target/aarch64-apple-darwin/release/zgit
+          file target/aarch64-apple-darwin/release/zgit | grep -q arm64
+      - name: Verify Windows ARM64 MSVC build
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo clippy --locked --release --target aarch64-pc-windows-msvc -- -D warnings
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+
+  lint-docs-portability:
+    name: fmt, clippy, rustdoc, static musl, i686, & MSRV 1.89
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, i686-unknown-linux-gnu, aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --document-private-items
+      - name: Check static Linux x86_64 musl build, linkage, & parity suite
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          if ldd target/x86_64-unknown-linux-musl/release/zgit 2>&1 | grep -Eq '=> /'; then
+            echo "error: musl binary is dynamically linked" >&2
+            exit 1
+          fi
+          cargo test --locked --release --target x86_64-unknown-linux-musl
+      - name: Check 32-bit x86 portability
+        run: cargo clippy --locked --all-targets --target i686-unknown-linux-gnu -- -D warnings
+      - name: Check Linux ARM64 musl & Windows ARM64 portability
+        run: |
+          cargo clippy --locked --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+          cargo clippy --locked --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+      - name: Check MSRV 1.89
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.89.0"
+      - name: Verify MSRV 1.89 build
+        run: cargo check --locked --all-targets

@@ -1,0 +1,21 @@
+name: Feature request
+description: Propose a read-only Git fast-path, agent adapter, or benchmark improvement for ZenGit (zgit).
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ZenGit accelerates read-only `git` workflows without ever mutating `.git/`. Describe the workload you want to speed up on [PedroACFerreira/ZenGit](https://github.com/PedroACFerreira/ZenGit).
+  - type: textarea
+    id: workload
+    attributes:
+      label: Git command or agent workflow
+      description: Which read-only `git` invocation is currently slow or wedging? Include repository scale and `git --version` if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior & parity guarantees
+      description: How should `zgit` accelerate or supervise it while preserving byte-for-byte parity with stock `git`?
+    validations:
+      required: true

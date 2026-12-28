@@ -1,0 +1,2280 @@
+//! Headless process-group supervisor, parent-death orphan reaper (`pidfd` on Linux, `kqueue` on macOS),
+//! and linearizable start-after-arrival empty-tree diff storm singleflight coalescer.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use std::{
+    process::Child,
+    sync::{
+        Once,
+        atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering},
+    },
+};
+
+use crate::{
+    auth::{cache_secret_for_file, fnv1a_128, keyed_fast_hash64, mix64, siphash24_keyed},
+    sys::{
+        atomic_write_private, cache_root_dir, contains_subslice, create_private_dir_all, le_i32,
+        le_u32, le_u64, open_private_ro, open_private_rw,
+    },
+};
+
+const MAX_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FLIGHT_STDERR: usize = 256 * 1024;
+#[cfg(unix)]
+static ORPHAN_GUARD_ONCE: Once = Once::new();
+
+/// Set once `supervise_child_loop` owns the orphan decision, so the background guard thread stands down.
+#[cfg(unix)]
+static CHILD_SUPERVISED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+const ORPHAN_TICK: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const DEFAULT_ORPHAN_STALL_SECS: u64 = 30;
+
+#[cfg(unix)]
+static FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static ACTIVE_LEADER_PGID: AtomicI32 = AtomicI32::new(0);
+static UNCONFIRMED_LAUNCHER_SEEN: OnceLock<Option<OsString>> = OnceLock::new();
+
+pub fn set_unconfirmed_launcher_seen(tagged: Option<OsString>) {
+    let _ = UNCONFIRMED_LAUNCHER_SEEN.set(tagged);
+}
+
+#[cfg(unix)]
+extern "C" fn record_signal(sig: libc::c_int) {
+    FORWARDED_SIGNAL.store(sig, AtomicOrdering::Relaxed);
+}
+
+pub fn scrub_internal_zgit_env(cmd: &mut Command) {
+    cmd.env_remove("ZGIT_SEEN_BINS")
+        .env_remove("ZGIT_BYPASS")
+        .env_remove("ZGIT_REPORT_ROUTE_FILE")
+        .env_remove("ZGIT_AUTOWARM_CHILD")
+        .env_remove("ZGIT_FORCE_AUTOWARM")
+        .env_remove("ZGIT_NO_STATS");
+    if let Some(Some(tagged)) = UNCONFIRMED_LAUNCHER_SEEN.get() {
+        cmd.env("ZGIT_SEEN_BINS", tagged);
+    }
+}
+
+pub(crate) fn configure_child_pre_exec(cmd: &mut Command, own_pgrp: bool, restore_tty_sigs: bool) {
+    configure_child_pre_exec_tty(cmd, own_pgrp, restore_tty_sigs, restore_tty_sigs);
+}
+
+fn configure_child_pre_exec_tty(
+    cmd: &mut Command,
+    own_pgrp: bool,
+    restore_int: bool,
+    restore_quit: bool,
+) {
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            restore_file_size_signal();
+            if restore_int {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            if restore_quit {
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            }
+            if own_pgrp {
+                let _ = libc::setpgid(0, 0);
+            }
+            #[cfg(target_os = "linux")]
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (cmd, own_pgrp, restore_int, restore_quit);
+}
+
+/// Restores sane `SIGCHLD` (`SIG_DFL`, clearing `SA_NOCLDWAIT`) if a parent launcher (e.g. Perl
+/// `$SIG{CHLD}='IGNORE'`, Python `SIG_IGN`, or legacy daemon) left `SIGCHLD` ignored, which would
+/// otherwise cause `waitpid` to fail with `ECHILD` instead of returning child exit statuses.
+pub fn normalize_sigchld() {
+    #[cfg(unix)]
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
+            && (old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0)
+        {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let _ = libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(unix)]
+static SIGCHLD_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+#[inline]
+unsafe fn raw_errno_ptr() -> *mut libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
+    unsafe {
+        libc::__errno()
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn on_sigchld_wake(_sig: libc::c_int) {
+    let w = SIGCHLD_PIPE_W.load(AtomicOrdering::Relaxed);
+    if w >= 0 {
+        unsafe {
+            let ep = raw_errno_ptr();
+            let saved = *ep;
+            let b: u8 = 1;
+            let _ = libc::write(w, (&b as *const u8).cast(), 1);
+            *ep = saved;
+        }
+    }
+}
+
+/// Lazily initializes a `CLOEXEC` non-blocking `SIGCHLD` self-pipe for kernels without `pidfd_open`
+/// (Linux `< 5.3`, BSDs), giving sub-millisecond child-exit wakeups with zero polling CPU.
+#[cfg(unix)]
+fn sigchld_self_pipe_read_fd() -> Option<libc::c_int> {
+    static PIPE_R: OnceLock<Option<libc::c_int>> = OnceLock::new();
+    *PIPE_R.get_or_init(|| unsafe {
+        let mut fds: [libc::c_int; 2] = [-1; 2];
+        #[cfg(target_os = "linux")]
+        let ok = libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) == 0;
+        #[cfg(not(target_os = "linux"))]
+        let ok = if libc::pipe(fds.as_mut_ptr()) == 0 {
+            let mut good = true;
+            for &fd in &fds {
+                let df = libc::fcntl(fd, libc::F_GETFD);
+                let sf = libc::fcntl(fd, libc::F_GETFL);
+                if df < 0
+                    || sf < 0
+                    || libc::fcntl(fd, libc::F_SETFD, df | libc::FD_CLOEXEC) < 0
+                    || libc::fcntl(fd, libc::F_SETFL, sf | libc::O_NONBLOCK) < 0
+                {
+                    good = false;
+                }
+            }
+            if !good {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            good
+        } else {
+            false
+        };
+        if !ok {
+            return None;
+        }
+        SIGCHLD_PIPE_W.store(fds[1], AtomicOrdering::Release);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sigchld_wake as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        if libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()) != 0 {
+            SIGCHLD_PIPE_W.store(-1, AtomicOrdering::Release);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            return None;
+        }
+        Some(fds[0])
+    })
+}
+
+#[cfg(unix)]
+static STDOUT_BYTES_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_stdout_bytes_written(n: usize) {
+    #[cfg(unix)]
+    if n > 0 {
+        STDOUT_BYTES_WRITTEN.fetch_add(n as u64, AtomicOrdering::Relaxed);
+    }
+    #[cfg(not(unix))]
+    let _ = n;
+}
+
+#[cfg(unix)]
+static FILE_SIZE_SIGNAL_ONCE: std::sync::Once = std::sync::Once::new();
+#[cfg(unix)]
+static FILE_SIZE_SIGNAL_OURS: AtomicBool = AtomicBool::new(false);
+
+/// A small `ulimit -f` must cost us the cache, not the command: writes then fail with `EFBIG` instead of killing `zgit`.
+pub fn ignore_file_size_signal() {
+    #[cfg(unix)]
+    FILE_SIZE_SIGNAL_ONCE.call_once(|| {
+        if !signal_is_ignored(libc::SIGXFSZ) {
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            FILE_SIZE_SIGNAL_OURS.store(true, AtomicOrdering::Relaxed);
+        }
+    });
+}
+
+/// Async-signal-safe, so it can run between `fork` and `exec`.
+pub fn restore_file_size_signal() {
+    #[cfg(unix)]
+    if FILE_SIZE_SIGNAL_OURS.load(AtomicOrdering::Relaxed) {
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_DFL) };
+    }
+}
+
+#[inline]
+pub fn reset_sigpipe_default() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(unix)]
+fn signal_is_ignored(sig: libc::c_int) -> bool {
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+#[cfg(unix)]
+fn install_supervisor_signal_handlers(own_pgrp: bool) -> (bool, bool) {
+    FORWARDED_SIGNAL.store(0, AtomicOrdering::Relaxed);
+    let h = record_signal as *const () as libc::sighandler_t;
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        if !signal_is_ignored(sig) {
+            unsafe {
+                libc::signal(sig, h);
+            }
+        }
+    }
+    let parent_ignored_int = signal_is_ignored(libc::SIGINT);
+    if !parent_ignored_int {
+        unsafe {
+            // When sharing a controlling TTY foreground group (`!own_pgrp`), ignore `SIGINT`/`SIGQUIT` in `zgit`
+            // (POSIX `system()` semantics) so `Ctrl-C` / `Ctrl-\` inside `less` never kills `zgit` prematurely.
+            libc::signal(libc::SIGINT, if own_pgrp { h } else { libc::SIG_IGN });
+        }
+    }
+    let parent_ignored_quit = signal_is_ignored(libc::SIGQUIT);
+    if !own_pgrp && !parent_ignored_quit {
+        unsafe {
+            libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        }
+    }
+    (parent_ignored_int, parent_ignored_quit)
+}
+
+#[cfg(unix)]
+pub(crate) struct CompanionSignalGuard {
+    prev: [(libc::c_int, libc::sighandler_t); 4],
+}
+
+#[cfg(unix)]
+impl CompanionSignalGuard {
+    pub(crate) fn arm() -> Self {
+        FORWARDED_SIGNAL.store(0, AtomicOrdering::Relaxed);
+        let h = record_signal as *const () as libc::sighandler_t;
+        let mut prev = [
+            (libc::SIGINT, libc::SIG_DFL),
+            (libc::SIGTERM, libc::SIG_DFL),
+            (libc::SIGHUP, libc::SIG_DFL),
+            (libc::SIGQUIT, libc::SIG_DFL),
+        ];
+        for slot in &mut prev {
+            let sig = slot.0;
+            if signal_is_ignored(sig) {
+                slot.1 = libc::SIG_IGN;
+            } else {
+                let old = unsafe { libc::signal(sig, h) };
+                if old != libc::SIG_ERR {
+                    slot.1 = old;
+                }
+            }
+        }
+        Self { prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CompanionSignalGuard {
+    fn drop(&mut self) {
+        for &(sig, old) in &self.prev {
+            if old != libc::SIG_IGN {
+                unsafe {
+                    libc::signal(sig, old);
+                }
+            }
+        }
+        let pending = FORWARDED_SIGNAL.swap(0, AtomicOrdering::Relaxed);
+        if pending != 0 {
+            reraise_fatal_signal(pending);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+pub(crate) fn take_forwarded_signal() -> libc::c_int {
+    FORWARDED_SIGNAL.swap(0, AtomicOrdering::Relaxed)
+}
+
+#[cfg(unix)]
+pub(crate) fn reraise_forwarded_signal(sig: libc::c_int) -> ! {
+    reraise_fatal_signal(sig)
+}
+
+#[cfg(unix)]
+#[inline]
+fn has_controlling_tty() -> bool {
+    unsafe {
+        let fd = libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if fd >= 0 {
+            libc::close(fd);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn has_any_tty() -> bool {
+    static ANY_TTY: OnceLock<bool> = OnceLock::new();
+    *ANY_TTY.get_or_init(|| unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1
+            || libc::isatty(libc::STDOUT_FILENO) == 1
+            || libc::isatty(libc::STDERR_FILENO) == 1
+            || has_controlling_tty()
+    })
+}
+
+#[cfg(unix)]
+#[inline]
+fn stdout_is_pipe_or_socket() -> bool {
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(libc::STDOUT_FILENO, &mut st) == 0
+            && matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
+    }
+}
+
+#[inline]
+fn is_synchronous_headless_stream() -> bool {
+    static SYNC_HEADLESS: OnceLock<bool> = OnceLock::new();
+    *SYNC_HEADLESS.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            env::var_os("ZGIT_NO_GUARD").is_none()
+                && !has_any_tty()
+                && stdout_is_pipe_or_socket()
+                && !signal_is_ignored(libc::SIGINT)
+                && !signal_is_ignored(libc::SIGHUP)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    })
+}
+
+/// Arms a zero-CPU kernel wait on the launching parent (`pidfd_open` / `kqueue`) so accelerated walks,
+/// multi-core verifies, and singleflight leaders stop once the parent is gone AND the output is abandoned.
+pub fn arm_process_orphan_guard() {
+    #[cfg(unix)]
+    if is_synchronous_headless_stream() {
+        ORPHAN_GUARD_ONCE.call_once(|| {
+            let parent = parent_watch();
+            if parent == ParentWatch::Unsupported {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("zgit-ppid".into())
+                .spawn(move || {
+                    match parent {
+                        ParentWatch::Watched(fd) => {
+                            let mut pfd = libc::pollfd {
+                                fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            while unsafe { libc::poll(&mut pfd, 1, -1) } <= 0 {
+                                if std::io::Error::last_os_error().raw_os_error()
+                                    != Some(libc::EINTR)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        ParentWatch::PollPpid(orig_ppid) => {
+                            while !CHILD_SUPERVISED.load(AtomicOrdering::Relaxed)
+                                && unsafe { libc::getppid() } == orig_ppid
+                            {
+                                std::thread::sleep(ORPHAN_TICK);
+                            }
+                            if CHILD_SUPERVISED.load(AtomicOrdering::Relaxed) {
+                                return;
+                            }
+                        }
+                        ParentWatch::AlreadyDead => {}
+                        ParentWatch::Unsupported => return,
+                    }
+                    let mut output = OrphanOutput::new(std::process::id());
+                    while !CHILD_SUPERVISED.load(AtomicOrdering::Relaxed) {
+                        if output.is_abandoned() {
+                            let pgid = ACTIVE_LEADER_PGID.load(AtomicOrdering::Acquire);
+                            if pgid > 1 {
+                                unsafe {
+                                    let _ = libc::kill(-pgid, libc::SIGTERM);
+                                }
+                            }
+                            crate::stats::record_orphan_reap();
+                            std::process::exit(143);
+                        }
+                        std::thread::sleep(ORPHAN_TICK);
+                    }
+                });
+        });
+    }
+}
+
+pub fn direct_exec_git(git_bin: &Path, args: &[OsString], wrapper_seen: Option<OsString>) -> ! {
+    if wrapper_seen.is_none() {
+        crate::stats::ensure_recorded_before_exec(args);
+    }
+    reset_sigpipe_default();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+    restore_file_size_signal();
+    let mut cmd = Command::new(git_bin);
+    scrub_internal_zgit_env(&mut cmd);
+    if let Some(seen) = wrapper_seen {
+        cmd.env("ZGIT_SEEN_BINS", seen);
+    }
+    cmd.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut err = cmd.exec();
+        for attempt in 0..8u32 {
+            if err.raw_os_error() != Some(libc::ETXTBSY) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2u64 << attempt.min(4)));
+            err = cmd.exec();
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "zgit: failed to exec {}: {err}",
+            git_bin.display()
+        );
+        std::process::exit(127);
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(st) => std::process::exit(propagate_exit_status(st)),
+            Err(err) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "zgit: failed to exec {}: {err}",
+                    git_bin.display()
+                );
+                std::process::exit(127);
+            }
+        }
+    }
+}
+
+fn configured_timeout() -> Option<Duration> {
+    let secs: u64 = env::var_os("ZGIT_PIPE_STALL_SECS")?
+        .to_string_lossy()
+        .trim()
+        .parse()
+        .ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+pub fn run_git_supervised(git_bin: &Path, args: &[OsString], stdin_payload: Option<&[u8]>) -> i32 {
+    let fallback = stdin_payload.is_none().then_some(args);
+    run_git_supervised_with_fallback(git_bin, args, stdin_payload, fallback)
+}
+
+pub fn run_git_supervised_with_fallback(
+    git_bin: &Path,
+    args: &[OsString],
+    stdin_payload: Option<&[u8]>,
+    exec_fallback_args: Option<&[OsString]>,
+) -> i32 {
+    let headless_sync = is_synchronous_headless_stream();
+    let timeout = configured_timeout();
+    if stdin_payload.is_none() && !headless_sync && timeout.is_none() {
+        direct_exec_git(git_bin, args, None);
+    }
+    run_git_watched_group(
+        git_bin,
+        args,
+        stdin_payload,
+        headless_sync,
+        timeout,
+        exec_fallback_args,
+    )
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentWatch {
+    Watched(libc::c_int),
+    PollPpid(libc::pid_t),
+    AlreadyDead,
+    Unsupported,
+}
+
+/// One watch on the original parent for the whole process. Re-opening later would watch whichever process
+/// adopted us if the parent had died in between.
+#[cfg(unix)]
+fn parent_watch() -> ParentWatch {
+    static WATCH: OnceLock<ParentWatch> = OnceLock::new();
+    *WATCH.get_or_init(open_parent_watch)
+}
+
+#[inline]
+pub fn is_already_orphaned() -> bool {
+    #[cfg(unix)]
+    {
+        parent_watch() == ParentWatch::AlreadyDead
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Decides whether an orphan's stdout is still wanted. A dead parent alone proves nothing (another process
+/// may be reading the pipe); a closed read end, or no output movement for the stall limit, does.
+#[cfg(unix)]
+struct OrphanOutput {
+    writer_pid: u32,
+    stall_limit: Duration,
+    closed_only: bool,
+    last: Option<(bool, libc::c_int, u64, u64)>,
+    moved_at: Instant,
+}
+
+#[cfg(unix)]
+impl OrphanOutput {
+    fn new(writer_pid: u32) -> Self {
+        let secs = env::var("ZGIT_ORPHAN_STALL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s| s > 0);
+        Self {
+            writer_pid,
+            stall_limit: Duration::from_secs(secs.unwrap_or(DEFAULT_ORPHAN_STALL_SECS)),
+            closed_only: parent_watch() == ParentWatch::AlreadyDead,
+            last: None,
+            moved_at: Instant::now(),
+        }
+    }
+
+    fn is_abandoned(&mut self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let mut queued: libc::c_int = 0;
+        unsafe {
+            libc::poll(&mut pfd, 1, 0);
+            libc::ioctl(libc::STDOUT_FILENO, libc::FIONREAD, &mut queued);
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        let writable = pfd.revents & libc::POLLOUT != 0;
+        let effective_pid = if self.writer_pid == std::process::id() {
+            let pgid = ACTIVE_LEADER_PGID.load(AtomicOrdering::Acquire);
+            if pgid > 1 {
+                pgid as u32
+            } else {
+                self.writer_pid
+            }
+        } else {
+            self.writer_pid
+        };
+        if self.closed_only {
+            // Already reparented to PID 1 / `systemd --user`: keep quiet readers (`writable`) alive
+            // indefinitely, while reaping if stdout's pipe buffer stays completely full (`!writable`)
+            // without any queued-byte or writer wakeup/write progress for `stall_limit`.
+            if writable {
+                self.moved_at = Instant::now();
+                return false;
+            }
+            let (a, w) = proc_pipe_full_progress(effective_pid);
+            let now = Some((false, queued, a, w));
+            if self.last != now {
+                self.last = now;
+                self.moved_at = Instant::now();
+            }
+            return self.moved_at.elapsed() >= self.stall_limit;
+        }
+        if writable && has_running_helper(effective_pid) {
+            self.moved_at = Instant::now();
+            return false;
+        }
+        // When stdout is writable (empty pipe, live reader waiting), count CPU ticks + write I/O so a
+        // quiet CPU-bound `log -S` over mmap'd packs is never killed, while a truly idle orphaned `cat-file` is.
+        let (activity, wakeups) = if writable {
+            (proc_cpu_and_io(effective_pid), 0)
+        } else {
+            proc_pipe_full_progress(effective_pid)
+        };
+        let now = Some((writable, queued, activity, wakeups));
+        if self.last != now {
+            self.last = now;
+            self.moved_at = Instant::now();
+        }
+        self.moved_at.elapsed() >= self.stall_limit
+    }
+}
+
+/// Lists direct child PIDs across all threads of `pid` on Linux (`/proc/<pid>/task/*/children`).
+#[cfg(target_os = "linux")]
+fn linux_child_pids(pid: u32) -> Vec<u32> {
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        if let Ok(txt) = fs::read_to_string(ent.path().join("children")) {
+            for tok in txt.split_whitespace() {
+                if let Ok(cpid) = tok.parse::<u32>()
+                    && cpid > 0
+                    && !out.contains(&cpid)
+                {
+                    out.push(cpid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True while the supervised git (or `zgit` itself during `stream_render`) has live helper/worker children.
+#[cfg(target_os = "linux")]
+fn has_running_helper(pid: u32) -> bool {
+    !linux_child_pids(pid).is_empty()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_child_pids(pid: u32) -> Vec<u32> {
+    unsafe extern "C" {
+        fn proc_listchildpids(
+            ppid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let mut pids: [libc::pid_t; 64] = [0; 64];
+    let byte_len = std::mem::size_of_val(&pids) as libc::c_int;
+    let n = unsafe { proc_listchildpids(pid as libc::c_int, pids.as_mut_ptr().cast(), byte_len) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    pids.into_iter()
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn has_running_helper(pid: u32) -> bool {
+    !macos_child_pids(pid).is_empty()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn has_running_helper(_pid: u32) -> bool {
+    false
+}
+
+/// Reads one counter from `/proc/<pid>/<file>` on Linux.
+#[cfg(target_os = "linux")]
+fn proc_counter(pid: u32, file: &str, key: &str) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/{file}"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix(key)?.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_single_cpu_ticks(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            let after = s.get(s.rfind(')')? + 2..)?;
+            let mut it = after.split_whitespace();
+            let u: u64 = it.nth(11)?.parse().ok()?;
+            let k: u64 = it.next()?.parse().ok()?;
+            Some(u.wrapping_add(k))
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cpu_and_io(pid: u32) -> u64 {
+    let cpu = proc_single_cpu_ticks(pid);
+    let rch = if pid == std::process::id() {
+        0
+    } else {
+        proc_counter(pid, "io", "rchar:")
+    };
+    let mut total = cpu
+        .wrapping_add(rch)
+        .wrapping_add(proc_counter(pid, "io", "wchar:"));
+    if pid == std::process::id() {
+        for cpid in linux_child_pids(pid) {
+            total = total
+                .wrapping_add(proc_single_cpu_ticks(cpid))
+                .wrapping_add(proc_counter(cpid, "io", "wchar:"));
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn proc_pipe_full_progress(pid: u32) -> (u64, u64) {
+    let written = if pid == std::process::id() {
+        STDOUT_BYTES_WRITTEN.load(AtomicOrdering::Relaxed)
+    } else {
+        proc_counter(pid, "io", "wchar:")
+    };
+    (
+        written,
+        proc_counter(pid, "status", "voluntary_ctxt_switches:"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct MacProcTaskInfo {
+    pti_virtual_size: u64,
+    pti_resident_size: u64,
+    pti_total_user: u64,
+    pti_total_system: u64,
+    pti_threads_user: u64,
+    pti_threads_system: u64,
+    pti_policy: i32,
+    pti_faults: i32,
+    pti_pageins: i32,
+    pti_cow_faults: i32,
+    pti_messages_sent: i32,
+    pti_messages_received: i32,
+    pti_syscalls_mach: i32,
+    pti_syscalls_unix: i32,
+    pti_csw: i32,
+    pti_threadnum: i32,
+    pti_numrunning: i32,
+    pti_priority: i32,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_task_info(pid: u32) -> Option<MacProcTaskInfo> {
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    const PROC_PIDTASKINFO: libc::c_int = 4;
+    let mut ti = MacProcTaskInfo::default();
+    let need = std::mem::size_of::<MacProcTaskInfo>() as libc::c_int;
+    let got = unsafe {
+        proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDTASKINFO,
+            0,
+            (&mut ti as *mut MacProcTaskInfo).cast(),
+            need,
+        )
+    };
+    (got >= need).then_some(ti)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mach_ticks_to_nanos(ticks: u64) -> u64 {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+    static TB: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(num, den) = TB.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        if unsafe { mach_timebase_info(&mut info) } == 0 && info.denom > 0 {
+            (info.numer as u64, info.denom as u64)
+        } else {
+            (1, 1)
+        }
+    });
+    ((ticks as u128 * num as u128) / den as u128) as u64
+}
+
+#[cfg(target_os = "macos")]
+fn proc_cpu_and_io(pid: u32) -> u64 {
+    let Some(ti) = macos_task_info(pid) else {
+        return 0;
+    };
+    if pid == std::process::id() {
+        // Quantize self CPU into 25 ms buckets so `zgit-ppid`'s ~15 us/tick polling never moves
+        // the activity counter while genuine in-process work advances it 40x/second.
+        let cpu_ns = macos_mach_ticks_to_nanos(ti.pti_total_user.wrapping_add(ti.pti_total_system));
+        let mut total = (cpu_ns / 25_000_000)
+            .wrapping_add(STDOUT_BYTES_WRITTEN.load(AtomicOrdering::Relaxed))
+            .wrapping_add(ti.pti_pageins as u32 as u64);
+        for cpid in macos_child_pids(pid) {
+            if let Some(cti) = macos_task_info(cpid) {
+                total = total
+                    .wrapping_add(cti.pti_total_user)
+                    .wrapping_add(cti.pti_total_system)
+                    .wrapping_add(cti.pti_syscalls_unix as u32 as u64);
+            }
+        }
+        return total;
+    }
+    ti.pti_total_user
+        .wrapping_add(ti.pti_total_system)
+        .wrapping_add(ti.pti_syscalls_unix as u32 as u64)
+        .wrapping_add(ti.pti_pageins as u32 as u64)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_pipe_full_progress(pid: u32) -> (u64, u64) {
+    if pid == std::process::id() {
+        return (STDOUT_BYTES_WRITTEN.load(AtomicOrdering::Relaxed), 0);
+    }
+    let Some(ti) = macos_task_info(pid) else {
+        return (0, 0);
+    };
+    (ti.pti_syscalls_unix as u32 as u64, ti.pti_csw as u32 as u64)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn proc_cpu_and_io(_pid: u32) -> u64 {
+    0
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn proc_pipe_full_progress(_pid: u32) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_matches_our_pidns() -> bool {
+    let me = std::process::id().to_string();
+    fs::read_link("/proc/self").is_ok_and(|p| p.to_str() == Some(me.as_str()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_adopted_by_reaper(ppid: libc::pid_t) -> bool {
+    if ppid <= 0 || !proc_matches_our_pidns() {
+        // `ppid == 0` or an unmounted outer `/proc` (`unshare --pid` without `--mount-proc`)
+        // means our live parent is in an ancestor or custom PID namespace.
+        return false;
+    }
+    if ppid == 1 {
+        // Distinguish a real init reaper (`systemd`, `init`, `tini`, `dumb-init`) from an app
+        // running directly as container PID 1 (`python`, `node`, `sh`, `bash`).
+        return fs::read_to_string("/proc/1/comm").is_ok_and(|c| {
+            matches!(
+                c.trim(),
+                "systemd"
+                    | "init"
+                    | "tini"
+                    | "dumb-init"
+                    | "docker-init"
+                    | "catatonit"
+                    | "s6-svscan"
+                    | "runit"
+            )
+        });
+    }
+    // Check world-readable `/proc/<ppid>/cmdline` (`/proc/<ppid>/exe` returns EACCES on non-dumpable
+    // `systemd --user` under Fedora SELinux): require `argv[0]` to be `systemd` (`.../systemd`) AND
+    // an exact `--user` argument so neither `prctl("systemd")` nor `python --user systemd-foo` matches.
+    let Ok(cmd) = fs::read(format!("/proc/{ppid}/cmdline")) else {
+        return false;
+    };
+    let mut args = cmd.split(|&b| b == 0);
+    let Some(argv0) = args.next() else {
+        return false;
+    };
+    let is_systemd_bin = argv0 == b"systemd" || argv0.ends_with(b"/systemd");
+    is_systemd_bin && args.any(|a| a == b"--user")
+}
+
+#[cfg(target_os = "linux")]
+fn open_parent_watch() -> ParentWatch {
+    unsafe {
+        let ppid = libc::getppid();
+        if ppid <= 0 {
+            return ParentWatch::Unsupported;
+        }
+        if is_adopted_by_reaper(ppid) {
+            return ParentWatch::AlreadyDead;
+        }
+        if ppid == 1 {
+            return ParentWatch::Unsupported;
+        }
+        let fd = libc::syscall(libc::SYS_pidfd_open, ppid, 0 as libc::c_uint);
+        if fd < 0 {
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                || libc::getppid() != ppid
+            {
+                ParentWatch::AlreadyDead
+            } else {
+                // Linux kernels `< 5.3` (e.g. Debian 9/10, Ubuntu 16.04/18.04, RHEL 7) lack `pidfd_open`:
+                // poll `getppid() != ppid` directly inside the supervisor tick loop!
+                ParentWatch::PollPpid(ppid)
+            };
+        }
+        let rfd = fd as libc::c_int;
+        if libc::getppid() != ppid {
+            libc::close(rfd);
+            return ParentWatch::AlreadyDead;
+        }
+        ParentWatch::Watched(rfd)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_parent_watch() -> ParentWatch {
+    unsafe {
+        let ppid = libc::getppid();
+        if ppid <= 1 {
+            return ParentWatch::AlreadyDead;
+        }
+        let kq = libc::kqueue();
+        if kq < 0 {
+            return ParentWatch::PollPpid(ppid);
+        }
+        let fl = libc::fcntl(kq, libc::F_GETFD);
+        if fl >= 0 {
+            let _ = libc::fcntl(kq, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+        }
+        let kev = libc::kevent {
+            ident: ppid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+            let dead = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                || libc::getppid() != ppid;
+            libc::close(kq);
+            return if dead {
+                ParentWatch::AlreadyDead
+            } else {
+                ParentWatch::PollPpid(ppid)
+            };
+        }
+        if libc::getppid() != ppid {
+            libc::close(kq);
+            return ParentWatch::AlreadyDead;
+        }
+        ParentWatch::Watched(kq)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn open_parent_watch() -> ParentWatch {
+    let ppid = unsafe { libc::getppid() };
+    if ppid <= 1 {
+        ParentWatch::AlreadyDead
+    } else {
+        ParentWatch::PollPpid(ppid)
+    }
+}
+
+#[cfg(unix)]
+fn run_git_watched_group(
+    git_bin: &Path,
+    args: &[OsString],
+    stdin_payload: Option<&[u8]>,
+    watch_parent: bool,
+    timeout: Option<Duration>,
+    exec_fallback_args: Option<&[OsString]>,
+) -> i32 {
+    let own_pgrp = !has_any_tty();
+    let parent = if watch_parent && own_pgrp {
+        parent_watch()
+    } else {
+        ParentWatch::Unsupported
+    };
+    CHILD_SUPERVISED.store(true, AtomicOrdering::Relaxed);
+    let (parent_ignored_int, parent_ignored_quit) = install_supervisor_signal_handlers(own_pgrp);
+
+    let mut cmd = Command::new(git_bin);
+    scrub_internal_zgit_env(&mut cmd);
+    cmd.args(args);
+    if watch_parent && own_pgrp && env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    })
+    .stdout(Stdio::inherit())
+    .stderr(Stdio::inherit());
+    configure_child_pre_exec_tty(
+        &mut cmd,
+        own_pgrp,
+        !own_pgrp && !parent_ignored_int,
+        !own_pgrp && !parent_ignored_quit,
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if (e.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+                ))
+                && let Some(fb) = exec_fallback_args
+            {
+                unsafe {
+                    if !own_pgrp && !parent_ignored_int {
+                        libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    }
+                    if !own_pgrp && !parent_ignored_quit {
+                        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    }
+                }
+                direct_exec_git(git_bin, fb, None);
+            }
+            let _ = writeln!(
+                std::io::stderr(),
+                "zgit: failed to spawn {}: {e}",
+                git_bin.display()
+            );
+            return 127;
+        }
+    };
+    let child_pid = child.id() as libc::pid_t;
+    let Some(payload) = stdin_payload else {
+        return supervise_child_loop(&mut child, child_pid, own_pgrp, parent, timeout, None);
+    };
+    if payload.is_empty() {
+        drop(child.stdin.take());
+        return supervise_child_loop(&mut child, child_pid, own_pgrp, parent, timeout, None);
+    }
+
+    let inline_holder = Mutex::new(child.stdin.take());
+    std::thread::scope(|s| {
+        let mut inline_stdin: Option<(std::process::ChildStdin, &[u8])> = None;
+        // Prefer non-blocking inline feeding inside `supervise_child_loop` when a helper
+        // thread cannot be spawned (`RLIMIT_NPROC`).
+        let spawned = std::thread::Builder::new().spawn_scoped(s, || {
+            if let Ok(mut g) = inline_holder.lock()
+                && let Some(mut w) = g.take()
+            {
+                let _ = w.write_all(payload);
+            }
+        });
+        if spawned.is_err()
+            && let Ok(mut g) = inline_holder.lock()
+            && let Some(w) = g.take()
+        {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                let fd = w.as_raw_fd();
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+            inline_stdin = Some((w, payload));
+        }
+        supervise_child_loop(
+            &mut child,
+            child_pid,
+            own_pgrp,
+            parent,
+            timeout,
+            inline_stdin,
+        )
+    })
+}
+
+#[cfg(unix)]
+fn supervise_child_loop(
+    child: &mut Child,
+    child_pid: libc::pid_t,
+    own_pgrp: bool,
+    parent: ParentWatch,
+    stall_limit: Option<Duration>,
+    mut inline_stdin: Option<(std::process::ChildStdin, &[u8])>,
+) -> i32 {
+    let mut deadline = stall_limit.map(|d| Instant::now() + d);
+    let mut moved = (0, 0);
+    let mut orphan =
+        (parent == ParentWatch::AlreadyDead).then(|| OrphanOutput::new(child_pid as u32));
+    #[cfg(target_os = "linux")]
+    let child_pidfd: Option<libc::c_int> = unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, child_pid, 0 as libc::c_uint);
+        (fd >= 0).then_some(fd as libc::c_int)
+    };
+    #[cfg(target_os = "macos")]
+    let child_pidfd: Option<libc::c_int> = unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            None
+        } else {
+            let fl = libc::fcntl(kq, libc::F_GETFD);
+            if fl >= 0 {
+                let _ = libc::fcntl(kq, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+            let kev = libc::kevent {
+                ident: child_pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+                libc::close(kq);
+                None
+            } else {
+                Some(kq)
+            }
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let child_pidfd: Option<libc::c_int> = None;
+    let sigchld_rfd = if child_pidfd.is_none() {
+        sigchld_self_pipe_read_fd()
+    } else {
+        None
+    };
+    let child_wait_fd = child_pidfd.or(sigchld_rfd);
+
+    let mut idle_poll_ms: libc::c_int = 1;
+    let mut killed_by_sig: Option<libc::c_int> = None;
+    let code = loop {
+        if let Some((mut sin, rem)) = inline_stdin.take() {
+            match sin.write(rem) {
+                Ok(n) if n < rem.len() => inline_stdin = Some((sin, &rem[n..])),
+                Ok(_) => drop(sin),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    inline_stdin = Some((sin, rem));
+                }
+                Err(_) => drop(sin),
+            }
+        }
+        if let Some(rfd) = sigchld_rfd {
+            let mut drain = [0u8; 64];
+            while unsafe { libc::read(rfd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break propagate_exit_status(st),
+            Ok(None) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(e) => {
+                break if e.raw_os_error() == Some(libc::ECHILD) {
+                    0
+                } else {
+                    1
+                };
+            }
+        }
+        let sig = FORWARDED_SIGNAL.swap(0, AtomicOrdering::Relaxed);
+        if sig != 0 {
+            terminate_target(child_pid, sig, own_pgrp);
+            let _ = terminate_and_reap(child, child_pid, own_pgrp, 128 + sig);
+            killed_by_sig = Some(sig);
+            break 128 + sig;
+        }
+        if let Some(limit) = stall_limit {
+            let mut queued: libc::c_int = 0;
+            unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::FIONREAD, &mut queued) };
+            let now = (queued, proc_cpu_and_io(child_pid as u32));
+            if now != moved {
+                moved = now;
+                deadline = Some(Instant::now() + limit);
+            }
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            crate::stats::record_orphan_reap();
+            break terminate_and_reap(child, child_pid, own_pgrp, 143);
+        }
+        if orphan.is_none()
+            && let ParentWatch::PollPpid(orig_ppid) = parent
+            && unsafe { libc::getppid() } != orig_ppid
+        {
+            orphan = Some(OrphanOutput::new(child_pid as u32));
+        }
+        if orphan.as_mut().is_some_and(OrphanOutput::is_abandoned) {
+            crate::stats::record_orphan_reap();
+            break terminate_and_reap(child, child_pid, own_pgrp, 143);
+        }
+
+        let wait_ms: libc::c_int = match (child_wait_fd, deadline) {
+            (Some(_), Some(dl)) => dl
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 250) as libc::c_int,
+            (Some(_), None) if orphan.is_some() => ORPHAN_TICK.as_millis() as libc::c_int,
+            (Some(_), None) if matches!(parent, ParentWatch::PollPpid(_)) => 50,
+            (Some(_), None) => 250,
+            (None, _) => {
+                let cur = idle_poll_ms;
+                idle_poll_ms = (idle_poll_ms * 2).min(15);
+                cur
+            }
+        };
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        // A dead parent's fd stays readable forever, so stop polling it once seen.
+        let watching_parent = match parent {
+            ParentWatch::Watched(pfd) if orphan.is_none() => {
+                pfds[nfds].fd = pfd;
+                nfds += 1;
+                true
+            }
+            _ => false,
+        };
+        if let Some(cfd) = child_wait_fd {
+            pfds[nfds].fd = cfd;
+            nfds += 1;
+        }
+        if let Some((ref sin, _)) = inline_stdin {
+            use std::os::fd::AsRawFd;
+            pfds[nfds].fd = sin.as_raw_fd();
+            pfds[nfds].events = libc::POLLOUT;
+            nfds += 1;
+        }
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            continue;
+        }
+        if nfds > 0 {
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, wait_ms) };
+            if rc > 0 && watching_parent && (pfds[0].revents & libc::POLLIN) != 0 {
+                orphan = Some(OrphanOutput::new(child_pid as u32));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(wait_ms as u64));
+        }
+    };
+    drop(inline_stdin);
+    if let Some(cfd) = child_pidfd {
+        unsafe { libc::close(cfd) };
+    }
+    if let Some(sig) = killed_by_sig {
+        reraise_fatal_signal(sig);
+    }
+    code
+}
+
+#[cfg(not(unix))]
+fn run_git_watched_group(
+    git_bin: &Path,
+    args: &[OsString],
+    stdin_payload: Option<&[u8]>,
+    _watch_parent: bool,
+    _timeout: Option<Duration>,
+    exec_fallback_args: Option<&[OsString]>,
+) -> i32 {
+    let mut cmd = Command::new(git_bin);
+    scrub_internal_zgit_env(&mut cmd);
+    cmd.args(args)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(fb) = exec_fallback_args {
+                direct_exec_git(git_bin, fb, None);
+            }
+            let _ = writeln!(
+                std::io::stderr(),
+                "zgit: failed to spawn {}: {e}",
+                git_bin.display()
+            );
+            return 127;
+        }
+    };
+    let h = Mutex::new(child.stdin.take());
+    let status = std::thread::scope(|s| {
+        if let Some(payload) = stdin_payload
+            && std::thread::Builder::new()
+                .spawn_scoped(s, || {
+                    if let Ok(mut g) = h.lock()
+                        && let Some(mut w) = g.take()
+                    {
+                        let _ = w.write_all(payload);
+                    }
+                })
+                .is_err()
+            && let Ok(mut g) = h.lock()
+            && let Some(mut w) = g.take()
+        {
+            let _ = w.write_all(payload);
+        }
+        child.wait()
+    });
+    status.map(propagate_exit_status).unwrap_or(1)
+}
+
+#[cfg(unix)]
+fn terminate_target(pid: libc::pid_t, sig: libc::c_int, own_pgrp: bool) {
+    if pid > 1 {
+        unsafe {
+            if !own_pgrp || libc::kill(-pid, sig) != 0 {
+                let _ = libc::kill(pid, sig);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_and_reap(child: &mut Child, pid: libc::pid_t, own_pgrp: bool, rc: i32) -> i32 {
+    terminate_target(pid, libc::SIGTERM, own_pgrp);
+    for _ in 0..15 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return rc;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    terminate_target(pid, libc::SIGKILL, own_pgrp);
+    let _ = child.wait();
+    rc
+}
+
+#[cfg(unix)]
+fn reraise_fatal_signal(sig: libc::c_int) -> ! {
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+    std::process::exit(128 + sig)
+}
+
+fn propagate_exit_status(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+            }
+            reraise_fatal_signal(sig);
+        }
+    }
+    1
+}
+
+#[cfg(unix)]
+pub fn write_all_patient<W: Write>(w: &mut W, mut buf: &[u8], fd: i32) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match w.write(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                if fd == libc::STDOUT_FILENO {
+                    note_stdout_bytes_written(n);
+                }
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => unsafe {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                if libc::poll(&mut pfd, 1, -1) < 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    return Err(e);
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn flush_patient<W: Write>(w: &mut W, fd: i32) -> std::io::Result<()> {
+    loop {
+        match w.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => unsafe {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                if libc::poll(&mut pfd, 1, -1) < 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    return Err(e);
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Writes `bytes` directly to `STDOUT_FILENO` without intermediate user-space buffering.
+/// If a non-`EPIPE` error occurs before a single byte is written (e.g. `/dev/full` `ENOSPC`),
+/// returns `None` so the caller can fall through to stock `git` for exact per-subcommand error text & exit code.
+pub fn try_write_stdout_raw_or_fallback(bytes: &[u8]) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let rem = &bytes[written..];
+            // Write in 64 KiB pipe-sized slices so `STDOUT_BYTES_WRITTEN` advances continuously
+            // while a slow reader drains a multi-megabyte blob on macOS/BSD blocking pipes.
+            let chunk = rem.len().min(64 * 1024);
+            let n = unsafe { libc::write(libc::STDOUT_FILENO, rem.as_ptr().cast(), chunk) };
+            if n > 0 {
+                note_stdout_bytes_written(n as usize);
+                written += n as usize;
+                continue;
+            }
+            if n == 0 {
+                return if written == 0 { None } else { Some(128) };
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => unsafe {
+                    let mut pfd = libc::pollfd {
+                        fd: libc::STDOUT_FILENO,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    if libc::poll(&mut pfd, 1, -1) < 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        return if written == 0 { None } else { Some(128) };
+                    }
+                },
+                Some(libc::EPIPE) => return Some(141),
+                _ => {
+                    if written == 0 {
+                        return None;
+                    }
+                    let full = err.to_string();
+                    let msg = full.split(" (os error ").next().unwrap_or(&full);
+                    let _ = writeln!(std::io::stderr(), "fatal: write error: {msg}");
+                    return Some(128);
+                }
+            }
+        }
+        Some(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut out = std::io::stdout().lock();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            match out.write(&bytes[written..]) {
+                Ok(0) => {
+                    return if written == 0 { None } else { Some(128) };
+                }
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Some(141),
+                Err(e) => {
+                    if written == 0 {
+                        return None;
+                    }
+                    let _ = writeln!(std::io::stderr(), "fatal: write error: {e}");
+                    return Some(128);
+                }
+            }
+        }
+        match out.flush() {
+            Ok(()) => Some(0),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(141),
+            Err(e) => {
+                if written == 0 {
+                    return None;
+                }
+                let _ = writeln!(std::io::stderr(), "fatal: write error: {e}");
+                Some(128)
+            }
+        }
+    }
+}
+
+pub(crate) fn stdout_and_stderr_share_target() -> bool {
+    #[cfg(unix)]
+    unsafe {
+        let mut s1: libc::stat = std::mem::zeroed();
+        let mut s2: libc::stat = std::mem::zeroed();
+        libc::fstat(libc::STDOUT_FILENO, &mut s1) == 0
+            && libc::fstat(libc::STDERR_FILENO, &mut s2) == 0
+            && s1.st_dev == s2.st_dev
+            && s1.st_ino == s2.st_ino
+            && (s1.st_mode & libc::S_IFMT) != libc::S_IFCHR
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn has_special_fifo_or_device_arg(args: &[OsString]) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut eff_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut i = 0usize;
+    while i < args.len() {
+        let b = args[i].as_encoded_bytes();
+        if !b.starts_with(b"-") || b == b"-" || b == b"--" {
+            break;
+        }
+        if b == b"-C" {
+            if let Some(d) = args.get(i + 1) {
+                let p = Path::new(d);
+                eff_cwd = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    eff_cwd.join(p)
+                };
+            }
+            i += 2;
+            continue;
+        }
+        if b.starts_with(b"-C") && b.len() > 2 {
+            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[2..]) };
+            let p = Path::new(sub);
+            eff_cwd = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                eff_cwd.join(p)
+            };
+            i += 1;
+            continue;
+        }
+        if matches!(
+            b,
+            b"-c" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let check_path = |cand: &Path| -> bool {
+        let resolved = if cand.is_absolute() {
+            cand.to_path_buf()
+        } else {
+            eff_cwd.join(cand)
+        };
+        fs::metadata(&resolved).is_ok_and(|m| {
+            let ft = m.file_type();
+            ft.is_fifo() || ft.is_char_device() || ft.is_socket()
+        })
+    };
+
+    for a in args.get(i + 1..).unwrap_or(&[]) {
+        let b = a.as_encoded_bytes();
+        if b.is_empty() {
+            continue;
+        }
+        if b.starts_with(b"-") {
+            if let Some(eq) = b.iter().position(|&c| c == b'=') {
+                let rhs = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[eq + 1..]) };
+                if check_path(Path::new(rhs)) {
+                    return true;
+                }
+            } else if b.len() > 2 && matches!(b[1], b'O' | b'f') {
+                let rhs = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[2..]) };
+                if check_path(Path::new(rhs)) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if check_path(Path::new(a)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn has_special_fifo_or_device_arg(_args: &[OsString]) -> bool {
+    false
+}
+
+fn replay_flight_output(code: i32, out_b: &[u8], err_b: &[u8]) -> i32 {
+    crate::tools::set_recorded_route_kind(crate::stats::ROUTE_SF_FOLLOWER);
+    reset_sigpipe_default();
+    #[cfg(unix)]
+    {
+        let mut el = std::io::stderr().lock();
+        let _ = write_all_patient(&mut el, err_b, libc::STDERR_FILENO)
+            .and_then(|()| flush_patient(&mut el, libc::STDERR_FILENO));
+        let mut ol = std::io::stdout().lock();
+        let _ = write_all_patient(&mut ol, out_b, libc::STDOUT_FILENO)
+            .and_then(|()| flush_patient(&mut ol, libc::STDOUT_FILENO));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::io::stderr().write_all(err_b);
+        let _ = std::io::stdout().write_all(out_b);
+    }
+    code
+}
+
+pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i32 {
+    let fallback_supervised = || -> i32 {
+        if crate::tools::get_recorded_route_kind() != crate::stats::ROUTE_ACCEL_LOG {
+            crate::tools::report_executed_route("guarded-passthrough");
+        }
+        run_git_supervised(git_bin, args, None)
+    };
+    #[cfg(unix)]
+    let already_orphaned = parent_watch() == ParentWatch::AlreadyDead;
+    #[cfg(not(unix))]
+    let already_orphaned = false;
+    if already_orphaned || !is_synchronous_headless_stream() {
+        return fallback_supervised();
+    }
+    let Some(sf_dir) = cache_root_dir().map(|d| d.join("singleflight")) else {
+        return fallback_supervised();
+    };
+
+    let (key_hash, stripe) = compute_singleflight_hash_and_stripe(git_bin, args);
+    // Fast uncontended solo lane (`99.96%` of calls): if no call is currently running in this
+    // stripe (`slot_a.lock` free), hold `slot_a.lock` and run supervised `git` directly with zero
+    // extra threads, zero `stat` scans, and zero `.flight` disk writes!
+    let active_lock_path = sf_dir.join(format!("slot_{stripe:03x}_a.lock"));
+    let open_slot_a = open_private_rw(&active_lock_path, false).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            create_private_dir_all(&sf_dir)?;
+            open_private_rw(&active_lock_path, false)
+        } else {
+            Err(e)
+        }
+    });
+    let Ok(active_lock) = open_slot_a else {
+        return fallback_supervised();
+    };
+    if active_lock.try_lock().is_ok() {
+        if crate::tools::get_recorded_route_kind() != crate::stats::ROUTE_ACCEL_LOG {
+            crate::tools::set_recorded_route_kind(crate::stats::ROUTE_SF_LEADER);
+        }
+        let timeout = configured_timeout();
+        let code = run_git_watched_group(git_bin, args, None, true, timeout, Some(args));
+        drop(active_lock);
+        return code;
+    }
+    drop(active_lock);
+
+    if stdout_and_stderr_share_target() || has_special_fifo_or_device_arg(args) {
+        return fallback_supervised();
+    }
+    arm_process_orphan_guard();
+
+    let key = format!("{key_hash:032x}");
+    let data_path = sf_dir.join(format!("{key}.flight"));
+    let arrival = monotonic_nanos();
+
+    let batch_lock_path = sf_dir.join(format!("slot_{stripe:03x}_b.lock"));
+    let Ok(lock_file) = open_private_rw(&batch_lock_path, false) else {
+        return fallback_supervised();
+    };
+    let custom_timeout = configured_timeout();
+    let deadline = Instant::now() + custom_timeout.unwrap_or(Duration::from_secs(60));
+    loop {
+        if lock_file.try_lock().is_ok() {
+            if let Some((code, body, out_len)) =
+                read_linearizable_flight(&sf_dir, &data_path, &key, arrival)
+            {
+                drop(lock_file);
+                return replay_flight_output(code, &body[..out_len], &body[out_len..]);
+            }
+            // Brief 1.1ms micro-batch window so siblings launched in the same burst record `arrival`
+            // before `started_mono` and coalesce onto this single storm leader (`30k`-file bursts!).
+            std::thread::sleep(Duration::from_micros(1_100));
+            if crate::tools::get_recorded_route_kind() != crate::stats::ROUTE_ACCEL_LOG {
+                crate::tools::set_recorded_route_kind(crate::stats::ROUTE_SF_LEADER);
+            }
+            return execute_singleflight_leader(
+                git_bin, args, &sf_dir, &data_path, &key, lock_file,
+            );
+        }
+
+        // Another storm leader currently holds `LOCK_EX` on `slot_b.lock`: block directly inside the
+        // kernel (`lock_shared`, 0% CPU) when no custom timeout is configured so ALL followers wake
+        // simultaneously the microsecond `LOCK_EX` drops and read `.flight` zero-copy!
+        if custom_timeout.is_none() {
+            if lock_file.lock_shared().is_err() {
+                return fallback_supervised();
+            }
+        } else {
+            let mut backoff_us = 100u64;
+            while lock_file.try_lock_shared().is_err() {
+                if Instant::now() >= deadline {
+                    return fallback_supervised();
+                }
+                std::thread::sleep(Duration::from_micros(backoff_us));
+                backoff_us = (backoff_us * 2).min(4_000);
+            }
+        }
+        let _ = lock_file.unlock();
+        if let Some((code, body, out_len)) =
+            read_linearizable_flight(&sf_dir, &data_path, &key, arrival)
+        {
+            return replay_flight_output(code, &body[..out_len], &body[out_len..]);
+        }
+        if Instant::now() >= deadline {
+            return fallback_supervised();
+        }
+    }
+}
+
+fn is_singleflight_env_key(b: &[u8]) -> bool {
+    b.starts_with(b"GIT_")
+        || b.starts_with(b"LC_")
+        || matches!(
+            b,
+            b"HOME"
+                | b"XDG_CONFIG_HOME"
+                | b"LANG"
+                | b"LANGUAGE"
+                | b"COLUMNS"
+                | b"PATH"
+                | b"TZ"
+                | b"NO_COLOR"
+                | b"CLICOLOR"
+                | b"CLICOLOR_FORCE"
+        )
+}
+
+fn compute_singleflight_hash_and_stripe(git_bin: &Path, args: &[OsString]) -> (u128, u16) {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(git_bin.as_os_str().as_encoded_bytes());
+    buf.push(0);
+    if let Ok(cwd) = env::current_dir() {
+        buf.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(8);
+        unsafe {
+            let mut p = environ;
+            if !p.is_null() {
+                while !(*p).is_null() {
+                    let raw = std::ffi::CStr::from_ptr(*p).to_bytes();
+                    if let Some(eq) = raw.iter().position(|&c| c == b'=') {
+                        let k = &raw[..eq];
+                        if is_singleflight_env_key(k) {
+                            pairs.push((k, &raw[eq + 1..]));
+                        }
+                    }
+                    p = p.add(1);
+                }
+            }
+        }
+        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in pairs {
+            buf.push(0);
+            buf.extend_from_slice(k);
+            buf.push(b'=');
+            buf.extend_from_slice(v);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut envs: Vec<(OsString, OsString)> = env::vars_os()
+            .filter(|(k, _)| is_singleflight_env_key(k.as_encoded_bytes()))
+            .collect();
+        envs.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+        for (k, v) in envs {
+            buf.push(0);
+            buf.extend_from_slice(k.as_encoded_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(v.as_encoded_bytes());
+        }
+    }
+    for a in args {
+        buf.push(0);
+        buf.extend_from_slice(a.as_encoded_bytes());
+    }
+    let h = fnv1a_128(&buf);
+    let x = mix64((h as u64) ^ ((h >> 64) as u64));
+    (h, (x & 0x03ff) as u16)
+}
+
+#[inline]
+fn flight_secret(sf_dir: &Path) -> Option<[u8; 32]> {
+    cache_secret_for_file(sf_dir)
+}
+
+fn flight_auth_tag(
+    secret: &[u8; 32],
+    key: &str,
+    hdr: &[u8; 36],
+    out_b: &[u8],
+    err_b: &[u8],
+) -> u64 {
+    let key_tag = keyed_fast_hash64(secret, key.as_bytes());
+    let out_tag = keyed_fast_hash64(secret, out_b);
+    let err_tag = keyed_fast_hash64(secret, err_b);
+    let mut msg = [0u8; 60];
+    msg[0..36].copy_from_slice(hdr);
+    msg[36..44].copy_from_slice(&key_tag.to_le_bytes());
+    msg[44..52].copy_from_slice(&out_tag.to_le_bytes());
+    msg[52..60].copy_from_slice(&err_tag.to_le_bytes());
+    siphash24_keyed(secret, &msg)
+}
+
+struct BoundedByteQueue {
+    inner: Mutex<(std::collections::VecDeque<Vec<u8>>, usize, bool, bool)>,
+    cv: std::sync::Condvar,
+    max_bytes: usize,
+}
+
+impl BoundedByteQueue {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new((std::collections::VecDeque::new(), 0, false, false)),
+            cv: std::sync::Condvar::new(),
+            max_bytes,
+        }
+    }
+
+    fn push(&self, chunk: Vec<u8>) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        while !g.3 && g.1 > 0 && g.1 + chunk.len() > self.max_bytes {
+            g = match self.cv.wait(g) {
+                Ok(guard) => guard,
+                Err(_) => return false,
+            };
+        }
+        if g.3 {
+            return false;
+        }
+        g.1 += chunk.len();
+        g.0.push_back(chunk);
+        self.cv.notify_all();
+        true
+    }
+
+    fn finish_producer(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.2 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut g = self.inner.lock().ok()?;
+        loop {
+            if let Some(chunk) = g.0.pop_front() {
+                g.1 = g.1.saturating_sub(chunk.len());
+                self.cv.notify_all();
+                return Some(chunk);
+            }
+            if g.2 || g.3 {
+                return None;
+            }
+            g = self.cv.wait(g).ok()?;
+        }
+    }
+
+    fn mark_reader_closed(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.0.clear();
+            g.1 = 0;
+            g.3 = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Drains `src` at wire speed into `saved` (up to `cap`) while streaming to an independent
+/// byte-bounded writer (`<= 8.25 MiB`), so a paused leader consumer never holds `{key}.lock`
+/// while `git diff | head` still receives its first bytes and `SIGPIPE` immediately.
+fn drain_and_forward(
+    mut src: impl Read,
+    q: &BoundedByteQueue,
+    cap: usize,
+    slot: &Mutex<Option<File>>,
+) -> (Vec<u8>, bool) {
+    let mut saved = Vec::new();
+    let mut unshareable = false;
+    let mut chunk = [0u8; 32_768];
+    loop {
+        let n = match src.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if !unshareable {
+            if saved.len() + n <= cap {
+                saved.extend_from_slice(&chunk[..n]);
+            } else {
+                unshareable = true;
+                saved = Vec::new();
+                drop(slot.lock().map(|mut s| s.take()));
+            }
+        }
+        if !q.push(chunk[..n].to_vec()) {
+            unshareable = true;
+            saved = Vec::new();
+            drop(slot.lock().map(|mut s| s.take()));
+            break;
+        }
+    }
+    q.finish_producer();
+    (saved, unshareable)
+}
+
+fn forward_from_queue(
+    q: &BoundedByteQueue,
+    mut sink: impl Write,
+    #[cfg(unix)] raw_fd: libc::c_int,
+) {
+    while let Some(c) = q.pop() {
+        #[cfg(unix)]
+        let ok = write_all_patient(&mut sink, &c, raw_fd).is_ok();
+        #[cfg(not(unix))]
+        let ok = sink.write_all(&c).is_ok();
+        if !ok {
+            q.mark_reader_closed();
+            return;
+        }
+    }
+    #[cfg(unix)]
+    let _ = flush_patient(&mut sink, raw_fd);
+    #[cfg(not(unix))]
+    let _ = sink.flush();
+}
+
+fn execute_singleflight_leader(
+    git_bin: &Path,
+    args: &[OsString],
+    sf_dir: &Path,
+    data_path: &Path,
+    key: &str,
+    guard: File,
+) -> i32 {
+    reset_sigpipe_default();
+    let mut cmd = Command::new(git_bin);
+    scrub_internal_zgit_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_pre_exec(&mut cmd, true, false);
+    let started_mono = monotonic_nanos();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            drop(guard);
+            direct_exec_git(git_bin, args, None);
+        }
+    };
+    #[cfg(unix)]
+    ACTIVE_LEADER_PGID.store(child.id() as i32, AtomicOrdering::Release);
+    let slot = Mutex::new(Some(guard));
+    let out_q = BoundedByteQueue::new(MAX_FLIGHT_BYTES + 262_144);
+    let err_q = BoundedByteQueue::new(MAX_FLIGHT_STDERR + 65_536);
+    let (so, se) = (child.stdout.take(), child.stderr.take());
+
+    let status = std::thread::scope(|s| {
+        let oq_ref = &out_q;
+        let eq_ref = &err_q;
+        let slot_ref = &slot;
+        let abort_spawn = |ch: &mut std::process::Child| {
+            oq_ref.mark_reader_closed();
+            eq_ref.mark_reader_closed();
+            oq_ref.finish_producer();
+            eq_ref.finish_producer();
+            drop(slot_ref.lock().map(|mut g| g.take()));
+            let _ = ch.kill();
+            let _ = ch.wait();
+            #[cfg(unix)]
+            ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
+        };
+        let h_out_fwd = std::thread::Builder::new().spawn_scoped(s, move || {
+            forward_from_queue(
+                oq_ref,
+                std::io::stdout(),
+                #[cfg(unix)]
+                libc::STDOUT_FILENO,
+            );
+        });
+        if h_out_fwd.is_err() {
+            abort_spawn(&mut child);
+            return None;
+        }
+        let h_err_fwd = std::thread::Builder::new().spawn_scoped(s, move || {
+            forward_from_queue(
+                eq_ref,
+                std::io::stderr(),
+                #[cfg(unix)]
+                libc::STDERR_FILENO,
+            );
+        });
+        if h_err_fwd.is_err() {
+            abort_spawn(&mut child);
+            return None;
+        }
+        let h_err = std::thread::Builder::new().spawn_scoped(s, move || match se {
+            Some(e) => drain_and_forward(e, eq_ref, MAX_FLIGHT_STDERR, slot_ref),
+            None => {
+                eq_ref.finish_producer();
+                (Vec::new(), false)
+            }
+        });
+        if h_err.is_err() {
+            abort_spawn(&mut child);
+            return None;
+        }
+        let (out_b, out_exceeded) = match so {
+            Some(o) => drain_and_forward(o, oq_ref, MAX_FLIGHT_BYTES, slot_ref),
+            None => {
+                oq_ref.finish_producer();
+                (Vec::new(), false)
+            }
+        };
+        let (err_b, err_exceeded) = match h_err {
+            Ok(j) => j.join().unwrap_or_default(),
+            Err(_) => {
+                eq_ref.finish_producer();
+                (Vec::new(), false)
+            }
+        };
+        let status = child.wait();
+        #[cfg(unix)]
+        ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
+        let completed_mono = monotonic_nanos();
+        if (completed_mono & 0x1f00) == 0 || out_b.len() >= 262_144 {
+            prune_stale_flights(sf_dir);
+        }
+
+        if let Ok(ref st) = status
+            && let Some(code) = st.code()
+            && !out_exceeded
+            && !err_exceeded
+            && out_b.len() + err_b.len() <= MAX_FLIGHT_BYTES
+            && let Some(secret) = flight_secret(sf_dir)
+        {
+            let mut hdr = [0u8; 36];
+            hdr[0..8].copy_from_slice(b"ZGITFLT8");
+            hdr[8..16].copy_from_slice(&started_mono.to_le_bytes());
+            hdr[16..24].copy_from_slice(&completed_mono.to_le_bytes());
+            hdr[24..28].copy_from_slice(&code.to_le_bytes());
+            hdr[28..32].copy_from_slice(&(out_b.len() as u32).to_le_bytes());
+            hdr[32..36].copy_from_slice(&(err_b.len() as u32).to_le_bytes());
+            let tag = flight_auth_tag(&secret, key, &hdr, &out_b, &err_b);
+            let mut payload = Vec::with_capacity(44 + out_b.len() + err_b.len());
+            payload.extend_from_slice(&hdr);
+            payload.extend_from_slice(&tag.to_le_bytes());
+            payload.extend_from_slice(&out_b);
+            payload.extend_from_slice(&err_b);
+            let _ = atomic_write_private(data_path, "flight", &payload, false);
+        }
+        // Publish `.flight` and release `{key}.lock` BEFORE waiting for downstream stdout/stderr drain!
+        drop(slot_ref.lock().map(|mut g| g.take()));
+        Some(status)
+    });
+    match status {
+        Some(Ok(st)) => propagate_exit_status(st),
+        Some(Err(_)) => 1,
+        None => run_git_supervised(git_bin, args, None),
+    }
+}
+
+fn read_linearizable_flight(
+    sf_dir: &Path,
+    data_path: &Path,
+    key: &str,
+    arrival_mono: u64,
+) -> Option<(i32, Vec<u8>, usize)> {
+    let mut file = open_private_ro(data_path)?;
+    let mut hdr44 = [0u8; 44];
+    file.read_exact(&mut hdr44).ok()?;
+    if &hdr44[0..8] != b"ZGITFLT8" {
+        return None;
+    }
+    let hdr: [u8; 36] = hdr44[0..36].try_into().ok()?;
+    let started_mono = le_u64(&hdr, 8);
+    let completed_mono = le_u64(&hdr, 16);
+    let now = monotonic_nanos();
+    // Strict Herlihy-Wing linearizability: `[started_mono, completed_mono]` must lie inside `[arrival_mono, now]`.
+    if started_mono < arrival_mono || completed_mono < started_mono || completed_mono > now {
+        return None;
+    }
+    let code = le_i32(&hdr, 24);
+    let out_len = le_u32(&hdr, 28) as usize;
+    let err_len = le_u32(&hdr, 32) as usize;
+    let body_len = out_len.checked_add(err_len)?;
+    if body_len > MAX_FLIGHT_BYTES {
+        return None;
+    }
+    let stored_tag = le_u64(&hdr44, 36);
+    let mut body = Vec::with_capacity(body_len);
+    file.take((body_len + 1) as u64)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() != body_len {
+        return None;
+    }
+    let secret = flight_secret(sf_dir)?;
+    let out_s = &body[..out_len];
+    let err_s = &body[out_len..];
+    (flight_auth_tag(&secret, key, &hdr, out_s, err_s) == stored_tag)
+        .then_some((code, body, out_len))
+}
+
+fn prune_stale_flights(dir: &Path) {
+    const MAX_SF_DIR_BYTES: u64 = 64 * 1024 * 1024;
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(30))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut kept_flights: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for ent in rd.flatten() {
+        let nb = ent.file_name();
+        let b = nb.as_encoded_bytes();
+        let is_tmp = contains_subslice(b, b".tmp.");
+        let is_flight = b.ends_with(b".flight");
+        if !is_tmp && !is_flight {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if mtime < cutoff {
+            let _ = fs::remove_file(ent.path());
+        } else if is_flight {
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            kept_flights.push((mtime, len, ent.path()));
+        }
+    }
+    if total_bytes > MAX_SF_DIR_BYTES {
+        kept_flights.sort_by_key(|(mt, _, _)| *mt);
+        for (_, len, p) in kept_flights {
+            if total_bytes <= MAX_SF_DIR_BYTES {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+    }
+}
+
+fn monotonic_nanos() -> u64 {
+    #[cfg(unix)]
+    unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}

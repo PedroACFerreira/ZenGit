@@ -1,0 +1,28 @@
+name: Bug report
+description: Report an issue with ZenGit (zgit), its .zgidx cache, or its git wrapper / pipe supervisor.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a ZenGit bug report! Please include the output of `zgit --doctor` on [PedroACFerreira/ZenGit](https://github.com/PedroACFerreira/ZenGit) and a minimal command reproducing the issue.
+  - type: textarea
+    id: doctor-output
+    attributes:
+      label: Output of `zgit --doctor` and `zgit --zgit-version`
+      description: Review before posting and redact any private mount or directory names you do not wish to share publicly.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps & `--verify` output
+      description: Share the git command, flags, and compare `zgit --verify <args>` vs `ZGIT_BYPASS=1 git <args>`.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

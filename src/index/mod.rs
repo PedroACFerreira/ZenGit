@@ -1,0 +1,80 @@
+//! `ZGITIDX1` zero-copy `mmap` 7-domain Bloom + DAG index, pure-Rust Git repo/config/ref
+//! resolver, lazy `4 KiB` NH-SipHash block authenticator, and multi-core streaming builder.
+
+mod build;
+mod cache;
+mod extract;
+mod mapped;
+mod probe;
+mod reach;
+mod refs;
+mod repo;
+mod walk;
+
+pub(crate) use self::{
+    build::{
+        ensure_oids_indexed, load_or_update_index, open_pending_head_window, set_active_warm_repos,
+    },
+    cache::{enforce_cache_budget, inspect_zgidx_entry, maybe_spawn_background_autowarm},
+    mapped::{MappedIndex, QueryPolicy},
+    probe::PathSet,
+    repo::{RepoContext, history_overridden_loose},
+    walk::PathWalkResult,
+};
+
+pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
+pub(super) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK4";
+pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
+pub const FORMAT_VERSION: u32 = 36;
+pub(super) const HEADER_LEN: usize = 80;
+pub(super) const WORDS_BLOCK_SHIFT: usize = 9;
+/// `512` `u64` words (`4 KiB`, 1 OS page) per independently authenticated Bloom block.
+pub(super) const WORDS_BLOCK_U64: usize = 1 << WORDS_BLOCK_SHIFT;
+pub(super) const BUILD_BATCH_SIZE: usize = 8;
+pub(super) const BUILD_CHANNEL_BATCHES: usize = 8;
+pub(super) const NONE_CID: u32 = 0x7fff_ffff;
+pub(super) const PARENT_UNINDEXED_BIT: u32 = 0x8000_0000;
+
+pub const COMMIT_FLAG_SATURATED: u16 = 1 << 0;
+pub const COMMIT_FLAG_MERGE: u16 = 1 << 1;
+pub const COMMIT_FLAG_ICASE_FOLD: u16 = 1 << 2;
+pub const COMMIT_FLAG_SHORT_SKIP: u16 = 1 << 3;
+pub const COMMIT_FLAG_RENAME_HEAVY: u16 = 1 << 4;
+pub const COMMIT_FLAG_HAS_RENAMES: u16 = 1 << 5;
+pub const COMMIT_FLAG_CONTENT_SAT: u16 = 1 << 6;
+pub const COMMIT_FLAG_COPY_HEAVY: u16 = 1 << 7;
+pub const COMMIT_FLAG_HAS_COPIES: u16 = 1 << 8;
+
+pub const REPO_FLAG_WARN_GITATTR: u32 = 1 << 2;
+pub const REPO_FLAG_CLOCK_SKEW: u32 = 1 << 3;
+pub const REPO_FLAG_HAS_GITLINKS: u32 = 1 << 4;
+pub const REPO_FLAG_HAD_COMMIT_GRAPH: u32 = 1 << 5;
+pub const REPO_FLAG_MAY_NEED_ASTEXTPLAIN: u32 = 1 << 6;
+
+pub(super) const SHORT_GRAM_BYTE_BUDGET: usize = 8_192;
+pub(super) const FAST_DEDUP_LIMIT: usize = 14_336;
+/// `2^18` words (`2 MiB` = `16M` bits) folded down by halves while bit density `<= 53%`.
+pub(super) const MAX_BLOOM_WORDS: usize = 262_144;
+pub(super) const MAX_COMMIT_CONTENT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_MERGE_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_INDEXED_BLOB_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_CHANGED_FILES_PER_COMMIT: usize = 262_144;
+
+#[inline]
+pub(super) const fn weighted_cand_words(nw: usize, fl: u16) -> usize {
+    if (fl & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_CONTENT_SAT)) != 0 {
+        if nw > 256 { nw } else { 256 }
+    } else {
+        nw
+    }
+}
+
+#[inline]
+pub(super) const fn align8(x: usize) -> usize {
+    x.saturating_add(7) & !7
+}
+
+#[inline]
+pub(super) fn checked_align8(x: usize) -> Option<usize> {
+    x.checked_add(7).map(|v| v & !7)
+}

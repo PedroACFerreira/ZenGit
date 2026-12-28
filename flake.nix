@@ -1,0 +1,32 @@
+{
+  description = "ZenGit (zgit) - A drop-in git that remembers your repo's history";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+    in {
+      packages = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "zengit";
+            version = "0.1.0";
+            src = pkgs.lib.cleanSource ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            doCheck = false; # the parity suite needs /usr/bin/git, python3 and setsid
+            meta = with pkgs.lib; {
+              description = "A drop-in git that remembers your repo's history. Millisecond git log -S and -G, with output identical to stock git.";
+              homepage = "https://github.com/PedroACFerreira/ZenGit";
+              license = with licenses; [ mit unlicense ];
+              mainProgram = "zgit";
+            };
+          };
+        });
+    };
+}
