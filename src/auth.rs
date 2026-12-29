@@ -10,7 +10,9 @@ use std::{
 
 use crate::{
     odb::Oid20,
-    sys::{create_private_dir_all, le_u64, open_private_temp},
+    sys::{
+        atomic_replace_file, create_private_dir_all, le_u64, open_private_rw, open_private_temp,
+    },
 };
 
 #[inline(always)]
@@ -242,7 +244,7 @@ pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
-/// Shared MAC tag envelope used by `.zgwalk` (`ZGITWLK4`) and `.zgmeta` (`ZGITMET2`) sidecars.
+/// Shared MAC tag envelope used by `.zgwalk` (`ZGITWLK5`) and `.zgmeta` (`ZGITMET2`) sidecars.
 #[inline]
 pub(crate) fn sidecar_body_tag(secret: &[u8; 32], body: &[u8]) -> u64 {
     let body_hash = keyed_fast_hash64(secret, body);
@@ -379,44 +381,67 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
     let k = match read_existing(&key_path) {
         KeyReadState::Valid(existing) => existing,
         KeyReadState::TransientErr => return None,
-        state @ (KeyReadState::Missing | KeyReadState::Invalid) => {
+        KeyReadState::Missing | KeyReadState::Invalid => {
             create_private_dir_all(dir).ok()?;
-            let mut fresh = [0u8; 32];
-            if !fill_os_csprng(&mut fresh) {
-                return None;
+            // Serialize key minting/healing across concurrent cold-start agents so two racers
+            // never overwrite each other's freshly minted `zgit.key`.
+            let lock_path = dir.join("zgit.key.lock");
+            let lock_file = open_private_rw(&lock_path, false).ok()?;
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if lock_file.try_lock().is_ok() {
+                    break;
+                }
+                if std::time::Instant::now() >= dl {
+                    return match read_existing(&key_path) {
+                        KeyReadState::Valid(v) => Some(v),
+                        _ => None,
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            let (mut f, tmp) = open_private_temp(&key_path, "key").ok()?;
-            if f.write_all(&fresh).is_err() || f.sync_data().is_err() {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return None;
-            }
-            drop(f);
-            if matches!(state, KeyReadState::Invalid) {
-                // Atomic overwrite avoids a window where `zgit.key` is absent or deleting a peer's
-                // freshly minted key via a pre-delete race.
-                let _ = fs::rename(&tmp, &key_path);
-                let _ = fs::remove_file(&tmp);
-            } else {
-                match fs::hard_link(&tmp, &key_path) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&tmp);
+            let rechecked = match read_existing(&key_path) {
+                KeyReadState::Valid(v) => Some(v),
+                KeyReadState::TransientErr => return None,
+                state @ (KeyReadState::Missing | KeyReadState::Invalid) => {
+                    let mut fresh = [0u8; 32];
+                    if !fill_os_csprng(&mut fresh) {
+                        return None;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let (mut f, tmp) = open_private_temp(&key_path, "key").ok()?;
+                    if f.write_all(&fresh).is_err() || f.sync_data().is_err() {
+                        drop(f);
                         let _ = fs::remove_file(&tmp);
+                        return None;
                     }
-                    Err(_) => {
-                        if !key_path.exists() {
-                            let _ = fs::rename(&tmp, &key_path);
+                    drop(f);
+                    if matches!(state, KeyReadState::Invalid) {
+                        let _ = atomic_replace_file(&tmp, &key_path);
+                        let _ = fs::remove_file(&tmp);
+                    } else {
+                        match fs::hard_link(&tmp, &key_path) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                            Err(_) => {
+                                if !key_path.exists() {
+                                    let _ = atomic_replace_file(&tmp, &key_path);
+                                }
+                                let _ = fs::remove_file(&tmp);
+                            }
                         }
-                        let _ = fs::remove_file(&tmp);
+                    }
+                    match read_existing(&key_path) {
+                        KeyReadState::Valid(v) => Some(v),
+                        _ => None,
                     }
                 }
-            }
-            match read_existing(&key_path) {
-                KeyReadState::Valid(v) => v,
-                _ => return None,
-            }
+            };
+            drop(lock_file);
+            rechecked?
         }
     };
     if let Ok(mut g) = SECRET_CACHE.lock() {

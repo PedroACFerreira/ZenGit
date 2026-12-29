@@ -830,7 +830,7 @@ impl MappedIndex {
             return None;
         }
         let mut hit_oid: Option<Oid20> = None;
-        if name == "HEAD" && !repo.has_ambiguous_head_ref() {
+        if matches!(name, "HEAD" | "@") && !repo.has_ambiguous_head_ref() {
             hit_oid = repo.head_oid;
         } else {
             if name.len() == 40

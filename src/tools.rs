@@ -14,16 +14,17 @@ use crate::{
     cli::{CacheAction, CommandRoute, ConfigFacts, MetaCmd, MetaTarget, classify_invocation},
     guard::scrub_internal_zgit_env,
     index::{
-        FORMAT_VERSION, MappedIndex, RepoContext, enforce_cache_budget, inspect_zgidx_entry,
-        load_or_update_index, set_active_warm_repos,
+        FORMAT_VERSION, MappedIndex, RepoContext, WALK_MAGIC, enforce_cache_budget,
+        inspect_zgidx_entry, load_or_update_index, set_active_warm_repos,
     },
     odb::{
-        ZERO_OID, compute_odb_meta_fingerprint, hex_oid, inspect_commit_graph_chain,
+        ZERO_OID, compute_odb_and_shallow_fingerprints, hex_oid, inspect_commit_graph_chain,
         inspect_commit_graph_file, inspect_pack_store,
     },
     sys::{
-        atomic_write_private, cache_root_dir, create_private_dir_all, heal_cache_permissions,
-        is_removable_mount_path, open_private_ro, open_private_rw, user_home_dir,
+        atomic_replace_file, atomic_write_private, cache_root_dir, create_private_dir_all,
+        heal_cache_permissions, is_removable_mount_path, open_private_ro, open_private_rw,
+        user_home_dir,
     },
     wrapper::is_zgit_shim_binary,
 };
@@ -74,7 +75,8 @@ USAGE:
 
 ZGIT COMMANDS:
   zgit --verify <git args...>        Prove byte-for-byte stdout, stderr, & status parity vs stock `git`
-  zgit --bench [REPO_DIR]            Benchmark cold index build + warm `-S`/`-G` speedups
+  zgit --bench [--json] [--min-speedup <X>] [REPO_DIR]
+                                     Interleaved ABBA benchmark + RSS & parity gate vs stock `git`
   zgit --doctor                      Inspect repo index, commit-graph Bloom status, & agent setup
   zgit --rebuild-index               Force-rebuild the external `ZGITIDX1` cache for this repo
   zgit --cache [--status|--gc|--warm [DIR]|--json]
@@ -189,11 +191,12 @@ fn run_doctor(git_bin: &Path, t: &MetaTarget) -> i32 {
         if let Some(wp) = repo.worktree_walk_path() {
             heal_cache_permissions(&wp);
         }
-        let cur_fp = compute_odb_meta_fingerprint(&repo.common_git_dir);
+        let cur_fps = compute_odb_and_shallow_fingerprints(&repo.common_git_dir);
         match MappedIndex::open(&cp).filter(|m| m.verify_words()) {
             Some(idx) => {
                 let (sat, mrg) = idx.saturated_and_merge_counts();
-                let current = cur_fp.is_some_and(|fp| idx.cg_fp == fp)
+                let current = cur_fps
+                    .is_some_and(|(fp, sh)| idx.cg_fp == fp && idx.shallow_fp == sh)
                     && repo
                         .head_oid
                         .is_some_and(|h| idx.has_current_walk(&repo, &h));
@@ -343,15 +346,26 @@ fn status_tuple(s: ExitStatus) -> (Option<i32>, Option<i32>) {
     }
 }
 
-fn run_clean_subproc(
+struct SubprocRun {
+    output: std::process::Output,
+    elapsed_ms: f64,
+    peak_rss_kib: Option<u64>,
+}
+
+fn run_clean_subproc_with_rss(
     bin: &Path,
     args: &[OsString],
     git_bin_env: Option<&Path>,
     route_file: Option<&Path>,
-) -> Option<(std::process::Output, f64)> {
+) -> Option<SubprocRun> {
     let mut cmd = Command::new(bin);
     scrub_internal_zgit_env(&mut cmd);
-    cmd.env("GIT_PAGER", "cat").args(args).stdin(Stdio::null());
+    cmd.env("GIT_PAGER", "cat")
+        .env("ZGIT_NO_STATS", "1")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(gb) = git_bin_env {
         // When spawning `self_exe` (`zgit`), clear `ZGIT_SEEN_BINS` so child `zgit` exercises `gb` directly.
         cmd.env_remove("ZGIT_SEEN_BINS");
@@ -361,8 +375,71 @@ fn run_clean_subproc(
         cmd.env("ZGIT_REPORT_ROUTE_FILE", rf);
     }
     let t0 = Instant::now();
-    let out = cmd.output().ok()?;
-    Some((out, t0.elapsed().as_secs_f64() * 1000.0))
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = cmd.spawn().ok()?;
+        let pid = child.id() as libc::pid_t;
+        let mut out_pipe = child.stdout.take()?;
+        let mut err_pipe = child.stderr.take()?;
+        drop(child.stdin.take());
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        std::thread::scope(|s| {
+            let h_err = s.spawn(|| {
+                let mut v = Vec::new();
+                let _ = err_pipe.read_to_end(&mut v);
+                v
+            });
+            let _ = out_pipe.read_to_end(&mut stdout);
+            stderr = h_err.join().unwrap_or_default();
+        });
+        let mut raw_status: libc::c_int = 0;
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let rc = loop {
+            let r = unsafe { libc::wait4(pid, &mut raw_status, 0, &mut ru) };
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        };
+        std::mem::forget(child);
+        if rc < 0 {
+            return None;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(target_os = "macos")]
+        let rss_kib = (ru.ru_maxrss.max(0) as u64) / 1024;
+        #[cfg(not(target_os = "macos"))]
+        let rss_kib = ru.ru_maxrss.max(0) as u64;
+        Some(SubprocRun {
+            output: std::process::Output {
+                status: ExitStatus::from_raw(raw_status),
+                stdout,
+                stderr,
+            },
+            elapsed_ms,
+            peak_rss_kib: Some(rss_kib),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let out = cmd.output().ok()?;
+        Some(SubprocRun {
+            output: out,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            peak_rss_kib: None,
+        })
+    }
+}
+
+fn run_clean_subproc(
+    bin: &Path,
+    args: &[OsString],
+    git_bin_env: Option<&Path>,
+    route_file: Option<&Path>,
+) -> Option<(std::process::Output, f64)> {
+    run_clean_subproc_with_rss(bin, args, git_bin_env, route_file).map(|r| (r.output, r.elapsed_ms))
 }
 
 fn run_verify(git_bin: &Path, git_args: &[OsString]) -> i32 {
@@ -444,6 +521,22 @@ fn run_verify(git_bin: &Path, git_args: &[OsString]) -> i32 {
     }
 }
 
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
     let global_prefix = &t.global_args;
     let Some(repo) = RepoContext::resolve(
@@ -461,23 +554,34 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
     };
 
     if repo.cfg.passthrough_only || repo.cfg.index_off {
-        println!(
-            "ZGITIDX1 index is not used in this repository (partial clone, grafted, replaced, custom ODB, or SHA-256); nothing to benchmark."
-        );
+        if t.bench_json {
+            println!(
+                "{{\"skipped\":true,\"reason\":\"passthrough_only_or_index_off\",\"repo\":\"{}\"}}",
+                json_escape_str(&repo.common_git_dir.display().to_string())
+            );
+        } else {
+            println!(
+                "ZGITIDX1 index is not used in this repository (partial clone, grafted, replaced, custom ODB, or SHA-256); nothing to benchmark."
+            );
+        }
         return 0;
     }
-    println!("Benchmarking repo: {}", repo.common_git_dir.display());
+    if !t.bench_json {
+        println!("Benchmarking repo: {}", repo.common_git_dir.display());
+    }
     let t_build = Instant::now();
     let Some(idx) = load_or_update_index(git_bin, &repo, global_prefix, true) else {
         eprintln!("zgit: index build failed (or repository has no commits)");
         return 1;
     };
-    println!(
-        "Cold ZGITIDX1 build: {} commits in {:.1} ms ({:.2} MiB)\n",
-        idx.num_commits(),
-        t_build.elapsed().as_secs_f64() * 1000.0,
-        idx.file_len() as f64 / (1024.0 * 1024.0)
-    );
+    let cold_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+    if !t.bench_json {
+        println!(
+            "Cold ZGITIDX1 build: {} commits in {cold_build_ms:.1} ms ({:.2} MiB)\n",
+            idx.num_commits(),
+            idx.file_len() as f64 / (1024.0 * 1024.0)
+        );
+    }
 
     let sample_tok = {
         let mut probe_args = global_prefix.clone();
@@ -550,52 +654,158 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
         ),
     ];
 
-    println!(
-        "{:<30} {:>11} {:>11} {:>9}   Parity\n{}",
-        "Query",
-        "git (ms)",
-        "zgit (ms)",
-        "Speedup",
-        "-".repeat(76)
-    );
+    if !t.bench_json {
+        println!(
+            "{:<30} {:>10} {:>10} {:>8} {:>10}   Parity (ABBAx3)\n{}",
+            "Query",
+            "git (ms)",
+            "zgit (ms)",
+            "Speedup",
+            "RSS (MiB)",
+            "-".repeat(90)
+        );
+    }
+    let mut speedups = Vec::with_capacity(cases.len());
+    let mut json_cases = Vec::with_capacity(cases.len());
+
     for (label, q_args) in cases {
         let mut full_args = global_prefix.clone();
         full_args.extend(q_args.iter().map(OsString::from));
 
-        let (mut g_times, mut z_times) = ([0.0f64; 3], [0.0f64; 3]);
-        let (mut g_out, mut z_out) = (None, None);
-        for k in 0..3 {
-            let Some((go, gms)) = run_clean_subproc(git_bin, &full_args, None, None) else {
+        // 1 untimed warmup pair (still verified byte-for-byte!) so page cache is fair before ABBA.
+        let Some(w_git) = run_clean_subproc_with_rss(git_bin, &full_args, None, None) else {
+            return 1;
+        };
+        let Some(w_zgit) = run_clean_subproc_with_rss(&self_exe, &full_args, Some(git_bin), None)
+        else {
+            return 1;
+        };
+        if status_tuple(w_git.output.status) != status_tuple(w_zgit.output.status)
+            || w_git.output.stdout != w_zgit.output.stdout
+            || w_git.output.stderr != w_zgit.output.stderr
+        {
+            eprintln!("PARITY FAILURE on warmup benchmark query `{label}`!");
+            return 1;
+        }
+        let ref_status = status_tuple(w_git.output.status);
+        let ref_stdout = w_git.output.stdout;
+        let ref_stderr = w_git.output.stderr;
+
+        // 3 interleaved ABBA rounds (`git -> zgit -> zgit -> git` = 6 samples each) to cancel
+        // CPU thermal throttling, frequency scaling, and background scheduling drift.
+        const ROUNDS: usize = 3;
+        let mut g_times = [0.0f64; ROUNDS * 2];
+        let mut z_times = [0.0f64; ROUNDS * 2];
+        let mut g_rss_max: Option<u64> = w_git.peak_rss_kib;
+        let mut z_rss_max: Option<u64> = w_zgit.peak_rss_kib;
+
+        for r in 0..ROUNDS {
+            let Some(a1) = run_clean_subproc_with_rss(git_bin, &full_args, None, None) else {
                 return 1;
             };
-            let Some((zo, zms)) = run_clean_subproc(&self_exe, &full_args, Some(git_bin), None)
+            let Some(b1) = run_clean_subproc_with_rss(&self_exe, &full_args, Some(git_bin), None)
             else {
                 return 1;
             };
-            g_times[k] = gms;
-            z_times[k] = zms;
-            g_out = Some(go);
-            z_out = Some(zo);
+            let Some(b2) = run_clean_subproc_with_rss(&self_exe, &full_args, Some(git_bin), None)
+            else {
+                return 1;
+            };
+            let Some(a2) = run_clean_subproc_with_rss(git_bin, &full_args, None, None) else {
+                return 1;
+            };
+            for sample in [&a1, &b1, &b2, &a2] {
+                if status_tuple(sample.output.status) != ref_status
+                    || sample.output.stdout != ref_stdout
+                    || sample.output.stderr != ref_stderr
+                {
+                    eprintln!("PARITY FAILURE on ABBA benchmark query `{label}` (round {r})!");
+                    return 1;
+                }
+            }
+            g_times[r * 2] = a1.elapsed_ms;
+            g_times[r * 2 + 1] = a2.elapsed_ms;
+            z_times[r * 2] = b1.elapsed_ms;
+            z_times[r * 2 + 1] = b2.elapsed_ms;
+            if let Some(kib) = a1.peak_rss_kib.into_iter().chain(a2.peak_rss_kib).max() {
+                g_rss_max = Some(g_rss_max.map_or(kib, |m| m.max(kib)));
+            }
+            if let Some(kib) = b1.peak_rss_kib.into_iter().chain(b2.peak_rss_kib).max() {
+                z_rss_max = Some(z_rss_max.map_or(kib, |m| m.max(kib)));
+            }
         }
         g_times.sort_by(f64::total_cmp);
         z_times.sort_by(f64::total_cmp);
-        let (g_out, z_out) = (g_out.unwrap(), z_out.unwrap());
+        let g_med = 0.5 * (g_times[2] + g_times[3]);
+        let z_med = 0.5 * (z_times[2] + z_times[3]);
+        let g_iqr = g_times[4] - g_times[1];
+        let z_iqr = z_times[4] - z_times[1];
+        let sp = g_med / z_med.max(0.01);
+        speedups.push(sp);
 
-        if status_tuple(g_out.status) != status_tuple(z_out.status)
-            || g_out.stdout != z_out.stdout
-            || g_out.stderr != z_out.stderr
-        {
-            eprintln!("PARITY FAILURE on benchmark query `{label}`!");
-            return 1;
+        if t.bench_json {
+            let g_rss_json = g_rss_max
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let z_rss_json = z_rss_max
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            json_cases.push(format!(
+                "{{\"query\":\"{}\",\"git_median_ms\":{g_med:.3},\"git_iqr_ms\":{g_iqr:.3},\"zgit_median_ms\":{z_med:.3},\"zgit_iqr_ms\":{z_iqr:.3},\"speedup\":{sp:.3},\"git_peak_rss_kib\":{g_rss_json},\"zgit_peak_rss_kib\":{z_rss_json},\"stdout_bytes\":{},\"abba_samples\":6,\"parity_exact\":true}}",
+                json_escape_str(label),
+                ref_stdout.len()
+            ));
+        } else {
+            let rss_col = match z_rss_max {
+                Some(kib) => format!("{:>9.1}", kib as f64 / 1024.0),
+                None => "      n/a".to_string(),
+            };
+            println!(
+                "{:<30} {:>10.2} {:>10.2} {:>7.1}x {rss_col}   EXACT ({} B)",
+                label,
+                g_med,
+                z_med,
+                sp,
+                ref_stdout.len()
+            );
         }
+    }
+
+    let geomean_speedup = speedups
+        .iter()
+        .map(|s| s.max(1e-6).ln())
+        .sum::<f64>()
+        .mul_add(1.0 / (speedups.len().max(1) as f64), 0.0)
+        .exp();
+    let gate_ok = t
+        .bench_min_speedup
+        .is_none_or(|min_s| geomean_speedup >= min_s);
+
+    if t.bench_json {
+        let min_json = t
+            .bench_min_speedup
+            .map(|m| format!("{m:.3}"))
+            .unwrap_or_else(|| "null".to_string());
         println!(
-            "{:<30} {:>11.2} {:>11.2} {:>8.1}x   EXACT ({} B)",
-            label,
-            g_times[1],
-            z_times[1],
-            g_times[1] / z_times[1].max(0.01),
-            z_out.stdout.len()
+            "{{\"repo\":\"{}\",\"commits\":{},\"index_bytes\":{},\"cold_build_ms\":{cold_build_ms:.3},\"protocol\":\"ABBAx3\",\"geomean_speedup\":{geomean_speedup:.3},\"min_speedup_gate\":{min_json},\"gate_passed\":{gate_ok},\"parity_exact\":true,\"cases\":[{}]}}",
+            json_escape_str(&repo.common_git_dir.display().to_string()),
+            idx.num_commits(),
+            idx.file_len(),
+            json_cases.join(",")
         );
+    } else {
+        println!(
+            "{}\nGeometric-mean ABBA speedup: {geomean_speedup:.2}x (35/35 runs byte-identical)",
+            "-".repeat(90)
+        );
+    }
+    if let Some(min_s) = t.bench_min_speedup
+        && !gate_ok
+    {
+        eprintln!(
+            "zgit: ABBA benchmark gate FAILED: geomean speedup {geomean_speedup:.2}x < required {min_s:.2}x"
+        );
+        return 1;
     }
     0
 }
@@ -681,14 +891,17 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
     let (git_shim, zgit_link) = (local_bin.join(git_name), local_bin.join(zgit_name));
 
     let stock_dir = git_bin.parent();
+    let canon_local = fs::canonicalize(&local_bin).unwrap_or_else(|_| local_bin.clone());
+    let canon_stock = stock_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
     let local_bin_ahead = env::var_os("PATH").is_some_and(|p| {
         let mut saw_local = false;
         for dir in env::split_paths(&p) {
-            if dir == local_bin {
+            let cdir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if dir == local_bin || cdir == canon_local {
                 saw_local = true;
                 break;
             }
-            if stock_dir == Some(dir.as_path()) || dir.join(git_name).is_file() {
+            if canon_stock.as_deref() == Some(cdir.as_path()) || dir.join(git_name).is_file() {
                 return false;
             }
         }
@@ -788,7 +1001,7 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
         if zgit_link.symlink_metadata().is_err() {
             let _ = link_or_copy_shim(&self_exe, &zgit_link);
         }
-        if let Err(e) = fs::rename(&staged, &git_shim) {
+        if let Err(e) = atomic_replace_file(&staged, &git_shim) {
             let _ = fs::remove_file(&staged);
             eprintln!("zgit: failed to activate shim {}: {e}", git_shim.display());
             return 1;
@@ -1020,7 +1233,8 @@ fn run_cache_cmd(git_bin: &Path, action: CacheAction) -> i32 {
                                     }
                                 }
                             }
-                            let _ = fs::remove_file(&lock_sp);
+                            // Release `lf` without unlinking `lock_sp`: unlinking a held flock file
+                            // allows concurrent processes to open+lock a new inode at the same path!
                             drop(lf);
                         }
                     } else {
@@ -1030,40 +1244,27 @@ fn run_cache_cmd(git_bin: &Path, action: CacheAction) -> i32 {
                             .and_then(|m| now.duration_since(m).ok())
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let is_expired_tmp =
-                            (fname.contains(".tmp.") || ext == "autowarm") && age_secs >= 300;
+                        let is_expired_tmp = (fname.contains(".tmp.")
+                            || fname.contains(".retire.")
+                            || ext == "autowarm")
+                            && age_secs >= 300;
                         let invalid_walk_magic = ext == "zgwalk"
                             && open_private_ro(&p).is_some_and(|mut wf| {
                                 let mut m8 = [0u8; 8];
                                 std::io::Read::read_exact(&mut wf, &mut m8).is_err()
-                                    || &m8 != b"ZGITWLK4"
+                                    || &m8 != WALK_MAGIC
                             });
                         let is_expired_walk =
                             (ext == "zgwalk" && age_secs >= 14 * 86_400) || invalid_walk_magic;
-                        let mut orphan_lock_guard: Option<fs::File> = None;
                         let is_orphan_sidecar = age_secs >= 300
-                            && ((ext == "zgmeta" && !p.with_extension("zgidx").exists())
-                                || (fname.ends_with(".zgidx.lock")
-                                    && !Path::new(fname.trim_end_matches(".lock"))
-                                        .file_name()
-                                        .is_some_and(|n| root.join(n).exists())
-                                    && {
-                                        if let Ok(lf) = open_private_rw(&p, false)
-                                            && lf.try_lock().is_ok()
-                                        {
-                                            orphan_lock_guard = Some(lf);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }));
+                            && ext == "zgmeta"
+                            && !p.with_extension("zgidx").exists();
                         if is_expired_tmp || is_expired_walk || is_orphan_sidecar {
                             reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
                             if fs::remove_file(&p).is_ok() {
                                 removed_files += 1;
                             }
                         }
-                        drop(orphan_lock_guard);
                     }
                 }
             }

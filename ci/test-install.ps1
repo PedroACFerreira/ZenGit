@@ -42,9 +42,19 @@ try {
     $path_full = Get-RawPath
     Assert (@($path_full.Split(';') | Where-Object { $_ -eq $prefix }).Count -eq 1) 'the folder is on the user PATH once'
 
-    & $install -Prefix $prefix -Mode auto
-    Assert ((Get-RawPath) -ceq $path_full) 'a second run leaves PATH alone'
-    Assert ((Get-Hash "$git.bak-pre-zgit") -eq (Get-Hash $foreign)) 'a second run leaves the backup alone'
+    # Hold zgit.exe and git.exe open with Windows loader sharing (Read | Delete, no Write) to
+    # prove live-process upgrades succeed while agents are actively executing zgit.exe/git.exe.
+    $held_zgit = [IO.File]::Open((Join-Path $prefix 'zgit.exe'), 'Open', 'Read', 'Read, Delete')
+    $held_git  = [IO.File]::Open($git, 'Open', 'Read', 'Read, Delete')
+    try {
+        & $install -Prefix $prefix -Mode auto
+    } finally {
+        $held_git.Dispose()
+        $held_zgit.Dispose()
+    }
+    Assert ((Get-RawPath) -ceq $path_full) 'a live-locked upgrade leaves PATH alone'
+    Assert ((Get-Hash "$git.bak-pre-zgit") -eq (Get-Hash $foreign)) 'a live-locked upgrade leaves the backup alone'
+    Assert ("$(& (Join-Path $prefix 'zgit.exe') --zgit-version)" -match 'zgit') 'upgraded zgit.exe still runs'
 
     & $install -Prefix $prefix -Mode zgit-only
     Assert ((Get-Hash $git) -eq (Get-Hash $foreign)) 'a lesser mode restores the previous git.exe'

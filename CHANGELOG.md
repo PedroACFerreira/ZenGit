@@ -2,6 +2,22 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## v0.1.2 (2026-12-29)
+
+Multi-agent worktree scale, shift-left verification, cross-OS resilience, and differential parity release (`ZGITIDX1 v37`, `ZGITWLK5`).
+
+### Multi-Agent Factory & Worktree Scale (`ZGITIDX1 v37` & `ZGITWLK5`)
+
+- **Zero-sidecar linear worktrees & $O(\log N)$ `git bisect` walks (`REPO_FLAG_MAIN_WALK_LINEAR`):** Linked agent worktrees stacked on a linear `main` branch or detached on `main~k` during parallel `git bisect` resolve their full history walk directly in memory from `ZGITIDX1` with zero `.zgwalk` disk writes, eliminating sidecar churn across tens of thousands of ephemeral agent worktrees.
+- **Trunk-anchored fast-forward up to 1,000,000 commits & 256-commit pending window:** `try_linear_fast_forward` scales from `64` to `1,000,000` linear commits via metadata-only ODB reads, inline pending tip resolution scales to `256` commits when a commit-graph is present, linked worktrees advance `(main_head, main_walk)` automatically when `main` fast-forwards, primary-worktree `git bisect` preserves `main_head`, and rewritten/pruned histories auto-compact dead commits (`REPO_FLAG_COMPLETE_DAG`).
+- **OID-stable `ZGITWLK5`, bounded maintenance leases, & Windows live-mapped replacement:** Non-linear branch sidecars (`ZGITWLK5`) store `[Oid20]` keyed by `(common_git_dir, head_oid)` (never invalidated when `main` advances) with a 128-file LRU cap and `.maint.lock` throttling; Windows `.zgidx` updates rename live memory-mapped indexes aside (`.retire.<pid>.<seq>`) and read `packed-refs` without holding file-mapping locks.
+
+### Differential Parity, Object Integrity, Supervision, & Shift-Left Gates
+
+- **Exact Git parity & cryptographic ODB verification:** Submodule `160000` gitlink `--diff-filter=A/D -- submod/` and `100644 <-> 160000` file-to-gitlink mode transitions, non-ASCII regex & `grep.ignoreCase` + Turkic locale guards, `@` revision resolution, external `mailmap.file` / `grafts` / `info/attributes` stamps, symlinked `.git` & subdirectory `rev-parse --git-dir` / `--git-common-dir`, strict `-C` searchability & `show-ref --verify` object existence checks, post-global-flag `git` shim `--verify` passthrough, and full SHA-1 verification on loose objects and pack trailers.
+- **Hardened headless supervision & `ZGITFLT8` linearizable singleflight:** Synchronized `SIGTERM -> SIGKILL` orphan escalation with Linux `D`-state I/O protection and `1.5s` signal cleanup grace, headless pipe singleflight inside IDE PTY hosts, orthogonal `4,096`-file batch locks, trailing `.git/index` SHA-1 + submodule `HEAD`/`index` state stamps, `SIGPIPE`/`SIGINT`-safe leader publishing, and streaming `.rodata` companion verification (`src/companions.rs`).
+- **Interleaved ABBA `--bench` gate, `.agents/skills`, & 53 parity/shift-left suites:** `zgit --bench [--json] [--min-speedup <X>]` executes 3 interleaved ABBA rounds (`git -> zgit -> zgit -> git`, 35 live parity assertions, Peak RSS, IQR, and fail-closed geomean speedup gating), ships `.agents/skills/zengit/SKILL.md`, hardens macOS/POSIX `install.sh` and Windows `install.ps1` live-`.exe` upgrades, and verifies Z3-proved invariants, automated fault injection, and deterministic multi-agent simulations across Linux, macOS, and Windows.
+
 ## v0.1.1 (2026-12-29)
 
 Speedup, parity, security, mobile UX, and packaging release following a 4-lane adversarial audit of `ZenGit v0.1.0`.

@@ -1,4 +1,4 @@
-//! `.zgmeta` (`ZGITMET2`) and `.zgwalk` (`ZGITWLK4`) sidecars, cache budget enforcement,
+//! `.zgmeta` (`ZGITMET2`) and `.zgwalk` (`ZGITWLK5`) sidecars, cache budget enforcement,
 //! orphan/temp sweeping, and detached `ionice`/`nice` background autowarm spawning.
 
 use std::{
@@ -38,10 +38,11 @@ fn zgidx_stat_stamp(meta: &fs::Metadata) -> [u8; 32] {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        out[0..8].copy_from_slice(&meta.ino().to_le_bytes());
-        out[8..16].copy_from_slice(&meta.len().to_le_bytes());
-        out[16..24].copy_from_slice(&meta.mtime().to_le_bytes());
-        out[24..32].copy_from_slice(&meta.mtime_nsec().to_le_bytes());
+        out[0..8].copy_from_slice(&meta.dev().to_le_bytes());
+        out[8..16].copy_from_slice(&meta.ino().to_le_bytes());
+        out[16..24].copy_from_slice(&meta.len().to_le_bytes());
+        out[24..28].copy_from_slice(&(meta.mtime() as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(meta.mtime_nsec() as u32).to_le_bytes());
     }
     #[cfg(windows)]
     {
@@ -53,6 +54,12 @@ fn zgidx_stat_stamp(meta: &fs::Metadata) -> [u8; 32] {
     #[cfg(not(any(unix, windows)))]
     {
         out[8..16].copy_from_slice(&meta.len().to_le_bytes());
+        if let Ok(mt) = meta.modified()
+            && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            out[16..24].copy_from_slice(&d.as_secs().to_le_bytes());
+            out[24..28].copy_from_slice(&d.subsec_nanos().to_le_bytes());
+        }
     }
     out
 }
@@ -135,23 +142,21 @@ pub(super) fn read_repo_meta_sidecar(cache_path: &Path) -> Option<PathBuf> {
 
 pub(super) fn write_worktree_walk_sidecar(
     repo: &RepoContext,
-    idx: &MappedIndex,
+    _idx: &MappedIndex,
     head: &Oid20,
     walk: &[Oid20],
 ) -> Option<()> {
-    let sidecar = repo.worktree_walk_path()?;
+    if walk.is_empty() || u32::try_from(walk.len()).is_err() {
+        return None;
+    }
+    let sidecar = repo.walk_sidecar_path(head)?;
     let secret = cache_secret_for_file(&sidecar)?;
-    let cids: Vec<u32> = walk
-        .iter()
-        .map(|o| idx.lookup_oid(o).and_then(|c| u32::try_from(c).ok()))
-        .collect::<Option<_>>()?;
-    let mut payload = Vec::with_capacity(48 + cids.len() * 4);
+    let mut payload = Vec::with_capacity(40 + walk.len() * 20);
     payload.extend_from_slice(WALK_MAGIC);
     payload.extend_from_slice(head);
-    payload.extend_from_slice(&(idx.core_tag ^ idx.words_tag).to_le_bytes());
-    payload.extend_from_slice(&(cids.len() as u32).to_le_bytes());
-    for cid in cids {
-        payload.extend_from_slice(&cid.to_le_bytes());
+    payload.extend_from_slice(&(walk.len() as u32).to_le_bytes());
+    for oid in walk {
+        payload.extend_from_slice(oid);
     }
     let tag = sidecar_body_tag(&secret, &payload[8..]);
     payload.extend_from_slice(&tag.to_le_bytes());
@@ -193,7 +198,33 @@ pub fn inspect_zgidx_entry(path: &Path) -> ZgidxHeaderSummary {
     }
 }
 
+fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::File> {
+    let lock_path = dir.join(".maint.lock");
+    let mut lf = open_private_rw(&lock_path, false).ok()?;
+    lf.try_lock().ok()?;
+    let now = SystemTime::now();
+    if let Ok(m) = lf.metadata()
+        && m.len() > 0
+        && let Ok(mt) = m.modified()
+        && now.duration_since(mt).unwrap_or_default() < min_interval
+    {
+        return None;
+    }
+    let _ = lf.set_len(0);
+    let _ = lf.write_all(b"1");
+    let _ = lf.set_modified(now);
+    Some(lf)
+}
+
+pub(super) fn enforce_cache_budget_throttled(dir: &Path) -> (usize, u64) {
+    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(30)) else {
+        return (0, 0);
+    };
+    enforce_cache_budget(dir)
+}
+
 pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
+    const MAX_WALK_SIDECARS: usize = 128;
     let max_mb: u64 = env::var("ZGIT_CACHE_MAX_MB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -211,9 +242,11 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut total_bytes: u64 = 0;
     let mut raw_files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut walk_files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("zgidx") {
+        let ext = p.extension().and_then(|e| e.to_str());
+        if !matches!(ext, Some("zgidx" | "zgwalk")) {
             continue;
         }
         let Ok(meta) = ent.metadata() else { continue };
@@ -222,10 +255,35 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
         }
         let len = meta.len();
         total_bytes = total_bytes.saturating_add(len);
-        raw_files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), len, p));
+        let mt = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if ext == Some("zgwalk") {
+            walk_files.push((mt, len, p));
+        } else {
+            raw_files.push((mt, len, p));
+        }
+    }
+    let mut removed_files = 0usize;
+    let mut reclaimed = 0u64;
+    if walk_files.len() > MAX_WALK_SIDECARS || total_bytes > budget_bytes {
+        walk_files.sort_by_key(|(mt, _, _)| *mt);
+        let mut remaining_walks = walk_files.len();
+        for (mtime, len, wp) in walk_files {
+            if remaining_walks <= MAX_WALK_SIDECARS && total_bytes <= budget_bytes {
+                break;
+            }
+            if mtime >= fresh_protect && remaining_walks <= MAX_WALK_SIDECARS * 2 {
+                continue;
+            }
+            if fs::remove_file(&wp).is_ok() {
+                remaining_walks = remaining_walks.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(len);
+                reclaimed = reclaimed.saturating_add(len);
+                removed_files += 1;
+            }
+        }
     }
     if total_bytes <= budget_bytes {
-        return (0, 0);
+        return (removed_files, reclaimed);
     }
     let mut entries: Vec<(bool, SystemTime, u64, PathBuf)> = Vec::with_capacity(raw_files.len());
     for (mtime, len, p) in raw_files {
@@ -252,8 +310,6 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
     }
     // Evict stale/dead entries first (`false < true`), then oldest `mtime` first.
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut removed_files = 0usize;
-    let mut reclaimed = 0u64;
     for (alive, mtime, len, p) in entries {
         if total_bytes <= budget_bytes {
             break;
@@ -286,6 +342,9 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
 }
 
 pub(super) fn sweep_stale_cache_temps(dir: &Path) {
+    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(60)) else {
+        return;
+    };
     let now = SystemTime::now();
     let tmp_cut = now
         .checked_sub(Duration::from_secs(3600))
@@ -300,6 +359,11 @@ pub(super) fn sweep_stale_cache_temps(dir: &Path) {
     for ent in rd.flatten() {
         let name = ent.file_name();
         let nb = name.as_encoded_bytes();
+        let is_retire = nb.windows(8).any(|w| w == b".retire.");
+        if is_retire {
+            let _ = fs::remove_file(ent.path());
+            continue;
+        }
         let is_zgit_tmp = nb.windows(11).any(|w| w == b".zgidx.tmp.")
             || nb.windows(12).any(|w| w == b".zgmeta.tmp.")
             || nb.windows(12).any(|w| w == b".zgwalk.tmp.")

@@ -40,6 +40,7 @@ targets = required + [
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/feature_request.yml",
     "skills/zengit/SKILL.md",
+    ".agents/skills/zengit/SKILL.md",
 ]
 if missing := [r for r in targets if not (root / r).is_file()]:
     sys.exit(print(f"FAIL: missing target files in set-repo-url.sh: {missing}", file=sys.stderr) or 1)

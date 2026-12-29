@@ -238,11 +238,20 @@ impl MappedIndex {
         if self.maintenance_flags == 0 && !using_walk_sidecar {
             return;
         }
-        if (self.maintenance_flags & MAINT_NEEDS_PERM_HEAL) != 0 {
-            heal_cache_permissions(cp);
-        }
         if using_walk_sidecar && let Some(wp) = repo.worktree_walk_path() {
             maintain_walk_sidecar(&wp);
+        }
+        if self.maintenance_flags == 0 {
+            return;
+        }
+        let Ok(lf) = crate::sys::open_private_rw(&cp.with_extension("zgidx.lock"), false) else {
+            return;
+        };
+        if lf.try_lock().is_err() {
+            return;
+        }
+        if (self.maintenance_flags & MAINT_NEEDS_PERM_HEAL) != 0 {
+            heal_cache_permissions(cp);
         }
         let touched =
             (self.maintenance_flags & MAINT_NEEDS_DAILY_TOUCH) != 0 && touch_cache_daily(cp);
@@ -299,7 +308,7 @@ impl MappedIndex {
     }
 
     #[inline]
-    fn ensure_btags_verified(&self) -> bool {
+    pub(super) fn ensure_btags_verified(&self) -> bool {
         match self.btags_state.load(AtomicOrdering::Acquire) {
             1 => true,
             2 => false,
@@ -524,37 +533,98 @@ impl MappedIndex {
         None
     }
 
+    fn resolve_in_memory_walk_cids(&self, expected_head: &Oid20) -> Option<Vec<usize>> {
+        if !self.ensure_core_verified() {
+            return None;
+        }
+        let head_cid = self.lookup_oid(expected_head)?;
+        // Fast Path A: `main_walk` is strictly linear (`REPO_FLAG_MAIN_WALK_LINEAR`), and
+        // `expected_head` is an ancestor on `main` (e.g. `git bisect`, detached worktree at `main~k`).
+        if (self.repo_flags & super::REPO_FLAG_MAIN_WALK_LINEAR) != 0 && self.head_walk_len > 0 {
+            for pos in 0..self.head_walk_len {
+                if self.walk_cid_at(pos) == Some(head_cid) {
+                    return (pos..self.head_walk_len)
+                        .map(|p| self.walk_cid_at(p))
+                        .collect();
+                }
+            }
+        }
+        // Fast Path B: `expected_head` is a strictly linear feature branch on top of `self.head_oid`
+        // (with monotonic timestamps across the branch point when `main` has merges), OR strictly
+        // linear all the way to the root commit (`p0 == NONE_CID`). Zero `.zgwalk` files needed!
+        let main_head_cid = (self.head_walk_len > 0)
+            .then(|| self.walk_cid_at(0))
+            .flatten();
+        let main_linear = (self.repo_flags & super::REPO_FLAG_MAIN_WALK_LINEAR) != 0;
+        let mut cur_cid = head_cid;
+        let mut prefix_cids = Vec::with_capacity(64);
+        let mut min_prefix_ts = u64::MAX;
+        for _ in 0..=self.num_commits {
+            if Some(cur_cid) == main_head_cid {
+                let (_, _, main_ts) = self.graph_at(cur_cid);
+                if main_linear || min_prefix_ts >= main_ts {
+                    prefix_cids.reserve(self.head_walk_len);
+                    for p in 0..self.head_walk_len {
+                        prefix_cids.push(self.walk_cid_at(p)?);
+                    }
+                    return Some(prefix_cids);
+                }
+                return None;
+            }
+            let (p0, p1, ts) = self.graph_at(cur_cid);
+            if p1 != NONE_CID || (p0 & PARENT_UNINDEXED_BIT) != 0 {
+                return None;
+            }
+            prefix_cids.push(cur_cid);
+            min_prefix_ts = min_prefix_ts.min(ts);
+            if p0 == NONE_CID {
+                return Some(prefix_cids);
+            }
+            let next_cid = p0 as usize;
+            if next_cid >= self.num_commits {
+                return None;
+            }
+            cur_cid = next_cid;
+        }
+        None
+    }
+
     fn read_worktree_walk(&self, repo: &RepoContext, expected_head: &Oid20) -> Option<&[usize]> {
         let cached = self.wt_walk_cache.get_or_init(|| {
-            let path = repo.worktree_walk_path()?;
+            if let Some(in_mem) = self.resolve_in_memory_walk_cids(expected_head) {
+                return Some((*expected_head, in_mem));
+            }
+            let path = repo.walk_sidecar_path(expected_head)?;
             let file = open_private_ro(&path)?;
             let mut bytes = Vec::new();
             file.take(64 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
-            if bytes.len() < 48 || &bytes[0..8] != WALK_MAGIC {
+            if bytes.len() < 40 || &bytes[0..8] != WALK_MAGIC {
                 return None;
             }
             let file_head: Oid20 = bytes[8..28].try_into().ok()?;
+            if file_head != *expected_head {
+                return None;
+            }
             let payload_end = bytes.len() - 8;
             let stored_tag = le_u64(&bytes, payload_end);
             let secret = cache_secret_for_file(&path)?;
             if sidecar_body_tag(&secret, &bytes[8..payload_end]) != stored_tag {
                 return None;
             }
-            let idx_tag = le_u64(&bytes, 28);
-            let len = le_u32(&bytes, 36) as usize;
-            if idx_tag != (self.core_tag ^ self.words_tag)
-                || len == 0
-                || payload_end != 40usize.checked_add(len.checked_mul(4)?)?
-            {
+            let len = le_u32(&bytes, 28) as usize;
+            if len == 0 || payload_end != 32usize.checked_add(len.checked_mul(20)?)? {
                 return None;
             }
-            let cids: Option<Vec<usize>> = (0..len)
-                .map(|k| {
-                    let cid = le_u32(&bytes, 40 + k * 4) as usize;
-                    (cid < self.num_commits).then_some(cid)
-                })
-                .collect();
-            Some((file_head, cids?))
+            if !self.ensure_core_verified() {
+                return None;
+            }
+            let mut cids = Vec::with_capacity(len);
+            for k in 0..len {
+                let s = 32 + k * 20;
+                let oid: Oid20 = bytes[s..s + 20].try_into().ok()?;
+                cids.push(self.lookup_oid(&oid)?);
+            }
+            Some((file_head, cids))
         });
         cached
             .as_ref()

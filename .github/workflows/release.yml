@@ -101,11 +101,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-      - name: Build release binary
+      - name: Build & test release binary on native target
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          if [ "${{ matrix.target }}" != "aarch64-apple-darwin" ] || [ "$(uname -m)" = "arm64" ]; then
+            cargo test --locked --release --target ${{ matrix.target }} --test cross_platform_parity
+          fi
       - name: Verify linkage, ad-hoc signature, & package release archive
         shell: bash
         run: |
@@ -114,10 +118,11 @@ jobs:
             VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dryrun"
           fi
           STAGE="zengit-${VERSION}-${{ matrix.target }}"
-          mkdir -p "$STAGE/docs" "$STAGE/skills/zengit"
+          mkdir -p "$STAGE/docs" "$STAGE/skills/zengit" "$STAGE/.agents/skills/zengit"
           cp README.md COPYING LICENSE-MIT UNLICENSE CHANGELOG.md SECURITY.md AI_POLICY.md "$STAGE/"
           cp docs/BENCHMARKS.md docs/ARCHITECTURE.md "$STAGE/docs/"
           cp skills/zengit/SKILL.md "$STAGE/skills/zengit/"
+          cp .agents/skills/zengit/SKILL.md "$STAGE/.agents/skills/zengit/"
           cp scripts/install.sh "$STAGE/install.sh"
           chmod 0755 "$STAGE/install.sh"
           EXT=""
@@ -128,9 +133,9 @@ jobs:
             codesign --force --sign - "$STAGE/zgit"
             codesign --verify --verbose "$STAGE/zgit"
           elif [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.musl }}" = "true" ]; then
-            if ldd "$STAGE/zgit" 2>&1 | grep -Eq '=> /'; then
-              echo "error: musl zgit is not statically linked" >&2
-              ldd "$STAGE/zgit" >&2 || true
+            if readelf -l "$STAGE/zgit" | grep -q INTERP || readelf -d "$STAGE/zgit" 2>/dev/null | grep -q NEEDED; then
+              echo "error: musl zgit is not a pure static ELF binary" >&2
+              readelf -l "$STAGE/zgit" >&2 || true
               exit 1
             fi
           fi

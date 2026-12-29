@@ -21,22 +21,22 @@ use crate::{
     auth::{HeaderTagFields, cache_secret_for_file, keyed_fast_hash64, keyed_header_tag},
     odb::{GitOdb, Oid20, ZERO_OID, compute_shallow_fingerprint, hex_oid, parse_hex_oid},
     sys::{
-        create_private_dir_all, le_u32, le_u64, open_private_ro, open_private_rw,
-        open_private_temp, sync_if_background, write_all_at_file,
+        atomic_replace_file, create_private_dir_all, le_u32, le_u64, open_private_ro,
+        open_private_rw, open_private_temp, sync_if_background, write_all_at_file,
     },
 };
 
 use super::{
     BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
-    NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_HAD_COMMIT_GRAPH, RepoContext,
-    WORDS_BLOCK_U64, align8,
+    NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_COMPLETE_DAG,
+    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, WORDS_BLOCK_U64, align8,
     cache::{
-        enforce_cache_budget, sweep_stale_cache_temps, write_repo_meta_sidecar,
+        enforce_cache_budget_throttled, sweep_stale_cache_temps, write_repo_meta_sidecar,
         write_worktree_walk_sidecar,
     },
     extract::{BuiltCommit, build_single_commit_resilient, shrink_builder_tls},
     probe::CompiledProbe,
-    refs::{PackedRefsCache, for_each_other_worktree_head},
+    refs::{PackedRefsCache, for_each_other_worktree_head, resolve_worktree_head_raw},
     repo::{apply_git_context, history_overridden_loose},
 };
 
@@ -135,12 +135,16 @@ pub fn load_or_update_index(
     let odb = GitOdb::open_with_verified_fp(&repo.common_git_dir, prev_fp)?;
     let cg_fp = odb.commit_graph_fingerprint()?;
     let shallow_fp = compute_shallow_fingerprint(&repo.common_git_dir)?;
+    let is_autowarm_child = env::var_os("ZGIT_AUTOWARM_CHILD").is_some();
     let check_valid = |m: &MappedIndex| -> bool {
         m.cg_fp == cg_fp
             && m.shallow_fp == shallow_fp
             && m.has_current_walk(repo, &head_oid)
-            && unindexed_commit_ref_tips(repo, &odb, Some(m), None).is_empty()
-            && m.verify_words()
+            && (!is_autowarm_child
+                || unindexed_commit_ref_tips(repo, &odb, Some(m), None).is_empty())
+            && m.ensure_core_verified()
+            && m.ensure_btags_verified()
+            && !m.has_corrupt_block()
     };
 
     if !force_rebuild
@@ -164,13 +168,14 @@ pub fn load_or_update_index(
     if !try_lock_bounded(&lock_file, wait) {
         return MappedIndex::open(&cache_path).filter(check_valid);
     }
-    let existing = if !force_rebuild {
+    let mut existing = if !force_rebuild {
         if let Some(m) = MappedIndex::open(&cache_path)
             .filter(|m| m.shallow_fp == shallow_fp && m.verify_words())
         {
             if m.cg_fp == cg_fp
                 && m.has_current_walk(repo, &head_oid)
-                && unindexed_commit_ref_tips(repo, &odb, Some(&m), None).is_empty()
+                && (!is_autowarm_child
+                    || unindexed_commit_ref_tips(repo, &odb, Some(&m), None).is_empty())
             {
                 return Some(m);
             }
@@ -182,9 +187,15 @@ pub fn load_or_update_index(
         None
     };
     let linked_wt = repo.git_dir != repo.common_git_dir;
-    let cg_unchanged_or_verified = existing.as_ref().is_some_and(|prev| {
+    let mut cg_unchanged_or_verified = existing.as_ref().is_some_and(|prev| {
         prev.cg_fp == cg_fp || prev_timestamps_and_parents_unchanged(prev, &odb)
     });
+    if !cg_unchanged_or_verified
+        && let Some(ref prev) = existing
+        && prev_has_pruned_commit(prev, &odb)
+    {
+        existing = None;
+    }
 
     let (walk_oids, mut missing) = match &existing {
         Some(prev)
@@ -193,9 +204,13 @@ pub fn load_or_update_index(
             (prev.main_walk_oids(), Vec::new())
         }
         Some(prev) if cg_unchanged_or_verified => {
+            let min_ff_ts = ((prev.repo_flags & REPO_FLAG_MAIN_WALK_LINEAR) == 0)
+                .then(|| prev.lookup_oid(&prev.head_oid).map(|c| prev.graph_at(c).2))
+                .flatten();
             if let Some(in_mem) = prev.try_in_memory_linear_walk(&head_oid) {
                 (in_mem, Vec::new())
-            } else if let Some(mut ff) = try_linear_fast_forward(&odb, head_oid, prev.head_oid, 64)
+            } else if let Some(mut ff) =
+                try_linear_fast_forward(&odb, head_oid, prev.head_oid, min_ff_ts, 1_000_000)
             {
                 let m = unique_walk_ordered(&ff, |o| prev.lookup_oid(o).is_none());
                 ff.extend(prev.main_walk_oids());
@@ -224,6 +239,19 @@ pub fn load_or_update_index(
         || compute_shallow_fingerprint(&repo.common_git_dir) != Some(shallow_fp)
     {
         return None;
+    }
+
+    // Compact `.zgidx` automatically after a repo history rewrite / large force-push orphans
+    // >25% AND >2,048 unreachable commits in a primary-worktree index.
+    if !linked_wt
+        && !repo.git_dir.join("BISECT_START").exists()
+        && let Some(ref prev) = existing
+        && prev.num_commits > 4_096
+        && walk_oids.len().saturating_add(2_048) < (prev.num_commits * 3) / 4
+    {
+        existing = None;
+        cg_unchanged_or_verified = false;
+        missing = unique_walk_ordered(&walk_oids, |_| true);
     }
 
     let mut extra_tips = unindexed_commit_ref_tips(repo, &odb, existing.as_ref(), Some(&head_oid));
@@ -256,11 +284,9 @@ pub fn load_or_update_index(
         && existing.as_ref().is_some_and(|p| p.cg_fp == cg_fp)
         && let Some(mut prev) = existing
     {
-        if head_oid != prev.head_oid {
+        if head_oid != prev.head_oid && !prev.has_current_walk(repo, &head_oid) {
             write_worktree_walk_sidecar(repo, &prev, &head_oid, &walk_oids)?;
             let _ = prev.wt_walk_cache.take();
-        } else if !linked_wt && let Some(wp) = repo.worktree_walk_path() {
-            let _ = fs::remove_file(wp);
         }
         drop(lock_file);
         return prev.has_current_walk(repo, &head_oid).then_some(prev);
@@ -274,19 +300,15 @@ pub fn load_or_update_index(
             stage_cg_fp_refresh_only(&cache_path, prev, cg_fp, odb.has_commit_graph())
     {
         drop(existing);
-        if fs::rename(&staged_tmp, &cache_path).is_err() {
+        if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
             let _ = fs::remove_file(&staged_tmp);
             return None;
         }
         write_repo_meta_sidecar(&cache_path, &repo.common_git_dir);
         let mut reopened = MappedIndex::open(&cache_path)?;
-        if head_oid != reopened.head_oid {
-            if !reopened.has_current_walk(repo, &head_oid) {
-                write_worktree_walk_sidecar(repo, &reopened, &head_oid, &walk_oids)?;
-                let _ = reopened.wt_walk_cache.take();
-            }
-        } else if !linked_wt && let Some(wp) = repo.worktree_walk_path() {
-            let _ = fs::remove_file(wp);
+        if head_oid != reopened.head_oid && !reopened.has_current_walk(repo, &head_oid) {
+            write_worktree_walk_sidecar(repo, &reopened, &head_oid, &walk_oids)?;
+            let _ = reopened.wt_walk_cache.take();
         }
         drop(lock_file);
         return reopened
@@ -295,7 +317,43 @@ pub fn load_or_update_index(
     }
 
     let (main_head, main_walk) = match (&existing, linked_wt) {
-        (Some(prev), true) => (prev.head_oid, prev.main_walk_oids()),
+        (Some(prev), true) => {
+            // If `main` (`common_git_dir/HEAD`) fast-forwarded linearly while agents are running
+            // in linked worktrees, advance `(main_head, main_walk)` seamlessly!
+            let min_ff_ts = ((prev.repo_flags & REPO_FLAG_MAIN_WALK_LINEAR) == 0)
+                .then(|| prev.lookup_oid(&prev.head_oid).map(|c| prev.graph_at(c).2))
+                .flatten();
+            if cg_unchanged_or_verified
+                && let Some(ch) = resolve_worktree_head_raw(
+                    &repo.common_git_dir,
+                    &repo.common_git_dir,
+                    &repo.packed_refs,
+                )
+                && ch != ZERO_OID
+                && ch != prev.head_oid
+                && let Some(mut trunk_ff) =
+                    try_linear_fast_forward(&odb, ch, prev.head_oid, min_ff_ts, 1_000_000)
+            {
+                let mut seen_missing: HashSet<Oid20> = missing.iter().copied().collect();
+                for &oid in &trunk_ff {
+                    if prev.lookup_oid(&oid).is_none() && seen_missing.insert(oid) {
+                        missing.push(oid);
+                    }
+                }
+                trunk_ff.extend(prev.main_walk_oids());
+                (ch, trunk_ff)
+            } else {
+                (prev.head_oid, prev.main_walk_oids())
+            }
+        }
+        (Some(prev), false)
+            if cg_unchanged_or_verified
+                && head_oid != prev.head_oid
+                && repo.git_dir.join("BISECT_START").exists()
+                && prev.lookup_oid(&head_oid).is_some() =>
+        {
+            (prev.head_oid, prev.main_walk_oids())
+        }
         _ => (head_oid, walk_oids.clone()),
     };
     let staged_tmp = stage_index_with_retry(
@@ -308,26 +366,34 @@ pub fn load_or_update_index(
         &odb,
     )?;
     drop(existing);
-    if fs::rename(&staged_tmp, &cache_path).is_err() {
+    if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
         let _ = fs::remove_file(&staged_tmp);
         return None;
     }
     write_repo_meta_sidecar(&cache_path, &repo.common_git_dir);
-    if !linked_wt && let Some(wp) = repo.worktree_walk_path() {
-        let _ = fs::remove_file(wp);
-    }
-    let reopened = MappedIndex::open(&cache_path)?;
-    if linked_wt && head_oid != reopened.head_oid {
+    let mut reopened = MappedIndex::open(&cache_path)?;
+    if head_oid != reopened.head_oid && !reopened.has_current_walk(repo, &head_oid) {
         write_worktree_walk_sidecar(repo, &reopened, &head_oid, &walk_oids)?;
+        let _ = reopened.wt_walk_cache.take();
     }
     drop(lock_file);
-    enforce_cache_budget(parent_dir);
+    enforce_cache_budget_throttled(parent_dir);
     reopened
         .has_current_walk(repo, &head_oid)
         .then_some(reopened)
 }
 
-fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &GitOdb) -> bool {
+fn prev_has_pruned_commit(prev: &MappedIndex, odb: &GitOdb) -> bool {
+    if !prev.ensure_core_verified() {
+        return true;
+    }
+    (0..prev.num_commits).any(|cid| {
+        let oid = prev.oid_at(cid);
+        !odb.is_in_commit_graph(&oid) && odb.read_object_header_info(&oid).is_none()
+    })
+}
+
+pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &GitOdb) -> bool {
     if !prev.ensure_core_verified() {
         return false;
     }
@@ -506,7 +572,12 @@ pub fn ensure_oids_indexed(
     walked: &[Oid20],
 ) -> Option<MappedIndex> {
     let saved = SavedQueryPolicy::capture(&current);
-    if unique_walk_ordered(walked, |o| current.lookup_oid(o).is_none()).len() <= 64 {
+    let inline_cap = if (current.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0 {
+        256
+    } else {
+        64
+    };
+    if unique_walk_ordered(walked, |o| current.lookup_oid(o).is_none()).len() <= inline_cap {
         return Some(current);
     }
     let Some(cache_path) = repo.cache_path() else {
@@ -553,7 +624,7 @@ pub fn ensure_oids_indexed(
         &odb,
     )?;
     drop(latest);
-    if fs::rename(&staged_tmp, &cache_path).is_err() {
+    if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
         let _ = fs::remove_file(&staged_tmp);
         return None;
     }
@@ -576,10 +647,11 @@ pub(super) fn pending_head_tips_for_index(
     let old_head_cid = m.lookup_oid(&m.head_oid)?;
     let (_, _, old_head_ts) = m.graph_at(old_head_cid);
     let odb = GitOdb::open_fast(&repo.common_git_dir)?;
+    let max_pending = if odb.has_commit_graph() { 256 } else { 64 };
     let mut cur = *head;
     let mut chain = Vec::new();
     let mut prev_child_ts = u64::MAX;
-    for _ in 0..64 {
+    for _ in 0..max_pending {
         if cur == m.head_oid {
             return (!chain.is_empty() && prev_child_ts >= old_head_ts).then_some(chain);
         }
@@ -615,6 +687,7 @@ fn try_linear_fast_forward(
     odb: &GitOdb,
     mut cur: Oid20,
     target: Oid20,
+    min_target_ts: Option<u64>,
     max_steps: usize,
 ) -> Option<Vec<Oid20>> {
     if target == ZERO_OID {
@@ -625,12 +698,17 @@ fn try_linear_fast_forward(
         if cur == target {
             return Some(chain);
         }
-        let parsed = odb.read_commit(&cur)?;
-        if parsed.is_merge {
+        let meta = odb.read_commit_meta_only(&cur)?;
+        if meta.p1.is_some() || meta.extra_parents {
+            return None;
+        }
+        if let Some(min_ts) = min_target_ts
+            && meta.commit_time < min_ts
+        {
             return None;
         }
         chain.push(cur);
-        cur = parsed.first_parent?;
+        cur = meta.p0?;
     }
     (cur == target).then_some(chain)
 }
@@ -641,46 +719,69 @@ fn unindexed_commit_ref_tips(
     prev: Option<&MappedIndex>,
     skip_head: Option<&Oid20>,
 ) -> Vec<Oid20> {
-    let Some(refs) = repo.list_refs_under_prefix("refs/") else {
-        return Vec::new();
-    };
-    if refs.len() > 512 {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (name, raw_oid) in refs {
+    let mut push_tip = |raw_oid: Oid20| {
         if raw_oid == ZERO_OID
-            || name.starts_with("refs/bisect/")
-            || name.starts_with("refs/rewritten/")
-            || name.starts_with("refs/worktree/")
+            || skip_head == Some(&raw_oid)
+            || prev.is_some_and(|p| p.lookup_oid(&raw_oid).is_some())
         {
-            continue;
-        }
-        if skip_head == Some(&raw_oid) || prev.is_some_and(|p| p.lookup_oid(&raw_oid).is_some()) {
-            continue;
+            return;
         }
         let Some(peeled) = odb.peel_any_tag(&raw_oid) else {
-            continue;
+            return;
         };
         if skip_head == Some(&peeled)
             || prev.is_some_and(|p| p.lookup_oid(&peeled).is_some())
             || !seen.insert(peeled)
         {
-            continue;
+            return;
         }
         if odb.read_commit(&peeled).is_some() {
             out.push(peeled);
         }
+    };
+
+    // Always index priority trunk refs (`main`, `master`, `origin/main`, primary `HEAD`) even when
+    // a high-velocity repo has thousands of agent/PR refs (`refs.len() > 512`).
+    if let Some(ch) = resolve_worktree_head_raw(
+        &repo.common_git_dir,
+        &repo.common_git_dir,
+        &repo.packed_refs,
+    ) {
+        push_tip(ch);
     }
-    let _ = for_each_other_worktree_head(repo, false, |hd| {
-        if skip_head != Some(&hd)
-            && prev.is_none_or(|p| p.lookup_oid(&hd).is_none())
-            && seen.insert(hd)
-            && odb.read_commit(&hd).is_some()
-        {
-            out.push(hd);
+    for prio_ref in [
+        "refs/heads/main",
+        "refs/heads/master",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ] {
+        if let Ok(Some(oid)) = repo.resolve_exact_ref_unpeeled(prio_ref) {
+            push_tip(oid);
         }
+    }
+
+    if let Some(refs) = repo.list_refs_under_prefix("refs/")
+        && refs.len() <= 512
+    {
+        for (name, raw_oid) in refs {
+            if name.starts_with("refs/bisect/")
+                || name.starts_with("refs/rewritten/")
+                || name.starts_with("refs/worktree/")
+            {
+                continue;
+            }
+            push_tip(raw_oid);
+        }
+    }
+    let mut wt_checked = 0usize;
+    let _ = for_each_other_worktree_head(repo, false, |hd| {
+        if wt_checked >= 64 {
+            return Some(());
+        }
+        wt_checked += 1;
+        push_tip(hd);
         Some(())
     });
     out
@@ -699,7 +800,7 @@ fn walk_unindexed_ref_tips(
     }
     let mut cmd = Command::new(git_bin);
     apply_git_context(&mut cmd, global_args, work_base);
-    cmd.args(["--no-pager", "rev-list", "--max-count=8192"]);
+    cmd.args(["--no-pager", "rev-list", "--max-count=65536"]);
     for tip in tips {
         cmd.arg(hex_oid(tip));
     }
@@ -906,7 +1007,11 @@ fn stream_build_and_write_index(
     let mut writer = BlockWordsWriter::new(raw_f, secret);
     let mut built_metas: Vec<BuiltCommitMeta> = Vec::with_capacity(missing_walk_ordered.len());
     let mut repo_flags: u32 = prev.map_or(0, |p| {
-        p.repo_flags & !(REPO_FLAG_CLOCK_SKEW | REPO_FLAG_HAD_COMMIT_GRAPH)
+        p.repo_flags
+            & !(REPO_FLAG_CLOCK_SKEW
+                | REPO_FLAG_HAD_COMMIT_GRAPH
+                | REPO_FLAG_MAIN_WALK_LINEAR
+                | REPO_FLAG_COMPLETE_DAG)
     });
     if odb.has_commit_graph() {
         repo_flags |= REPO_FLAG_HAD_COMMIT_GRAPH;
@@ -1212,38 +1317,63 @@ fn stream_build_and_write_index(
 
         let g_base = graph_off - oids_off;
         let ts_in_tables = |cid: usize| -> u64 { le_u64(&tables, g_base + cid * 16 + 8) };
+        let mut complete_dag = true;
+        let mut clock_skew = false;
         for k in 0..num_commits {
             let s = g_base + k * 16;
             let p0_r = le_u32(&tables, s);
             let p1_r = le_u32(&tables, s + 4);
             let cts = le_u64(&tables, s + 8);
-            let p0_skew = (p0_r & PARENT_UNINDEXED_BIT) != 0
-                || (p0_r != NONE_CID && ts_in_tables(p0_r as usize) > cts);
-            let p1_cid = p1_r & !PARENT_UNINDEXED_BIT;
-            let p1_skew = if (p1_r & PARENT_UNINDEXED_BIT) == 0 {
-                p1_cid != NONE_CID && ts_in_tables(p1_cid as usize) > cts
-            } else if p1_cid == NONE_CID {
-                true
-            } else {
-                let commit_oid: Oid20 = oids_bytes[k * 20..k * 20 + 20].try_into().unwrap();
-                match odb.read_all_parents_and_tree(&commit_oid) {
-                    Some((_, parents)) => parents.iter().any(|po| {
-                        bsearch_oid_table(&oids_bytes, num_commits, po)
-                            .is_none_or(|pc| ts_in_tables(pc as usize) > cts)
-                    }),
-                    None => true,
-                }
-            };
-            if p0_skew || p1_skew {
-                repo_flags |= REPO_FLAG_CLOCK_SKEW;
-                break;
+            if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
+                complete_dag = false;
             }
+            if !clock_skew {
+                let p0_skew = (p0_r & PARENT_UNINDEXED_BIT) != 0
+                    || (p0_r != NONE_CID && ts_in_tables(p0_r as usize) > cts);
+                let p1_cid = p1_r & !PARENT_UNINDEXED_BIT;
+                let p1_skew = if (p1_r & PARENT_UNINDEXED_BIT) == 0 {
+                    p1_cid != NONE_CID && ts_in_tables(p1_cid as usize) > cts
+                } else if p1_cid == NONE_CID {
+                    true
+                } else {
+                    let commit_oid: Oid20 = oids_bytes[k * 20..k * 20 + 20].try_into().unwrap();
+                    match odb.read_all_parents_and_tree(&commit_oid) {
+                        Some((_, parents)) => parents.iter().any(|po| {
+                            bsearch_oid_table(&oids_bytes, num_commits, po)
+                                .is_none_or(|pc| ts_in_tables(pc as usize) > cts)
+                        }),
+                        None => true,
+                    }
+                };
+                if p0_skew || p1_skew {
+                    clock_skew = true;
+                }
+            }
+        }
+        if clock_skew {
+            repo_flags |= REPO_FLAG_CLOCK_SKEW;
+        }
+        if complete_dag {
+            repo_flags |= REPO_FLAG_COMPLETE_DAG;
         }
         drop(oids_bytes);
         let head_walk_len = head_walk_indices.len();
+        let mut main_linear = head_walk_len > 0;
         for (k, &cid) in head_walk_indices.iter().enumerate() {
             let s = (walk_off - oids_off) + k * 4;
             tables[s..s + 4].copy_from_slice(&cid.to_le_bytes());
+            if main_linear {
+                let gs = g_base + (cid as usize) * 16;
+                let p0_r = le_u32(&tables, gs);
+                let p1_r = le_u32(&tables, gs + 4);
+                let expected_p0 = head_walk_indices.get(k + 1).copied().unwrap_or(NONE_CID);
+                if p1_r != NONE_CID || p0_r != expected_p0 {
+                    main_linear = false;
+                }
+            }
+        }
+        if main_linear {
+            repo_flags |= REPO_FLAG_MAIN_WALK_LINEAR;
         }
         drop(head_walk_indices);
 

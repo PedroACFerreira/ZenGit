@@ -1,4 +1,4 @@
-# Launch & Release Runbook (`v0.1.1`)
+# Launch & Release Runbook (`v0.1.2`)
 
 All repository URLs, manifests, installers, docs, and standalone site artifacts are synced to `PedroACFerreira/ZenGit` (`./scripts/set-repo-url.sh --check`).
 
@@ -31,26 +31,26 @@ In GitHub repository settings:
 2. Enable **Discussions** (`Settings -> General -> Features -> Discussions`).
 3. Set **Pages** source to **GitHub Actions** (`Settings -> Pages -> Build and deployment -> GitHub Actions`) so `.github/workflows/pages.yml` publishes `site/index.html`.
 
-## 3. Cut & Push `v0.1.1` Release Tag
+## 3. Cut & Push `v0.1.2` Release Tag
 
-Wait for `ci.yml` on `main` to turn green, then tag and push `v0.1.1`:
+Wait for `ci.yml` on `main` to turn green, then tag and push `v0.1.2`:
 
 ```bash
-git tag -a v0.1.1 -m "ZenGit 0.1.1"
-git push origin v0.1.1
+git tag -a v0.1.2 -m "ZenGit 0.1.2"
+git push origin v0.1.2
 ```
 
 `.github/workflows/release.yml` will automatically:
 1. Re-verify slug sync, formatting, Clippy, rustdoc, and the differential parity suite.
 2. Build 8 self-contained LTO archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), ad-hoc codesign macOS binaries, verify static `musl` linkage, and bundle `install.sh` (plus `install.ps1` in Windows `.zip` archives).
-3. Generate normalized `SHA256SUMS`, extract the `v0.1.1` notes from `CHANGELOG.md`, and publish the GitHub Release.
+3. Generate normalized `SHA256SUMS`, extract the `v0.1.2` notes from `CHANGELOG.md`, and publish the GitHub Release.
 
 ## 4. Stamp `HomebrewFormula/zengit.rb` Stable Tarball SHA-256
 
-Once the `v0.1.1` GitHub Release is published, compute the source tarball SHA-256 and update `url` / `sha256` / `version` in `HomebrewFormula/zengit.rb` so `brew install pedroacferreira/zengit/zengit` installs the pinned release without `--HEAD`:
+Once the `v0.1.2` GitHub Release is published, compute the source tarball SHA-256 and update `url` / `sha256` / `version` in `HomebrewFormula/zengit.rb` so `brew install pedroacferreira/zengit/zengit` installs the pinned release without `--HEAD`:
 
 ```bash
-curl -fsSL https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.1.tar.gz | sha256sum
+curl -fsSL https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.2.tar.gz | sha256sum
 ```
 
 ## 5. Smoke-Test One-Line Public Installers

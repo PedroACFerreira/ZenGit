@@ -1841,8 +1841,12 @@ impl GitOdb {
                 if !reached_end {
                     return None;
                 }
+                let nul_end = raw_hdr.iter().position(|&b| b == 0)? + 1;
                 let (kind, exp_len, bvec) = body?;
-                (bvec.len() == exp_len).then_some(Ok((kind, bvec)))
+                if bvec.len() != exp_len || sha1_digest_2(&raw_hdr[..nul_end], &bvec) != *oid {
+                    return None;
+                }
+                Some(Ok((kind, bvec)))
             });
             match outcome {
                 Some(Ok((kind, body))) => return ReadObjOutcome::Data(kind, Arc::new(body)),
@@ -2638,7 +2642,7 @@ fn probe_header_and_tail(
 
 fn load_shallow_oids(common_git_dir: &Path) -> Option<Vec<Oid20>> {
     let shallow_path = common_git_dir.join("shallow");
-    let raw = match read_bounded_regular_file(&shallow_path, 4 * 1024 * 1024) {
+    let raw = match read_bounded_regular_file(&shallow_path, 64 * 1024 * 1024) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
@@ -2667,11 +2671,6 @@ pub fn compute_odb_and_shallow_fingerprints(common_git_dir: &Path) -> Option<(u3
     let shallow_fp = compute_shallow_fingerprint(common_git_dir)?;
     let cg_fp = compute_odb_meta_fingerprint_inner(&dirs, (shallow_fp != 0).then_some(shallow_fp))?;
     Some((cg_fp, shallow_fp))
-}
-
-/// Fast O(1) metadata trailer fingerprint across all object directories (`None` if any existing CGPH/MIDX is corrupt).
-pub fn compute_odb_meta_fingerprint(common_git_dir: &Path) -> Option<u32> {
-    compute_odb_and_shallow_fingerprints(common_git_dir).map(|(cg, _)| cg)
 }
 
 fn compute_odb_meta_fingerprint_with_shallow(
@@ -2788,7 +2787,12 @@ fn chunk_range(chunks: &[(u32, usize, usize)], tag: &[u8; 4]) -> Option<(usize, 
     chunks.iter().find(|c| c.0 == id).map(|&(_, s, e)| (s, e))
 }
 
+#[inline]
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    sha1_digest_2(data, &[])
+}
+
+fn sha1_digest_2(part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let process_block = |h: &mut [u32; 5], blk: &[u8; 64]| {
         let mut w = [0u32; 80];
@@ -2825,15 +2829,35 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         h[4] = h[4].wrapping_add(e);
     };
 
-    let (blocks, rem) = data.as_chunks::<64>();
-    for blk in blocks {
-        process_block(&mut h, blk);
+    let mut carry = [0u8; 64];
+    let mut carry_len = 0usize;
+    for slice in [part_a, part_b] {
+        let mut s = slice;
+        if carry_len > 0 && !s.is_empty() {
+            let take = (64 - carry_len).min(s.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&s[..take]);
+            carry_len += take;
+            s = &s[take..];
+            if carry_len == 64 {
+                process_block(&mut h, &carry);
+                carry_len = 0;
+            }
+        }
+        let (blocks, rem) = s.as_chunks::<64>();
+        for blk in blocks {
+            process_block(&mut h, blk);
+        }
+        if !rem.is_empty() {
+            carry[carry_len..carry_len + rem.len()].copy_from_slice(rem);
+            carry_len += rem.len();
+        }
     }
     let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
-    if rem.len() < 56 {
+    pad[..carry_len].copy_from_slice(&carry[..carry_len]);
+    pad[carry_len] = 0x80;
+    let total_len = (part_a.len() as u64).wrapping_add(part_b.len() as u64);
+    let total_bits = total_len.wrapping_mul(8).to_be_bytes();
+    if carry_len < 56 {
         pad[56..64].copy_from_slice(&total_bits);
         process_block(&mut h, pad[0..64].try_into().unwrap());
     } else {
@@ -3151,12 +3175,38 @@ impl PackEntry {
             .get_or_init(|| {
                 let f = File::open(&self.pack_path).ok()?;
                 let mm = unsafe { Mmap::map(&f) }.ok()?;
-                let ver = if mm.len() >= 32 && &mm[0..4] == b"PACK" {
-                    u32::from_be_bytes([mm[4], mm[5], mm[6], mm[7]])
+                if mm.len() < 32 || &mm[0..4] != b"PACK" {
+                    return None;
+                }
+                let ver = u32::from_be_bytes([mm[4], mm[5], mm[6], mm[7]]);
+                if !matches!(ver, 2 | 3) {
+                    return None;
+                }
+                let pack_trailer = &mm[mm.len() - 20..];
+                let idx_matches = if let Some(ref idx) = self.idx {
+                    idx.len() >= 40 && &idx[idx.len() - 40..idx.len() - 20] == pack_trailer
                 } else {
-                    0
+                    match File::open(self.pack_path.with_extension("idx")) {
+                        Ok(mut idx_f) => {
+                            let mut idx_tail = [0u8; 20];
+                            idx_f.seek(SeekFrom::End(-40)).is_ok()
+                                && idx_f.read_exact(&mut idx_tail).is_ok()
+                                && idx_tail == pack_trailer
+                        }
+                        // In a `multi-pack-index` store with standalone `.idx` files pruned,
+                        // `validate_midx_bytes` already verified the MIDX SHA-1.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    }
                 };
-                matches!(ver, 2 | 3).then_some(mm)
+                if !idx_matches {
+                    return None;
+                }
+                if mm.len() <= 8 * 1024 * 1024 && sha1_digest(&mm[..mm.len() - 20]) != pack_trailer
+                {
+                    return None;
+                }
+                Some(mm)
             })
             .as_deref()
     }

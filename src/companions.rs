@@ -78,15 +78,33 @@ fn is_trusted_executable_with_marker(p: &Path, marker: &[u8], privileged: bool) 
     #[cfg(not(unix))]
     let _ = privileged;
 
-    if (meta.len() as usize) <= isize::MAX as usize
-        && let Ok(mm) = unsafe { memmap2::Mmap::map(&f) }
-    {
-        return contains_subslice(&mm, marker);
+    // Stream in 64 KiB windows (with `marker.len() - 1` overlap) instead of `Mmap::map` so a
+    // concurrently truncated/updated binary on Linux can never deliver `SIGBUS`.
+    let overlap = marker.len().saturating_sub(1);
+    let mut win = vec![0u8; 65_536 + overlap];
+    let mut carry = 0usize;
+    let mut total_read = 0u64;
+    let mut reader = (&f).take(MAX_MARKER_SCAN_BYTES);
+    loop {
+        match reader.read(&mut win[carry..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                total_read += n as u64;
+                let filled = carry + n;
+                if contains_subslice(&win[..filled], marker) {
+                    return true;
+                }
+                if total_read >= MAX_MARKER_SCAN_BYTES {
+                    return false;
+                }
+                let keep = overlap.min(filled);
+                win.copy_within(filled - keep..filled, 0);
+                carry = keep;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    (&f).take(MAX_MARKER_SCAN_BYTES)
-        .read_to_end(&mut buf)
-        .is_ok_and(|_| contains_subslice(&buf, marker))
 }
 
 fn find_companion_binary(stem: &str, override_env: &str, marker: &[u8]) -> Option<PathBuf> {

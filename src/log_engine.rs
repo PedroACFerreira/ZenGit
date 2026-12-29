@@ -96,7 +96,8 @@ pub(crate) fn execute_accelerated_log(
     let eff_grep_mode = plan.effective_grep_mode(&repo.cfg);
     let allow_line_domain = plan.pickaxe_kind != PickaxeKind::GrepG
         && !plan.needle.contains(&b'\n')
-        && !plan.has_ignore_diff_flags;
+        && !plan.has_ignore_diff_flags
+        && !plan.has_active_diff_filter();
     // `diffcore-pickaxe.c` always compiles regex pickaxe (`-S --pickaxe-regex`, `-G`) as POSIX ERE,
     // even when `-P` / `grep.patternType=perl` is active for `--grep` / `--author`.
     let needle_plan = if plan.has_pickaxe {
@@ -1413,6 +1414,8 @@ fn append_setup_key_prefix(
     push_stamp(raw_key, git_bin);
     raw_key.extend_from_slice(repo.common_git_dir.as_os_str().as_encoded_bytes());
     raw_key.push(0);
+    raw_key.extend_from_slice(repo.git_dir.as_os_str().as_encoded_bytes());
+    raw_key.push(0);
     raw_key.extend_from_slice(wt_root.as_os_str().as_encoded_bytes());
     raw_key.push(0);
 
@@ -1447,6 +1450,8 @@ fn append_setup_key_prefix(
         .unwrap_or_default();
     for p in [
         repo.common_git_dir.join("info/attributes"),
+        repo.git_dir.join("info/attributes"),
+        repo.common_git_dir.join("info/grafts"),
         wt_root.join(".gitattributes"),
         wt_root.join(".mailmap"),
         user_cfg.join("git/attributes"),
@@ -1460,6 +1465,14 @@ fn append_setup_key_prefix(
             repo.work_base.join(af)
         };
         push_stamp(raw_key, &resolved_af);
+    }
+    if let Some(ref mf) = repo.cfg.mailmap_file {
+        let resolved_mf = if mf.is_absolute() {
+            mf.clone()
+        } else {
+            repo.work_base.join(mf)
+        };
+        push_stamp(raw_key, &resolved_mf);
     }
     raw_key.extend_from_slice(
         &(odb::count_usable_object_dirs(&repo.common_git_dir) as u64).to_le_bytes(),
@@ -1733,7 +1746,10 @@ fn can_skip_zero_hit_git_probe(
     let mut i = 0usize;
     while i < plan.render_args.len() {
         let b = plan.render_args[i].as_encoded_bytes();
-        if matches!(b, b"-S" | b"-G" | b"--grep" | b"--author" | b"--committer") {
+        if matches!(
+            b,
+            b"-S" | b"-G" | b"--grep" | b"--author" | b"--committer" | b"--diff-filter"
+        ) {
             i += 2;
             continue;
         }
@@ -1741,6 +1757,7 @@ fn can_skip_zero_hit_git_probe(
             || b.starts_with(b"--grep=")
             || b.starts_with(b"--author=")
             || b.starts_with(b"--committer=")
+            || b.starts_with(b"--diff-filter=")
         {
             i += 1;
             continue;
@@ -1811,6 +1828,7 @@ fn can_skip_zero_hit_git_probe(
     if plan.has_meta_patterns() {
         let is_fixed = eff_grep_mode == 3;
         let is_ext = eff_grep_mode == 2;
+        let meta_icase = plan.ignore_case || (plan.is_log() && repo.cfg.grep_icase);
         for pat in plan
             .grep_patterns
             .iter()
@@ -1824,7 +1842,7 @@ fn can_skip_zero_hit_git_probe(
                 if pat.contains(&b'\n') || (!pat.is_ascii() && pat.contains(&b'[')) {
                     return false;
                 }
-                if !is_valid_posix_regex(pat, is_ext, plan.ignore_case) {
+                if !is_valid_posix_regex(pat, is_ext, meta_icase) {
                     return false;
                 }
             }

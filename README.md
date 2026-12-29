@@ -80,7 +80,7 @@ Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/
 
 ## Benchmarks
 
-| Query | Repo | `git` 2.56.1 | `zgit` 0.1.1 | Speedup |
+| Query | Repo | `git` 2.56.1 | `zgit` 0.1.2 | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
 | String search, 1 match (`git log --oneline -S <sym>`) | 25,131 commits | 642.6 ms | **7.8 ms** | **82×** |
 | Regex diff search (`git log --oneline -G <regex>`) | 25,131 commits | 907.0 ms | **31.1 ms** | **29×** |
@@ -89,7 +89,7 @@ Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/
 | Small repo, no match (`git log --oneline -S <missing>`) | ZenGrep (2,395) | 141.6 ms | **4.2 ms** | **34×** |
 | Small repo with full `-p` patches (`-p -S WalkParallel`) | ZenGrep (2,395) | 178.6 ms | **64.9 ms** | **2.8×** |
 
-AMD Ryzen 9 9950X3D on Linux, mean of 20 `hyperfine` runs on a warm index, verified byte for byte across 48 differential, cross-platform, and adversarial parity suites. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still have to diff every commit that touched a matching file. Full methodology, 50,000-commit monorepo numbers, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+AMD Ryzen 9 9950X3D on Linux, mean of 20 `hyperfine` runs on a warm index, verified byte for byte across 53 differential, shift-left fault-injection, multi-agent simulation, and cross-platform parity suites. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still have to diff every commit that touched a matching file. Full methodology, 50,000-commit monorepo numbers, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it works
 

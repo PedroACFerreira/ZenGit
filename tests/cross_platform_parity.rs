@@ -621,3 +621,134 @@ fn crlf_gitattributes_filters_and_encoding_parity() {
         }
     }
 }
+
+#[test]
+fn cross_platform_poteto_worktrees_live_index_replace_and_plumbing() {
+    let repo = XplatRepo::new("poteto-xplat");
+    for i in 0..75u32 {
+        let p = repo.root.join("src").join(format!("m_{}.rs", i % 6));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            format!(
+                "pub fn xplat_fn_{i}() {{ let _ = \"xplat_shared_tok_{}\"; }}\n",
+                i % 10
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(repo.git(&["add", "-A"]).status.success());
+        assert!(
+            repo.git(&["commit", "-q", "-m", &format!("c{i}")])
+                .status
+                .success()
+        );
+    }
+
+    // Build initial index, then hold an active `memmap2::Mmap` open on `.zgidx` while forcing
+    // `--rebuild-index` + new commits — proving Windows live-mapped `.retire.` replacement works!
+    assert!(repo.zgit(&["--rebuild-index"]).status.success());
+    let zgidx_file = {
+        let mut found = None;
+        let mut stack = vec![repo.cache.clone()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = fs::read_dir(d) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|x| x == "zgidx") {
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        found.expect("zgidx built")
+    };
+    let held_f = fs::File::open(&zgidx_file).unwrap();
+    let _held_mmap = unsafe { memmap2::Mmap::map(&held_f) }.unwrap();
+    assert!(
+        repo.zgit(&["--rebuild-index"]).status.success(),
+        "rebuilding .zgidx while another agent holds an active Mmap must succeed on all OSes"
+    );
+    repo.assert_parity(&["log", "--oneline", "-S", "xplat_shared_tok_3"]);
+    repo.assert_parity(&["log", "--oneline", "@", "-S", "xplat_shared_tok_7"]);
+    repo.assert_parity(&["rev-list", "--count", "@"]);
+
+    // Linked worktree + relative `rev-parse --git-dir` / `--git-common-dir` from subdirectory
+    let wt = repo.base.join("wt_agent");
+    assert!(
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent/xplat",
+            wt.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    fs::write(wt.join("agent.rs"), b"pub fn xplat_wt_only_tok() {}\n").unwrap();
+    assert!(
+        Command::new(&repo.git_bin)
+            .args(["add", "-A"])
+            .current_dir(&wt)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(&repo.git_bin)
+            .args(["commit", "-q", "-m", "wt1"])
+            .current_dir(&wt)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for sub in [&repo.root, &repo.root.join("src"), &wt, &wt.join("src")] {
+        for flag in [
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--show-prefix",
+        ] {
+            let g = Command::new(&repo.git_bin)
+                .args(["rev-parse", flag])
+                .current_dir(sub)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let z = Command::new(zgit_bin())
+                .args(["rev-parse", flag])
+                .current_dir(sub)
+                .env("ZGIT_GIT_BIN", &repo.git_bin)
+                .env("ZGIT_CACHE_DIR", &repo.cache)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(g.status.code(), z.status.code());
+            assert_eq!(
+                g.stdout,
+                z.stdout,
+                "mismatch in {} for {flag}",
+                sub.display()
+            );
+        }
+    }
+
+    // Dangling ref -> `show-ref --verify` must fail closed (exit 128)
+    let bad_ref = repo.root.join(".git/refs/heads/missing-obj");
+    fs::write(&bad_ref, b"1111111111111111111111111111111111111111\n").unwrap();
+    repo.assert_parity(&["show-ref", "--verify", "refs/heads/missing-obj"]);
+    let _ = fs::remove_file(&bad_ref);
+
+    // `-C ""` and `-C <file>` + ABBA `--bench --json`
+    repo.assert_parity(&["-C", "", "rev-parse", "HEAD"]);
+    repo.assert_parity(&["-C", "src/m_0.rs", "rev-parse", "HEAD"]);
+    let bench = repo.zgit(&["--bench", "--json", "--min-speedup", "0.01"]);
+    assert!(bench.status.success());
+    assert!(String::from_utf8_lossy(&bench.stdout).contains("\"protocol\":\"ABBAx3\""));
+}

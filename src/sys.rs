@@ -201,7 +201,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::i
 pub(crate) fn open_private_rw(path: &Path, truncate: bool) -> std::io::Result<File> {
     crate::guard::ignore_file_size_signal();
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(truncate);
+    opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -222,6 +222,16 @@ pub(crate) fn open_private_rw(path: &Path, truncate: bool) -> std::io::Result<Fi
         if (m.permissions().mode() & 0o777) != 0o600 {
             let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         }
+    }
+    #[cfg(not(unix))]
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-regular cache file",
+        ));
+    }
+    if truncate {
+        f.set_len(0)?;
     }
     Ok(f)
 }
@@ -282,6 +292,34 @@ pub(crate) fn open_private_temp(target: &Path, tag: &str) -> std::io::Result<(Fi
     ))
 }
 
+/// Atomically replaces `target` with `staged`, falling back on Windows to a rename-aside
+/// (`<target>.retire.<pid>.<seq>`) when active `Mmap` readers or running `.exe` handles
+/// block direct `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` with `ERROR_ACCESS_DENIED`.
+pub(crate) fn atomic_replace_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(staged, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && target.exists() => {
+            let pid = std::process::id();
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let retired = target.with_extension(format!("retire.{pid}.{seq}"));
+            let _ = fs::remove_file(&retired);
+            fs::rename(target, &retired)?;
+            match fs::rename(staged, target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&retired);
+                    Ok(())
+                }
+                Err(re) => {
+                    let _ = fs::rename(&retired, target);
+                    Err(re)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Crash-atomically writes `payload` into a `0600` sibling temp file and renames it onto `target`.
 pub(crate) fn atomic_write_private(
     target: &Path,
@@ -302,7 +340,7 @@ pub(crate) fn atomic_write_private(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(e) = atomic_replace_file(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -433,6 +471,8 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
         let name = e.file_name();
         let nb = name.as_encoded_bytes();
         let known = nb == b"zgit.key"
+            || nb == b"zgit.key.lock"
+            || nb == b".maint.lock"
             || nb == b"singleflight"
             || nb == b"quiet-setups"
             || nb == b"rename-warns"
@@ -444,7 +484,8 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
             || nb.ends_with(b".zgwalk")
             || nb.ends_with(b".flight")
             || nb.ends_with(b".lock")
-            || contains_subslice(nb, b".tmp.");
+            || contains_subslice(nb, b".tmp.")
+            || contains_subslice(nb, b".retire.");
         if !known {
             return false;
         }
@@ -579,12 +620,26 @@ pub fn cache_root_dir() -> Option<PathBuf> {
             use std::os::unix::fs::MetadataExt;
             let cur_euid = euid();
             let mut cur = p.to_path_buf();
-            for _ in 0..3 {
+            for depth in 0..3 {
                 if let Ok(dm) = fs::symlink_metadata(&cur) {
                     if dm.file_type().is_symlink() {
-                        return None;
+                        // Never follow symlinks on `zgit` / `v1` leaf dirs (`depth < 2`), while
+                        // allowing a user's own `~/.cache` symlink (`depth == 2`) to fast NVMe storage.
+                        if depth < 2 || dm.uid() != cur_euid {
+                            return None;
+                        }
+                        let Ok(tm) = fs::metadata(&cur) else {
+                            return None;
+                        };
+                        if !tm.is_dir() || tm.uid() != cur_euid {
+                            return None;
+                        }
+                        if fs::canonicalize(&cur).is_ok_and(|c| is_ramdisk_prefix(&c)) {
+                            return None;
+                        }
+                        break;
                     }
-                    if dm.uid() != cur_euid {
+                    if !dm.file_type().is_dir() || dm.uid() != cur_euid {
                         return None;
                     }
                     break;
@@ -608,11 +663,19 @@ pub fn cache_root_dir() -> Option<PathBuf> {
                 use std::os::unix::fs::MetadataExt;
                 let cur_euid = euid();
                 if let Ok(dm) = fs::symlink_metadata(&custom) {
-                    if dm.file_type().is_symlink() {
+                    if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
                         return None;
                     }
                     if dm.uid() != cur_euid {
-                        return Some(custom.join(format!("uid-{cur_euid}")));
+                        let sub = custom.join(format!("uid-{cur_euid}"));
+                        if let Ok(sm) = fs::symlink_metadata(&sub)
+                            && (sm.file_type().is_symlink()
+                                || !sm.file_type().is_dir()
+                                || sm.uid() != cur_euid)
+                        {
+                            return None;
+                        }
+                        return Some(sub);
                     }
                 }
             }

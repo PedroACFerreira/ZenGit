@@ -773,7 +773,13 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                 if is_gitlink_mode(old_mode) || is_gitlink_mode(new_mode) {
                     repo_flag_bits |= REPO_FLAG_HAS_GITLINKS;
                 }
-                if (old_mode & 0o170000) != (new_mode & 0o170000) {
+                if is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode) {
+                    // Git splits regular/symlink <-> gitlink (`160000`) mode transitions into
+                    // `D` + `A` filepairs when rename/break detection or `--diff-filter=A/D` runs.
+                    raw_has_type = true;
+                    raw_has_add = true;
+                    raw_has_del = true;
+                } else if (old_mode & 0o170000) != (new_mode & 0o170000) {
                     raw_has_type = true;
                 } else if old_oid != new_oid || canon_git_mode(old_mode) != canon_git_mode(new_mode)
                 {
@@ -1051,7 +1057,14 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                 FileChange::Deleted { .. } => {
                     col.add_diff_meta_path(DIFF_META_PATH_DEL, DIFF_META_DIR_DEL, &pc.path);
                 }
-                FileChange::Modified { .. } => {}
+                FileChange::Modified {
+                    old_mode, new_mode, ..
+                } => {
+                    if is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode) {
+                        col.add_diff_meta_path(DIFF_META_PATH_ADD, DIFF_META_DIR_ADD, &pc.path);
+                        col.add_diff_meta_path(DIFF_META_PATH_DEL, DIFF_META_DIR_DEL, &pc.path);
+                    }
+                }
             }
         }
         let meta_icase = col.icase_fold;

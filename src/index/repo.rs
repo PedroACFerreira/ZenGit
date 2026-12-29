@@ -137,6 +137,7 @@ impl RepoContext {
             || env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some()
         {
             cfg.index_off = true;
+            cfg.passthrough_only = true;
         }
         if env::var_os("GIT_WORK_TREE").is_some()
             || global_args.iter().any(|a| {
@@ -149,24 +150,35 @@ impl RepoContext {
 
         let mut base = env::current_dir().ok()?;
         for step in cwd_overrides {
+            if step.is_empty() {
+                // Stock `git` treats `-C ""` as a no-op without changing or checking directory.
+                continue;
+            }
             let p = Path::new(step);
             base = if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 base.join(p)
             };
+            if !is_searchable_dir(&base) {
+                return None;
+            }
         }
         let canon_base = fs::canonicalize(&base).ok()?;
 
         let explicit_gd = git_dir_override.cloned().or_else(|| env::var_os("GIT_DIR"));
         let (git_dir, worktree_root) = match explicit_gd {
             Some(gd) => {
+                if gd.is_empty() {
+                    return None;
+                }
                 let p = Path::new(&gd);
                 let resolved = resolve_gitdir_entry(&if p.is_absolute() {
                     p.to_path_buf()
                 } else {
                     canon_base.join(p)
-                })?;
+                })
+                .filter(|d| is_valid_git_dir(d))?;
                 (resolved, None)
             }
             None => discover_git_dir(&canon_base)?,
@@ -336,7 +348,16 @@ impl RepoContext {
     }
 
     pub fn worktree_walk_path(&self) -> Option<PathBuf> {
-        let hash = fnv1a_128(self.git_dir.as_os_str().as_encoded_bytes());
+        let head = self.head_oid.filter(|&h| h != ZERO_OID)?;
+        self.walk_sidecar_path(&head)
+    }
+
+    pub fn walk_sidecar_path(&self, head: &Oid20) -> Option<PathBuf> {
+        let mut key_bytes = Vec::with_capacity(self.common_git_dir.as_os_str().len() + 21);
+        key_bytes.extend_from_slice(self.common_git_dir.as_os_str().as_encoded_bytes());
+        key_bytes.push(0);
+        key_bytes.extend_from_slice(head);
+        let hash = fnv1a_128(&key_bytes);
         cache_root_dir().map(|d| d.join(format!("{hash:032x}.zgwalk")))
     }
 
@@ -378,6 +399,16 @@ impl RepoContext {
             .filter(|&h| h != ZERO_OID)
             .is_some_and(|h| !m.has_current_walk(self, &h));
         let fp_stale = m.cg_fp != cur_fp;
+        if fp_stale {
+            let ok = GitOdb::open(&self.common_git_dir)
+                .is_some_and(|odb| super::build::prev_timestamps_and_parents_unchanged(&m, &odb));
+            if !ok {
+                if is_autowarm_eligible(self, &cp) {
+                    maybe_spawn_background_autowarm(git_bin, self);
+                }
+                return None;
+            }
+        }
         if (fp_stale || head_stale)
             && is_autowarm_eligible(self, &cp)
             && (fp_stale
@@ -648,7 +679,7 @@ impl RepoContext {
             || self
                 .worktree_root
                 .as_ref()
-                .is_some_and(|wt| wt.join(".git").is_file());
+                .is_some_and(|wt| wt.join(".git").exists());
         #[cfg(unix)]
         if is_dot_git {
             use std::os::unix::fs::MetadataExt;
@@ -742,6 +773,23 @@ fn same_filesystem(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn is_searchable_dir(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_searchable_dir(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_dir()) && fs::read_dir(p).is_ok()
+}
+
 fn is_valid_git_dir(gd: &Path) -> bool {
     let Ok(head_raw) = fs::read(gd.join("HEAD")) else {
         return false;
@@ -756,8 +804,10 @@ fn is_valid_git_dir(gd: &Path) -> bool {
         return false;
     }
     let common = resolve_common_dir(gd);
-    let has_objects =
-        env::var_os("GIT_OBJECT_DIRECTORY").is_some() || common.join("objects").is_dir();
+    let has_objects = match env::var_os("GIT_OBJECT_DIRECTORY") {
+        Some(d) => !d.is_empty() && Path::new(&d).is_dir(),
+        None => common.join("objects").is_dir(),
+    };
     has_objects && (common.join("refs").is_dir() || common.join("reftable").is_dir())
 }
 

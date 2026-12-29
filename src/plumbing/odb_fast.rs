@@ -1,7 +1,7 @@
 //! Zero-spawn in-process Git ODB & ref plumbing accelerators (`rev-parse`, `symbolic-ref`,
 //! `branch --show-current`, `show`, `cat-file`, `ls-tree`, and `log -1 --format=...`).
 
-use std::{env, ffi::OsString, io::IsTerminal, path::Path};
+use std::{env, ffi::OsString, fs, io::IsTerminal, path::Path};
 
 use crate::{
     cli,
@@ -176,6 +176,7 @@ pub(super) fn try_accel_show_ref(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opti
         RepoContext::resolve_refs_only(git_bin, &sp.global_args, &sp.cwd_ov, None, &sp.cli_cfg)?;
     if !repo.is_trusted_same_owner_worktree()
         || repo.cfg.is_reftable
+        || repo.cfg.index_off
         || (repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args))
         || repo.has_ambiguous_head_ref()
     {
@@ -183,6 +184,8 @@ pub(super) fn try_accel_show_ref(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opti
     }
     match repo.resolve_exact_ref_unpeeled(ref_name) {
         Ok(Some(oid)) if oid != odb::ZERO_OID => {
+            let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
+            odb.read_object_header_info(&oid)?;
             if quiet {
                 tools::set_recorded_route_kind(stats::ROUTE_ACCEL_LOG);
                 report_executed_route("accelerated-log");
@@ -257,8 +260,11 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
             return None;
         }
         let in_git = repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir);
-        let exact_cwd =
-            sp.cwd_ov.is_empty() && env::current_dir().ok().is_some_and(|c| c == repo.work_base);
+        let cur_dir_opt = env::current_dir().ok();
+        let exact_cwd = sp.cwd_ov.is_empty()
+            && cur_dir_opt.as_ref().is_some_and(|c| {
+                c == &repo.work_base && fs::canonicalize(c).ok().as_ref() == Some(&repo.work_base)
+            });
         let mut out = Vec::with_capacity(sp.rest.len() * 32);
         for arg in sp.rest {
             match arg.as_encoded_bytes() {
@@ -343,7 +349,11 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
                     if repo.cfg.effective_precompose_unicode() && !gdb.is_ascii() {
                         return None;
                     }
-                    if repo.work_base == *wt && repo.git_dir == wt.join(".git") {
+                    let dot_git = wt.join(".git");
+                    let dot_git_is_git_dir = fs::metadata(&dot_git).is_ok_and(|m| m.is_dir())
+                        && (repo.git_dir == dot_git
+                            || fs::canonicalize(&dot_git).ok().as_ref() == Some(&repo.git_dir));
+                    if repo.work_base == *wt && dot_git_is_git_dir {
                         out.extend_from_slice(b".git\n");
                     } else {
                         out.extend_from_slice(gdb);
@@ -359,10 +369,17 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
                     if repo.cfg.effective_precompose_unicode() && !cdb.is_ascii() {
                         return None;
                     }
-                    if repo.work_base == *wt
-                        && repo.common_git_dir == repo.git_dir
-                        && repo.common_git_dir == wt.join(".git")
-                    {
+                    let dot_git = wt.join(".git");
+                    let dot_git_is_common_dir = repo.common_git_dir == repo.git_dir
+                        && fs::metadata(&dot_git).is_ok_and(|m| m.is_dir())
+                        && (repo.git_dir == dot_git
+                            || fs::canonicalize(&dot_git).ok().as_ref() == Some(&repo.git_dir));
+                    if dot_git_is_common_dir {
+                        let rel = repo.work_base.strip_prefix(wt).ok()?;
+                        let depth = rel.components().count();
+                        for _ in 0..depth {
+                            out.extend_from_slice(b"../");
+                        }
                         out.extend_from_slice(b".git\n");
                     } else {
                         out.extend_from_slice(cdb);

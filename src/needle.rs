@@ -138,8 +138,14 @@ fn is_turkic_locale() -> bool {
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Some(v) = std::env::var_os(var).filter(|s| !s.is_empty()) {
             let b = v.as_encoded_bytes();
-            return b.len() >= 2
+            let prefix_2 = b.len() >= 2
                 && (b[..2].eq_ignore_ascii_case(b"tr") || b[..2].eq_ignore_ascii_case(b"az"));
+            let prefix_crh = b.len() >= 3
+                && b[..3].eq_ignore_ascii_case(b"crh")
+                && b.get(3).is_none_or(|c| matches!(c, b'_' | b'.' | b'@'));
+            let prefix_turkish = b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"turkish");
+            let has_iqtelif = b.windows(8).any(|w| w.eq_ignore_ascii_case(b"@iqtelif"));
+            return prefix_2 || prefix_crh || prefix_turkish || has_iqtelif;
         }
     }
     false
@@ -1882,17 +1888,18 @@ pub fn compile_diff_filter_plan(
             (DIFF_META_PATH_DEL, DIFF_META_DIR_DEL)
         };
         let mut branches = Vec::with_capacity(paths.len() * 2);
-        for (joined, dir_only) in paths {
+        for (joined, _dir_only) in paths {
             let mut dg = diff_meta_path_grams4(d_kind, joined).to_vec();
             dg.sort_unstable();
             dg.dedup();
             branches.push(dg);
-            if !*dir_only {
-                let mut fg = diff_meta_path_grams4(f_kind, joined).to_vec();
-                fg.sort_unstable();
-                fg.dedup();
-                branches.push(fg);
-            }
+            // Always include leaf `f_kind` grams even when `dir_only` is true (`submod/`):
+            // Git matches trailing-slash pathspecs against `0o160000` submodule gitlinks, which
+            // are leaf tree entries indexed under `DIFF_META_PATH_ADD`/`DIFF_META_PATH_DEL`.
+            let mut fg = diff_meta_path_grams4(f_kind, joined).to_vec();
+            fg.sort_unstable();
+            fg.dedup();
+            branches.push(fg);
         }
         branches.sort_unstable();
         branches.dedup();

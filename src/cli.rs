@@ -23,6 +23,7 @@ pub struct ConfigFacts {
     pub has_format_pretty: bool,
     pub rename_limit: Option<Result<i64, ()>>,
     pub attributes_file: Option<PathBuf>,
+    pub mailmap_file: Option<PathBuf>,
     pub grep_pattern_type: Option<u8>,
     pub grep_extended: bool,
     pub grep_icase: bool,
@@ -775,12 +776,31 @@ impl ConfigFacts {
                 _ => {}
             },
             b"mailmap" if matches!(key, b"file" | b"blob") => {
-                if key == b"file"
-                    && val_raw.starts_with(b"~")
-                    && val_raw != b"~"
-                    && !val_raw.starts_with(b"~/")
-                {
-                    self.passthrough_only = true;
+                if key == b"file" {
+                    if val_raw.is_empty() {
+                        self.mailmap_file = None;
+                    } else if val_raw.starts_with(b"~")
+                        && val_raw != b"~"
+                        && !val_raw.starts_with(b"~/")
+                    {
+                        self.passthrough_only = true;
+                    } else {
+                        self.has_mailmap_cfg = true;
+                        if let Ok(s) = std::str::from_utf8(val_raw) {
+                            let expanded = if s == "~" {
+                                crate::sys::user_home_dir().unwrap_or_else(|| PathBuf::from(s))
+                            } else if let Some(rest) = s.strip_prefix("~/") {
+                                crate::sys::user_home_dir()
+                                    .map(|h| h.join(rest))
+                                    .unwrap_or_else(|| PathBuf::from(s))
+                            } else {
+                                PathBuf::from(s)
+                            };
+                            self.mailmap_file = Some(expanded);
+                        } else {
+                            self.passthrough_only = true;
+                        }
+                    }
                 } else if !val_raw.is_empty() {
                     self.has_mailmap_cfg = true;
                 }
@@ -1075,6 +1095,9 @@ impl ConfigFacts {
         }
         if o.attributes_file.is_some() {
             self.attributes_file.clone_from(&o.attributes_file);
+        }
+        if o.mailmap_file.is_some() {
+            self.mailmap_file.clone_from(&o.mailmap_file);
         }
         if o.grep_pattern_type.is_some() {
             self.grep_pattern_type = o.grep_pattern_type;
@@ -1385,6 +1408,8 @@ pub struct MetaTarget {
     pub cwd_override: Vec<OsString>,
     pub git_dir_override: Option<OsString>,
     pub cli_cfg: ConfigFacts,
+    pub bench_json: bool,
+    pub bench_min_speedup: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1405,9 +1430,9 @@ pub enum CacheAction {
 pub enum MetaCmd {
     Version,
     Help,
-    Doctor(MetaTarget),
-    RebuildIndex(MetaTarget),
-    Bench(MetaTarget),
+    Doctor(Box<MetaTarget>),
+    RebuildIndex(Box<MetaTarget>),
+    Bench(Box<MetaTarget>),
     Verify { git_args: Vec<OsString> },
     AuditAgents { fix: bool },
     Stats(crate::stats::StatsAction),
@@ -1556,31 +1581,20 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
         }
         b"--doctor" => {
             return CommandRoute::ZgitMeta(if argv.len() == 1 {
-                MetaCmd::Doctor(MetaTarget::default())
+                MetaCmd::Doctor(Box::default())
             } else {
                 MetaCmd::Invalid("usage: zgit [-C <repo>] --doctor")
             });
         }
         b"--rebuild-index" => {
             return CommandRoute::ZgitMeta(if argv.len() == 1 {
-                MetaCmd::RebuildIndex(MetaTarget::default())
+                MetaCmd::RebuildIndex(Box::default())
             } else {
                 MetaCmd::Invalid("usage: zgit [-C <repo>] --rebuild-index")
             });
         }
         b"--bench" => {
-            return CommandRoute::ZgitMeta(match argv.len() {
-                1 => MetaCmd::Bench(MetaTarget::default()),
-                2 => {
-                    let d = argv[1].clone();
-                    MetaCmd::Bench(MetaTarget {
-                        global_args: vec![OsString::from("-C"), d.clone()],
-                        cwd_override: vec![d],
-                        ..MetaTarget::default()
-                    })
-                }
-                _ => MetaCmd::Invalid("usage: zgit [-C <dir>] [--git-dir <dir>] --bench [repo]"),
-            });
+            return CommandRoute::ZgitMeta(parse_bench_meta(MetaTarget::default(), &argv[1..]));
         }
         b"--verify" => {
             return CommandRoute::ZgitMeta(MetaCmd::Verify {
@@ -1684,65 +1698,54 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
                 global_args.push(argv[idx].clone());
                 idx += 1;
             }
-            b"--doctor" => {
+            b"--doctor" if invoked_as_zgit => {
                 return if idx + 1 == argv.len() {
-                    CommandRoute::ZgitMeta(MetaCmd::Doctor(MetaTarget {
+                    CommandRoute::ZgitMeta(MetaCmd::Doctor(Box::new(MetaTarget {
                         global_args,
                         cwd_override,
                         git_dir_override,
                         cli_cfg,
-                    }))
+                        ..MetaTarget::default()
+                    })))
                 } else {
                     CommandRoute::ZgitMeta(MetaCmd::Invalid(
                         "usage: zgit [-C <dir>] [--git-dir <dir>] --doctor",
                     ))
                 };
             }
-            b"--rebuild-index" => {
+            b"--rebuild-index" if invoked_as_zgit => {
                 return if idx + 1 == argv.len() {
-                    CommandRoute::ZgitMeta(MetaCmd::RebuildIndex(MetaTarget {
+                    CommandRoute::ZgitMeta(MetaCmd::RebuildIndex(Box::new(MetaTarget {
                         global_args,
                         cwd_override,
                         git_dir_override,
                         cli_cfg,
-                    }))
+                        ..MetaTarget::default()
+                    })))
                 } else {
                     CommandRoute::ZgitMeta(MetaCmd::Invalid(
                         "usage: zgit [-C <dir>] [--git-dir <dir>] --rebuild-index",
                     ))
                 };
             }
-            b"--bench" => {
-                return match argv.len() - idx {
-                    1 => CommandRoute::ZgitMeta(MetaCmd::Bench(MetaTarget {
+            b"--bench" if invoked_as_zgit => {
+                return CommandRoute::ZgitMeta(parse_bench_meta(
+                    MetaTarget {
                         global_args,
                         cwd_override,
                         git_dir_override,
                         cli_cfg,
-                    })),
-                    2 => {
-                        let d = argv[idx + 1].clone();
-                        global_args.push(OsString::from("-C"));
-                        global_args.push(d.clone());
-                        cwd_override.push(d);
-                        CommandRoute::ZgitMeta(MetaCmd::Bench(MetaTarget {
-                            global_args,
-                            cwd_override,
-                            git_dir_override,
-                            cli_cfg,
-                        }))
-                    }
-                    _ => CommandRoute::ZgitMeta(MetaCmd::Invalid(
-                        "usage: zgit [-C <dir>] [--git-dir <dir>] --bench [repo]",
-                    )),
-                };
+                        ..MetaTarget::default()
+                    },
+                    &argv[idx + 1..],
+                ));
             }
-            b"--verify" => {
+            b"--verify" if invoked_as_zgit => {
                 let mut git_args = global_args;
                 git_args.extend_from_slice(&argv[idx + 1..]);
                 return CommandRoute::ZgitMeta(MetaCmd::Verify { git_args });
             }
-            b"--cache" => {
+            b"--cache" if invoked_as_zgit => {
                 return CommandRoute::ZgitMeta(parse_cache_meta(&argv[idx + 1..]));
             }
             _ => return CommandRoute::DirectExec,
@@ -2376,12 +2379,18 @@ fn detect_readonly_config(args: &[OsString]) -> bool {
 }
 
 fn detect_bounded_status(args: &[OsString]) -> bool {
+    if has_unshareable_special_arg(args) {
+        return false;
+    }
     let pre_dd = match args.iter().position(|a| a.as_encoded_bytes() == b"--") {
         Some(p) => &args[..p],
         None => args,
     };
     for a in pre_dd {
         let b = a.as_encoded_bytes();
+        if b == b"--stdin" || b.starts_with(b"--pathspec-from-file") {
+            return false;
+        }
         if matches!(
             b,
             b"-s"
@@ -2426,13 +2435,18 @@ fn detect_bounded_status(args: &[OsString]) -> bool {
 }
 
 fn detect_bounded_ls_files(args: &[OsString]) -> bool {
+    if has_unshareable_special_arg(args) {
+        return false;
+    }
     let pre_dd = match args.iter().position(|a| a.as_encoded_bytes() == b"--") {
         Some(p) => &args[..p],
         None => args,
     };
     for a in pre_dd {
         let b = a.as_encoded_bytes();
-        if b.starts_with(b"-X")
+        if b == b"--stdin"
+            || b.starts_with(b"--pathspec-from-file")
+            || b.starts_with(b"-X")
             || b.starts_with(b"--exclude-from")
             || b.starts_with(b"--exclude-per-directory")
             || b == b"--help"
@@ -2651,6 +2665,55 @@ fn classify_single_token_flag(b: &[u8]) -> Option<Route> {
         }
         _ => None,
     }
+}
+
+fn parse_bench_meta(mut target: MetaTarget, rest: &[OsString]) -> MetaCmd {
+    const USAGE: &str =
+        "usage: zgit [-C <dir>] [--git-dir <dir>] --bench [--json] [--min-speedup <X>] [repo]";
+    let mut repo_arg: Option<OsString> = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let b = rest[i].as_encoded_bytes();
+        if b == b"--json" {
+            target.bench_json = true;
+            i += 1;
+        } else if b == b"--min-speedup" {
+            let Some(v) = rest.get(i + 1).and_then(|s| s.to_str()) else {
+                return MetaCmd::Invalid(USAGE);
+            };
+            let Ok(x) = v.parse::<f64>() else {
+                return MetaCmd::Invalid(USAGE);
+            };
+            if !x.is_finite() || x <= 0.0 {
+                return MetaCmd::Invalid(USAGE);
+            }
+            target.bench_min_speedup = Some(x);
+            i += 2;
+        } else if let Some(v_b) = b.strip_prefix(b"--min-speedup=") {
+            let Ok(s) = std::str::from_utf8(v_b) else {
+                return MetaCmd::Invalid(USAGE);
+            };
+            let Ok(x) = s.parse::<f64>() else {
+                return MetaCmd::Invalid(USAGE);
+            };
+            if !x.is_finite() || x <= 0.0 {
+                return MetaCmd::Invalid(USAGE);
+            }
+            target.bench_min_speedup = Some(x);
+            i += 1;
+        } else if b.starts_with(b"-") || repo_arg.is_some() {
+            return MetaCmd::Invalid(USAGE);
+        } else {
+            repo_arg = Some(rest[i].clone());
+            i += 1;
+        }
+    }
+    if let Some(d) = repo_arg {
+        target.global_args.push(OsString::from("-C"));
+        target.global_args.push(d.clone());
+        target.cwd_override.push(d);
+    }
+    MetaCmd::Bench(Box::new(target))
 }
 
 fn parse_cache_meta(rest: &[OsString]) -> MetaCmd {
@@ -3190,7 +3253,6 @@ fn parse_history_subcommand(
         // delegate standalone negative-only filters to stock `git` for cross-version parity.
         return None;
     }
-    has_ignore_diff_flags |= diff_filter_mask != 0;
     if skip_count.is_some_and(|k| k > 0)
         && (reverse || s_needle.is_some() || g_needle.is_some() || diff_filter_mask != 0)
     {

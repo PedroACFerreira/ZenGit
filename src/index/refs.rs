@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(not(windows))]
 use memmap2::Mmap;
 
 use crate::odb::{
@@ -101,10 +102,7 @@ struct PackedRefsStamp {
     mtime_ns: u128,
 }
 
-fn read_packed_refs_stamp(common: &Path) -> PackedRefsStamp {
-    let Ok(m) = fs::symlink_metadata(common.join("packed-refs")) else {
-        return PackedRefsStamp::default();
-    };
+fn packed_refs_stamp_from_meta(m: &fs::Metadata) -> PackedRefsStamp {
     let mtime_ns = m
         .modified()
         .ok()
@@ -127,9 +125,37 @@ fn read_packed_refs_stamp(common: &Path) -> PackedRefsStamp {
     }
 }
 
+fn read_packed_refs_stamp(common: &Path) -> PackedRefsStamp {
+    let Ok(m) = fs::symlink_metadata(common.join("packed-refs")) else {
+        return PackedRefsStamp::default();
+    };
+    packed_refs_stamp_from_meta(&m)
+}
+
+#[derive(Debug)]
+enum PackedRefsBacking {
+    #[cfg(not(windows))]
+    Mmap(Mmap),
+    #[cfg(windows)]
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for PackedRefsBacking {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            #[cfg(not(windows))]
+            Self::Mmap(m) => m,
+            #[cfg(windows)]
+            Self::Owned(v) => v,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PackedRefsCache {
-    mmap: Option<Arc<Mmap>>,
+    mmap: Option<Arc<PackedRefsBacking>>,
     body_off: usize,
     entries: Vec<(Vec<u8>, Oid20, Option<Oid20>)>,
     stamp: PackedRefsStamp,
@@ -169,27 +195,51 @@ impl PackedRefsCache {
     }
 
     pub(super) fn load(common: &Path) -> Self {
-        let stamp = read_packed_refs_stamp(common);
         let p = common.join("packed-refs");
-        let m = match fs::symlink_metadata(&p) {
+        let lstat_m = match fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::empty_valid(),
             Err(_) => return Self::invalid(),
         };
-        if !m.file_type().is_file() || m.len() > 64 * 1024 * 1024 {
+        if !lstat_m.file_type().is_file() || lstat_m.len() > 64 * 1024 * 1024 {
             return Self::invalid();
         }
+        let file = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::empty_valid(),
+            Err(_) => return Self::invalid(),
+        };
+        let Ok(m) = file.metadata() else {
+            return Self::invalid();
+        };
+        if !m.is_file() || m.len() > 64 * 1024 * 1024 {
+            return Self::invalid();
+        }
+        let stamp = packed_refs_stamp_from_meta(&m);
         if m.len() == 0 {
             let mut ev = Self::empty_valid();
             ev.stamp = stamp;
             return ev;
         }
-        let Ok(file) = File::open(&p) else {
+        #[cfg(not(windows))]
+        let Ok(mmap) = (unsafe { Mmap::map(&file) }).map(PackedRefsBacking::Mmap) else {
             return Self::invalid();
         };
-        let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
-            return Self::invalid();
+        #[cfg(windows)]
+        let mmap = {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(m.len() as usize);
+            let mut bounded = file.take(64 * 1024 * 1024 + 1);
+            if bounded.read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 * 1024 {
+                return Self::invalid();
+            }
+            PackedRefsBacking::Owned(buf)
         };
+        if mmap.is_empty() {
+            let mut ev = Self::empty_valid();
+            ev.stamp = stamp;
+            return ev;
+        }
         if mmap.last() != Some(&b'\n') {
             return Self::invalid();
         }
@@ -226,7 +276,9 @@ impl PackedRefsCache {
             break;
         }
         if pos >= mmap.len() {
-            return Self::empty_valid();
+            let mut ev = Self::empty_valid();
+            ev.stamp = stamp;
+            return ev;
         }
 
         if declared_sorted {
@@ -852,11 +904,13 @@ impl RepoContext {
         let pb = prefix.as_bytes();
         let mut map: BTreeMap<String, Oid20> = BTreeMap::new();
         let mut suppressed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        #[allow(clippy::too_many_arguments)]
         fn walk_loose_dir(
             repo: &RepoContext,
             dir: &Path,
             rel_prefix: &str,
             depth: usize,
+            only_per_wt: Option<bool>,
             strict_symrefs: bool,
             out: &mut BTreeMap<String, Oid20>,
             suppressed: &mut std::collections::HashSet<String>,
@@ -882,11 +936,22 @@ impl RepoContext {
                     if !is_valid_ref_component(name) {
                         return None;
                     }
+                    let next_prefix = format!("{full_ref}/");
+                    if let Some(want_per_wt) = only_per_wt {
+                        let is_pwt_sub = is_per_worktree_ref(&next_prefix);
+                        if !want_per_wt && is_pwt_sub {
+                            continue;
+                        }
+                        if want_per_wt && next_prefix != "refs/" && !is_pwt_sub {
+                            continue;
+                        }
+                    }
                     walk_loose_dir(
                         repo,
                         &ent.path(),
-                        &format!("{full_ref}/"),
+                        &next_prefix,
                         depth + 1,
+                        only_per_wt,
                         strict_symrefs,
                         out,
                         suppressed,
@@ -894,6 +959,11 @@ impl RepoContext {
                 } else if ft.is_file() {
                     if !is_valid_git_ref_name(&full_ref) {
                         return None;
+                    }
+                    if let Some(want_per_wt) = only_per_wt
+                        && is_per_worktree_ref(&full_ref) != want_per_wt
+                    {
+                        continue;
                     }
                     match resolve_ref_peeled(repo, &full_ref) {
                         Some(oid) => {
@@ -919,16 +989,40 @@ impl RepoContext {
         // Walk loose refs FIRST, then read `packed-refs` (reloading if `git pack-refs` updated
         // `packed-refs` during the loose scan) so concurrent `pack-refs --all --prune` can never
         // hide or drop a ref!
-        let loose_root = self.common_git_dir.join(prefix);
-        walk_loose_dir(
-            self,
-            &loose_root,
-            prefix,
-            0,
-            strict_symrefs,
-            &mut map,
-            &mut suppressed,
-        )?;
+        let is_linked_wt = self.git_dir != self.common_git_dir;
+        if is_linked_wt {
+            walk_loose_dir(
+                self,
+                &self.git_dir.join(prefix),
+                prefix,
+                0,
+                Some(true),
+                strict_symrefs,
+                &mut map,
+                &mut suppressed,
+            )?;
+            walk_loose_dir(
+                self,
+                &self.common_git_dir.join(prefix),
+                prefix,
+                0,
+                Some(false),
+                strict_symrefs,
+                &mut map,
+                &mut suppressed,
+            )?;
+        } else {
+            walk_loose_dir(
+                self,
+                &self.common_git_dir.join(prefix),
+                prefix,
+                0,
+                None,
+                strict_symrefs,
+                &mut map,
+                &mut suppressed,
+            )?;
+        }
 
         let fresh_pr = if read_packed_refs_stamp(&self.common_git_dir) != self.packed_refs.stamp {
             Some(PackedRefsCache::load(&self.common_git_dir))
@@ -948,7 +1042,10 @@ impl RepoContext {
             if !is_valid_git_ref_name(s) {
                 return false;
             }
-            if map.contains_key(s) || suppressed.contains(s) {
+            if (is_linked_wt && is_per_worktree_ref(s))
+                || map.contains_key(s)
+                || suppressed.contains(s)
+            {
                 return true;
             }
             let target = match peeled {

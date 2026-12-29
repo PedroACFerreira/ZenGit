@@ -23,8 +23,8 @@ use memmap2::MmapRaw;
 use crate::{
     auth::{cache_secret_for_file, siphash24_keyed},
     sys::{
-        cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u32, le_u64, open_private_ro,
-        open_private_temp,
+        atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u32,
+        le_u64, open_private_ro, open_private_temp,
     },
 };
 
@@ -211,7 +211,7 @@ impl SharedStats {
         let cur = seq_atom.load(Ordering::Acquire);
         if (cur & 1) != 0 {
             let lock_ts32 = (cur >> 32) as u32;
-            if ts32.wrapping_sub(lock_ts32) < 5 {
+            if ts32.wrapping_sub(lock_ts32) < 60 {
                 return;
             }
         }
@@ -255,10 +255,31 @@ pub struct ParsedShape {
     pub sub_counter: usize,
     pub log_counter: Option<usize>,
     pub is_status_porcelain: bool,
-    pub repo_name: [u8; 32],
-    pub repo_len: usize,
+    hint_name: Option<Vec<u8>>,
     pub summary: [u8; 128],
     pub summary_len: usize,
+}
+
+impl ParsedShape {
+    fn anonymized_repo_label(&self) -> ([u8; 32], usize) {
+        let mut repo_name = [0u8; 32];
+        let mut repo_len = 0usize;
+        if let Some(ref nb) = self.hint_name
+            && !nb.is_empty()
+            && let Some(sp) = stats_file_path()
+            && let Some(secret) = cache_secret_for_file(&sp)
+        {
+            let mut domain_in = Vec::with_capacity(11 + nb.len());
+            domain_in.extend_from_slice(b"stats-repo:");
+            domain_in.extend_from_slice(nb);
+            let h = siphash24_keyed(&secret, &domain_in);
+            let anon = format!("repo#{:012x}", h & 0xffff_ffff_ffff);
+            let ab = anon.as_bytes();
+            repo_len = ab.len().min(32);
+            repo_name[..repo_len].copy_from_slice(&ab[..repo_len]);
+        }
+        (repo_name, repo_len)
+    }
 }
 
 fn push_tok(buf: &mut [u8; 128], len: &mut usize, tok: &[u8]) {
@@ -296,8 +317,6 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         }
     }
 
-    let mut repo_name = [0u8; 32];
-    let mut repo_len = 0usize;
     let hint_name = cwd_hint
         .map(|b| unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
         .and_then(|os| std::path::Path::new(os).file_name())
@@ -306,22 +325,8 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
             env::current_dir()
                 .ok()
                 .and_then(|d| d.file_name().map(|n| n.as_encoded_bytes().to_vec()))
-        });
-    if let Some(nb) = hint_name.filter(|b| !b.is_empty())
-        && let Some(sp) = stats_file_path()
-        && let Some(secret) = cache_secret_for_file(&sp)
-    {
-        // Keyed SipHash-2-4 over per-user `zgit.key` so private folder/project names never touch
-        // disk in plaintext and cannot be dictionary-guessed offline without `zgit.key`.
-        let mut domain_in = Vec::with_capacity(11 + nb.len());
-        domain_in.extend_from_slice(b"stats-repo:");
-        domain_in.extend_from_slice(&nb);
-        let h = siphash24_keyed(&secret, &domain_in);
-        let anon = format!("repo#{:012x}", h & 0xffff_ffff_ffff);
-        let ab = anon.as_bytes();
-        repo_len = ab.len().min(32);
-        repo_name[..repo_len].copy_from_slice(&ab[..repo_len]);
-    }
+        })
+        .filter(|b| !b.is_empty());
 
     let sub = args.get(i).map(|s| s.as_encoded_bytes()).unwrap_or(b"");
     let sub_counter = match sub {
@@ -643,8 +648,7 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         sub_counter,
         log_counter,
         is_status_porcelain,
-        repo_name,
-        repo_len,
+        hint_name,
         summary,
         summary_len,
     }
@@ -906,11 +910,12 @@ pub fn record_exec_handoff(args: &[OsString], route_counter: usize, route_kind: 
         st.bump(CNT_STATUS_PORCELAIN);
     }
     if sh.sub_counter == CNT_SUB_LOG && route_kind != ROUTE_FAST_PLUMBING {
+        let (repo_name, repo_len) = sh.anonymized_repo_label();
         st.push_event(
             route_kind,
             0,
             0,
-            &sh.repo_name[..sh.repo_len],
+            &repo_name[..repo_len],
             &sh.summary[..sh.summary_len],
         );
     }
@@ -990,11 +995,12 @@ pub fn record_completed(
         )
         || (route_kind == ROUTE_GUARDED_FALLBACK && (dur_us >= 10_000 || exit_code != 0));
     if notable {
+        let (repo_name, repo_len) = sh.anonymized_repo_label();
         st.push_event(
             route_kind,
             dur_us,
             exit_code,
-            &sh.repo_name[..sh.repo_len],
+            &repo_name[..repo_len],
             &sh.summary[..sh.summary_len],
         );
     }
@@ -1005,12 +1011,13 @@ pub fn record_orphan_reap() {
     let Some(st) = stats_handle() else { return };
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let sh = classify_and_sanitize_args(&args);
+    let (repo_name, repo_len) = sh.anonymized_repo_label();
     st.bump(CNT_ORPHAN_REAPED);
     st.push_event(
         ROUTE_ORPHAN_REAPED,
         0,
         143,
-        &sh.repo_name[..sh.repo_len],
+        &repo_name[..repo_len],
         &sh.summary[..sh.summary_len],
     );
 }
@@ -1044,7 +1051,7 @@ fn init_fresh_stats_file(path: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     drop(f);
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = atomic_replace_file(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1122,6 +1129,19 @@ pub fn run_stats_cli(action: StatsAction) -> i32 {
                 0
             }
             Err(e) => {
+                #[cfg(windows)]
+                {
+                    let retired = path.with_extension(format!("bin.retire.{}", std::process::id()));
+                    if fs::rename(&path, &retired).is_ok() {
+                        let _ = fs::remove_file(&retired);
+                        let _ = writeln!(
+                            std::io::stdout(),
+                            "zgit local stats disabled and retired ({})",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                }
                 let _ = writeln!(
                     std::io::stderr(),
                     "zgit: failed to remove {}: {e}",

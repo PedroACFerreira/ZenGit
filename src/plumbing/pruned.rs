@@ -578,7 +578,7 @@ pub(super) fn try_accel_last_modified(
     raw_args: &[OsString],
     sp: &ReadonlySplit<'_>,
 ) -> Option<i32> {
-    if sp.saw_dash_c {
+    if sp.saw_dash_c || cli::has_unshareable_special_arg(sp.rest) {
         return None;
     }
     let dd_pos = sp.rest.iter().position(|a| a.as_encoded_bytes() == b"--");

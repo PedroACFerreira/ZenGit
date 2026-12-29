@@ -295,11 +295,7 @@ pub(crate) fn is_valid_posix_ere(pat: &[u8], ignore_case: bool) -> bool {
 
 #[cfg(unix)]
 pub(crate) fn is_valid_posix_regex(pat: &[u8], extended: bool, ignore_case: bool) -> bool {
-    if pat.is_empty()
-        || pat.len() > 8192
-        || pat.contains(&0)
-        || (!pat.is_ascii() && std::str::from_utf8(pat).is_err())
-    {
+    if pat.is_empty() || pat.len() > 8192 || pat.contains(&0) || !pat.is_ascii() {
         return false;
     }
     if pat.iter().filter(|&&b| b == b'(').count() > 64 || regex_exceeds_brace_budget(pat, extended)

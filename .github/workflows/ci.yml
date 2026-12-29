@@ -78,17 +78,54 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Run differential & integration test suite
+      - name: Run differential & integration test suite (fail-closed zero-work guard)
+        shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo test --locked --release --target ${{ matrix.target }}
-      - name: Smoke-test Unix installer
+        run: |
+          set -euo pipefail
+          log="$(mktemp "${RUNNER_TEMP:-$HOME/.cache}/zgit-test-log.XXXXXX")"
+          cargo test --locked --release --target ${{ matrix.target }} 2>&1 | tee "$log"
+          if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"; then
+            echo "error: fail-closed zero-work guard tripped (no non-zero passing test suite found)" >&2
+            exit 1
+          fi
+          rm -f "$log"
+      - name: Run interleaved ABBA benchmark & parity gate
         if: matrix.check_extras
+        run: |
+          bench_repo="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-abba-bench.XXXXXX")"
+          git -C "$bench_repo" init -q -b main
+          python3 - "$bench_repo" <<'PY'
+          import subprocess, sys
+          repo = sys.argv[1]
+          p = subprocess.Popen(["git", "-C", repo, "fast-import", "--quiet"], stdin=subprocess.PIPE)
+          out = []
+          for i in range(1, 1501):
+              tok = "target_abba_needle_symbol" if i in (25, 120) else f"filler_mod_{i}"
+              blob = ("\n".join(f"pub fn fn_{i}_{k}() {{ let _ = \"{tok}_{k}\"; }}" for k in range(40)) + "\n").encode()
+              out.append(f"blob\nmark :{i}\ndata {len(blob)}\n".encode() + blob + b"\n")
+              parent = f"from :{i+2000-1}\n".encode() if i > 1 else b""
+              msg = f"commit {i}\n".encode()
+              out.append(
+                  f"commit refs/heads/main\nmark :{i+2000}\nauthor A <a@b.c> {1700000000+i} +0000\ncommitter A <a@b.c> {1700000000+i} +0000\ndata {len(msg)}\n".encode()
+                  + msg + parent + f"M 100644 :{i} src/mod_{i % 16}.rs\n\n".encode()
+              )
+          p.communicate(b"".join(out))
+          assert p.returncode == 0
+          subprocess.run(["git", "-C", repo, "checkout", "-q", "-f", "main"], check=True)
+          subprocess.run(["git", "-C", repo, "repack", "-adq"], check=True)
+          subprocess.run(["git", "-C", repo, "commit-graph", "write", "--reachable", "--changed-paths"], check=True)
+          PY
+          target/${{ matrix.target }}/release/zgit --bench --json --min-speedup 2.0 "$bench_repo"
+          rm -rf "$bench_repo"
+      - name: Smoke-test Unix installer (Linux & macOS Bash 3.2+)
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin'
         run: |
           stage="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-unix-stage.XXXXXX")"
           prefix="$stage/prefix/bin"
           mkdir -p "$stage/pkg" "$prefix"
-          cp target/x86_64-unknown-linux-gnu/release/zgit "$stage/pkg/zgit"
+          cp "target/${{ matrix.target }}/release/zgit" "$stage/pkg/zgit"
           cp scripts/install.sh "$stage/pkg/install.sh"
           chmod 0755 "$stage/pkg/zgit" "$stage/pkg/install.sh"
           printf '#!/bin/sh\necho foreign-git\n' > "$prefix/git"
@@ -136,7 +173,7 @@ jobs:
   lint-docs-portability:
     name: fmt, clippy, rustdoc, static musl, i686, & MSRV 1.89
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,11 +191,15 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps --document-private-items
-      - name: Check static Linux x86_64 musl build, linkage, & parity suite
+      - name: Check static Linux x86_64 musl build, ELF static linkage, & parity suite
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl
-          if ldd target/x86_64-unknown-linux-musl/release/zgit 2>&1 | grep -Eq '=> /'; then
-            echo "error: musl binary is dynamically linked" >&2
+          if readelf -l target/x86_64-unknown-linux-musl/release/zgit | grep -q INTERP; then
+            echo "error: musl binary has an ELF PT_INTERP dynamic loader segment" >&2
+            exit 1
+          fi
+          if readelf -d target/x86_64-unknown-linux-musl/release/zgit 2>/dev/null | grep -q NEEDED; then
+            echo "error: musl binary has DT_NEEDED shared libraries" >&2
             exit 1
           fi
           cargo test --locked --release --target x86_64-unknown-linux-musl

@@ -8,7 +8,10 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,7 +20,7 @@ use std::{
     process::Child,
     sync::{
         Once,
-        atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering},
+        atomic::{AtomicI32, AtomicU8},
     },
 };
 
@@ -34,9 +37,10 @@ const MAX_FLIGHT_STDERR: usize = 256 * 1024;
 #[cfg(unix)]
 static ORPHAN_GUARD_ONCE: Once = Once::new();
 
-/// Set once `supervise_child_loop` owns the orphan decision, so the background guard thread stands down.
+/// Coordinates handoff between the in-process `zgit-ppid` watcher and `supervise_child_loop`:
+/// `0` = unarmed / in-process work, `1` = `supervise_child_loop` owns child reaping, `2` = `zgit-ppid` actively reaping.
 #[cfg(unix)]
-static CHILD_SUPERVISED: AtomicBool = AtomicBool::new(false);
+static ORPHAN_STAGE: AtomicU8 = AtomicU8::new(0);
 #[cfg(unix)]
 const ORPHAN_TICK: Duration = Duration::from_millis(250);
 #[cfg(unix)]
@@ -365,14 +369,20 @@ fn has_controlling_tty() -> bool {
 
 #[cfg(unix)]
 #[inline]
-fn has_any_tty() -> bool {
-    static ANY_TTY: OnceLock<bool> = OnceLock::new();
-    *ANY_TTY.get_or_init(|| unsafe {
+fn has_stdio_tty() -> bool {
+    static STDIO_TTY: OnceLock<bool> = OnceLock::new();
+    *STDIO_TTY.get_or_init(|| unsafe {
         libc::isatty(libc::STDIN_FILENO) == 1
             || libc::isatty(libc::STDOUT_FILENO) == 1
             || libc::isatty(libc::STDERR_FILENO) == 1
-            || has_controlling_tty()
     })
+}
+
+#[cfg(unix)]
+#[inline]
+fn has_any_tty() -> bool {
+    static ANY_TTY: OnceLock<bool> = OnceLock::new();
+    *ANY_TTY.get_or_init(|| has_stdio_tty() || has_controlling_tty())
 }
 
 #[cfg(unix)]
@@ -433,12 +443,12 @@ pub fn arm_process_orphan_guard() {
                             }
                         }
                         ParentWatch::PollPpid(orig_ppid) => {
-                            while !CHILD_SUPERVISED.load(AtomicOrdering::Relaxed)
+                            while ORPHAN_STAGE.load(AtomicOrdering::Acquire) == 0
                                 && unsafe { libc::getppid() } == orig_ppid
                             {
                                 std::thread::sleep(ORPHAN_TICK);
                             }
-                            if CHILD_SUPERVISED.load(AtomicOrdering::Relaxed) {
+                            if ORPHAN_STAGE.load(AtomicOrdering::Acquire) != 0 {
                                 return;
                             }
                         }
@@ -446,12 +456,27 @@ pub fn arm_process_orphan_guard() {
                         ParentWatch::Unsupported => return,
                     }
                     let mut output = OrphanOutput::new(std::process::id());
-                    while !CHILD_SUPERVISED.load(AtomicOrdering::Relaxed) {
+                    while ORPHAN_STAGE.load(AtomicOrdering::Acquire) == 0 {
                         if output.is_abandoned() {
+                            if ORPHAN_STAGE
+                                .compare_exchange(
+                                    0,
+                                    2,
+                                    AtomicOrdering::AcqRel,
+                                    AtomicOrdering::Acquire,
+                                )
+                                .is_err()
+                            {
+                                return;
+                            }
                             let pgid = ACTIVE_LEADER_PGID.load(AtomicOrdering::Acquire);
                             if pgid > 1 {
                                 unsafe {
                                     let _ = libc::kill(-pgid, libc::SIGTERM);
+                                }
+                                std::thread::sleep(Duration::from_millis(80));
+                                unsafe {
+                                    let _ = libc::kill(-pgid, libc::SIGKILL);
                                 }
                             }
                             crate::stats::record_orphan_reap();
@@ -650,7 +675,11 @@ impl OrphanOutput {
             }
             return self.moved_at.elapsed() >= self.stall_limit;
         }
-        if writable && has_running_helper(effective_pid) {
+        if writable
+            && (has_running_helper(effective_pid)
+                || !proc_activity_observable(effective_pid)
+                || proc_in_disk_sleep(effective_pid))
+        {
             self.moved_at = Instant::now();
             return false;
         }
@@ -739,6 +768,43 @@ fn proc_counter(pid: u32, file: &str, key: &str) -> u64 {
                 .find_map(|l| l.strip_prefix(key)?.trim().parse().ok())
         })
         .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_activity_observable(pid: u32) -> bool {
+    fs::metadata(format!("/proc/{pid}/stat")).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn proc_activity_observable(pid: u32) -> bool {
+    macos_task_info(pid).is_some()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn proc_activity_observable(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn proc_in_disk_sleep(pid: u32) -> bool {
+    let check_one = |p: u32| -> bool {
+        fs::read_to_string(format!("/proc/{p}/stat"))
+            .ok()
+            .and_then(|s| s.get(s.rfind(')')? + 2..)?.chars().next())
+            .is_some_and(|st| st == 'D')
+    };
+    if check_one(pid) {
+        return true;
+    }
+    if pid == std::process::id() {
+        return linux_child_pids(pid).into_iter().any(check_one);
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_in_disk_sleep(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1054,7 +1120,17 @@ fn run_git_watched_group(
     } else {
         ParentWatch::Unsupported
     };
-    CHILD_SUPERVISED.store(true, AtomicOrdering::Relaxed);
+    // Claim supervision ownership atomically; if `zgit-ppid` already won stage `2` and is reaping,
+    // wait for it to finish exiting `143` instead of spawning a new child process group!
+    if ORPHAN_STAGE
+        .compare_exchange(0, 1, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_err()
+        && ORPHAN_STAGE.load(AtomicOrdering::Acquire) == 2
+    {
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let (parent_ignored_int, parent_ignored_quit) = install_supervisor_signal_handlers(own_pgrp);
 
     let mut cmd = Command::new(git_bin);
@@ -1230,18 +1306,12 @@ fn supervise_child_loop(
             Ok(Some(st)) => break propagate_exit_status(st),
             Ok(None) => {}
             Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-            Err(e) => {
-                break if e.raw_os_error() == Some(libc::ECHILD) {
-                    0
-                } else {
-                    1
-                };
-            }
+            Err(_) => break 1,
         }
         let sig = FORWARDED_SIGNAL.swap(0, AtomicOrdering::Relaxed);
         if sig != 0 {
             terminate_target(child_pid, sig, own_pgrp);
-            let _ = terminate_and_reap(child, child_pid, own_pgrp, 128 + sig);
+            let _ = terminate_with_signal_grace(child, child_pid, sig, own_pgrp, 128 + sig);
             killed_by_sig = Some(sig);
             break 128 + sig;
         }
@@ -1249,7 +1319,10 @@ fn supervise_child_loop(
             let mut queued: libc::c_int = 0;
             unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::FIONREAD, &mut queued) };
             let now = (queued, proc_cpu_and_io(child_pid as u32));
-            if now != moved {
+            if now != moved
+                || has_running_helper(child_pid as u32)
+                || proc_in_disk_sleep(child_pid as u32)
+            {
                 moved = now;
                 deadline = Some(Instant::now() + limit);
             }
@@ -1410,6 +1483,28 @@ fn terminate_target(pid: libc::pid_t, sig: libc::c_int, own_pgrp: bool) {
 }
 
 #[cfg(unix)]
+fn terminate_with_signal_grace(
+    child: &mut Child,
+    pid: libc::pid_t,
+    initial_sig: libc::c_int,
+    own_pgrp: bool,
+    rc: i32,
+) -> i32 {
+    terminate_target(pid, initial_sig, own_pgrp);
+    // Give `git` up to 1.5s on forwarded signals (`SIGINT`/`SIGTERM`/`SIGHUP`) to run its
+    // `atexit`/signal lockfile cleanup (`unlink(.git/index.lock)`) before escalating to `SIGKILL`.
+    for _ in 0..150 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return rc;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    terminate_target(pid, libc::SIGKILL, own_pgrp);
+    let _ = child.wait();
+    rc
+}
+
+#[cfg(unix)]
 fn terminate_and_reap(child: &mut Child, pid: libc::pid_t, own_pgrp: bool, rc: i32) -> i32 {
     terminate_target(pid, libc::SIGTERM, own_pgrp);
     for _ in 0..15 {
@@ -1427,6 +1522,10 @@ fn terminate_and_reap(child: &mut Child, pid: libc::pid_t, own_pgrp: bool, rc: i
 fn reraise_fatal_signal(sig: libc::c_int) -> ! {
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, sig);
+        let _ = libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
         libc::raise(sig);
     }
     std::process::exit(128 + sig)
@@ -1443,6 +1542,14 @@ fn propagate_exit_status(status: ExitStatus) -> i32 {
             #[cfg(target_os = "linux")]
             unsafe {
                 libc::prctl(libc::PR_SET_DUMPABLE, 0);
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let zero = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
             }
             reraise_fatal_signal(sig);
         }
@@ -1752,6 +1859,67 @@ fn replay_flight_output(code: i32, out_b: &[u8], err_b: &[u8]) -> i32 {
     code
 }
 
+#[cfg(unix)]
+fn any_git_trace_enabled() -> bool {
+    unsafe {
+        unsafe extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        let mut p = environ;
+        if !p.is_null() {
+            while !(*p).is_null() {
+                let raw = std::ffi::CStr::from_ptr(*p).to_bytes();
+                if let Some(eq) = raw.iter().position(|&c| c == b'=') {
+                    let (k, v) = (&raw[..eq], &raw[eq + 1..]);
+                    if k.starts_with(b"GIT_TRACE")
+                        && !v.is_empty()
+                        && v != b"0"
+                        && !v.eq_ignore_ascii_case(b"false")
+                    {
+                        return true;
+                    }
+                }
+                p = p.add(1);
+            }
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn has_explicit_paginate_arg(args: &[OsString]) -> bool {
+    for a in args {
+        let b = a.as_encoded_bytes();
+        if b == b"--" {
+            break;
+        }
+        if b == b"-p" || b == b"--paginate" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pipe_singleflight_eligible(args: &[OsString]) -> bool {
+    #[cfg(unix)]
+    {
+        env::var_os("ZGIT_NO_GUARD").is_none()
+            && !has_stdio_tty()
+            && stdout_is_pipe_or_socket()
+            && !signal_is_ignored(libc::SIGINT)
+            && !signal_is_ignored(libc::SIGHUP)
+            && env::current_dir().is_ok()
+            && env::var_os("GIT_EXTERNAL_DIFF").is_none()
+            && !any_git_trace_enabled()
+            && !has_explicit_paginate_arg(args)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        false
+    }
+}
+
 pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i32 {
     let fallback_supervised = || -> i32 {
         if crate::tools::get_recorded_route_kind() != crate::stats::ROUTE_ACCEL_LOG {
@@ -1763,7 +1931,7 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
     let already_orphaned = parent_watch() == ParentWatch::AlreadyDead;
     #[cfg(not(unix))]
     let already_orphaned = false;
-    if already_orphaned || !is_synchronous_headless_stream() {
+    if already_orphaned || !is_pipe_singleflight_eligible(args) {
         return fallback_supervised();
     }
     let Some(sf_dir) = cache_root_dir().map(|d| d.join("singleflight")) else {
@@ -1791,7 +1959,8 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
             crate::tools::set_recorded_route_kind(crate::stats::ROUTE_SF_LEADER);
         }
         let timeout = configured_timeout();
-        let code = run_git_watched_group(git_bin, args, None, true, timeout, Some(args));
+        let headless = is_synchronous_headless_stream();
+        let code = run_git_watched_group(git_bin, args, None, headless, timeout, Some(args));
         drop(active_lock);
         return code;
     }
@@ -1802,14 +1971,18 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
     }
     arm_process_orphan_guard();
     #[cfg(unix)]
-    let _ = install_supervisor_signal_handlers(true);
+    let _ = install_supervisor_signal_handlers(!has_any_tty());
 
     let pre_stamp = quick_repo_state_stamp(args);
     let key = format!("{key_hash:032x}_{pre_stamp:016x}");
     let data_path = sf_dir.join(format!("{key}.flight"));
     let arrival = monotonic_nanos();
 
-    let batch_lock_path = sf_dir.join(format!("slot_{stripe:03x}_b.lock"));
+    // Independent 12-bit batch stripe (`batch_<3hex>.lock`, 4,096 bounded lockfiles, zero unlinks)
+    // orthogonal to `slot_a`'s 10-bit stripe (`1 / 4,194,304` joint collision rate) so unrelated
+    // commands never head-of-line block each other AND `singleflight/` never leaks lockfile inodes!
+    let b_stripe = (((key_hash >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as u16;
+    let batch_lock_path = sf_dir.join(format!("batch_{b_stripe:03x}.lock"));
     let Ok(lock_file) = open_private_rw(&batch_lock_path, false) else {
         return fallback_supervised();
     };
@@ -1878,17 +2051,82 @@ fn boot_session_nonce() -> u64 {
         if let Ok(b) = fs::read("/proc/sys/kernel/random/boot_id") {
             return fnv1a_128(&b) as u64;
         }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let mut buf = [0u8; 64];
+            let mut len = buf.len();
+            if libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+                && len > 0
+            {
+                return fnv1a_128(&buf[..len.min(buf.len())]) as u64;
+            }
+            let mut tv: libc::timeval = std::mem::zeroed();
+            let mut tv_len = std::mem::size_of::<libc::timeval>();
+            if libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&mut tv as *mut libc::timeval).cast(),
+                &mut tv_len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+            {
+                let mut raw = [0u8; 16];
+                raw[..8].copy_from_slice(&(tv.tv_sec as i64).to_le_bytes());
+                raw[8..].copy_from_slice(&(tv.tv_usec as i64).to_le_bytes());
+                return fnv1a_128(&raw) as u64;
+            }
+        }
         0
     })
 }
 
-/// Lightweight repo-identity + HEAD/config/index-size stamp computed ONLY on the contended
+fn hash_file_meta_into(acc: &mut Vec<u8>, p: &Path) {
+    if let Ok(cm) = fs::metadata(p) {
+        acc.extend_from_slice(&cm.len().to_le_bytes());
+        if let Ok(mt) = cm.modified()
+            && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            acc.extend_from_slice(&d.as_nanos().to_le_bytes());
+        }
+    }
+}
+
+fn hash_index_tail_into(acc: &mut Vec<u8>, idx_path: &Path) {
+    use std::io::Seek as _;
+    let Ok(mut f) = File::open(idx_path) else {
+        return;
+    };
+    let Ok(im) = f.metadata() else {
+        return;
+    };
+    let len = im.len();
+    acc.extend_from_slice(&len.to_le_bytes());
+    // Every Git index ends with a 20-byte SHA-1 checksum over the entire index body: reading just
+    // the trailing 20 bytes catches same-size blob/mode edits (`git add`) while staying invariant
+    // across read-only stat-cache refreshes that leave staged content identical!
+    if len >= 20 && f.seek(std::io::SeekFrom::End(-20)).is_ok() {
+        let mut tail = [0u8; 20];
+        if f.read_exact(&mut tail).is_ok() {
+            acc.extend_from_slice(&tail);
+        }
+    }
+}
+
+/// Lightweight repo-identity + HEAD/config/index-SHA1 stamp computed ONLY on the contended
 /// singleflight batch lane (zero syscalls on uncontended solo calls). Separates distinct bind
-/// mounts / repointed symlinks and prevents leaders from publishing torn results if a mutator
-/// (`git commit`, `git checkout`, `git add`, `git config`) modifies repo state mid-flight.
+/// mounts / repointed symlinks / linked worktrees and prevents leaders from publishing torn results
+/// if a mutator (`git commit`, `git checkout`, `git add`, `git config`, `.gitignore`) modifies state.
 fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
-    let mut base = env::current_dir().unwrap_or_default();
+    let orig_cwd = env::current_dir().unwrap_or_default();
+    let mut base = orig_cwd.clone();
     let mut gd_override: Option<PathBuf> = env::var_os("GIT_DIR").map(PathBuf::from);
+    let mut wt_override: Option<PathBuf> = env::var_os("GIT_WORK_TREE").map(PathBuf::from);
     let mut i = 0usize;
     while i < args.len() {
         let b = args[i].as_encoded_bytes();
@@ -1896,7 +2134,9 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
             break;
         }
         if b == b"-C" {
-            if let Some(d) = args.get(i + 1) {
+            if let Some(d) = args.get(i + 1)
+                && !d.is_empty()
+            {
                 let p = Path::new(d);
                 base = if p.is_absolute() {
                     p.to_path_buf()
@@ -1905,36 +2145,47 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
                 };
             }
             i += 2;
+        } else if b.starts_with(b"-C") && b.len() > 2 {
+            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[2..]) };
+            let p = Path::new(sub);
+            base = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
+            i += 1;
         } else if b == b"--git-dir" {
             gd_override = args.get(i + 1).map(PathBuf::from);
             i += 2;
         } else if let Some(rest) = b.strip_prefix(b"--git-dir=") {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                gd_override = Some(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
-            }
-            #[cfg(not(unix))]
-            if let Ok(s) = std::str::from_utf8(rest) {
-                gd_override = Some(PathBuf::from(s));
-            }
+            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) };
+            gd_override = Some(PathBuf::from(sub));
             i += 1;
-        } else if matches!(b, b"-c" | b"--work-tree" | b"--namespace" | b"--config-env") {
+        } else if b == b"--work-tree" {
+            wt_override = args.get(i + 1).map(PathBuf::from);
+            i += 2;
+        } else if let Some(rest) = b.strip_prefix(b"--work-tree=") {
+            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) };
+            wt_override = Some(PathBuf::from(sub));
+            i += 1;
+        } else if matches!(b, b"-c" | b"--namespace" | b"--config-env") {
             i += 2;
         } else {
             i += 1;
         }
     }
 
+    let mut discovered_wt: Option<PathBuf> = None;
     let git_dir = if let Some(gd) = gd_override {
         if gd.is_absolute() { gd } else { base.join(gd) }
     } else {
-        let mut cur = base;
+        let mut cur = base.clone();
         let mut found = None;
-        for _ in 0..16 {
+        loop {
             let cand = cur.join(".git");
             if let Ok(m) = fs::metadata(&cand) {
                 if m.is_dir() {
+                    discovered_wt = Some(cur.clone());
                     found = Some(cand);
                     break;
                 } else if m.is_file()
@@ -1944,6 +2195,7 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
                     let trimmed = rest.trim_ascii_end();
                     if let Ok(s) = std::str::from_utf8(trimmed) {
                         let p = Path::new(s);
+                        discovered_wt = Some(cur.clone());
                         found = Some(if p.is_absolute() {
                             p.to_path_buf()
                         } else {
@@ -1963,10 +2215,29 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
         gd
     };
 
-    let mut acc = Vec::with_capacity(256);
+    let mut acc = Vec::with_capacity(384);
     acc.extend_from_slice(&boot_session_nonce().to_le_bytes());
     let canon_gd = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    let canon_common = fs::read(canon_gd.join("commondir"))
+        .ok()
+        .and_then(|raw| {
+            let s = std::str::from_utf8(raw.trim_ascii_end()).ok()?;
+            if s.is_empty() {
+                return None;
+            }
+            let p = Path::new(s);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon_gd.join(p)
+            };
+            Some(fs::canonicalize(&joined).unwrap_or(joined))
+        })
+        .unwrap_or_else(|| canon_gd.clone());
+
     acc.extend_from_slice(canon_gd.as_os_str().as_encoded_bytes());
+    acc.push(0);
+    acc.extend_from_slice(canon_common.as_os_str().as_encoded_bytes());
     #[cfg(unix)]
     if let Ok(m) = fs::metadata(&canon_gd) {
         use std::os::unix::fs::MetadataExt;
@@ -1979,27 +2250,54 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
             && let Ok(sym_s) = std::str::from_utf8(sym.trim_ascii())
             && sym_s.starts_with("refs/")
             && !sym_s.contains("..")
-            && let Ok(ref_b) = fs::read(canon_gd.join(sym_s))
         {
-            acc.extend_from_slice(&ref_b);
+            if let Ok(ref_b) = fs::read(canon_gd.join(sym_s)) {
+                acc.extend_from_slice(&ref_b);
+            } else if canon_common != canon_gd
+                && let Ok(ref_b) = fs::read(canon_common.join(sym_s))
+            {
+                acc.extend_from_slice(&ref_b);
+            }
         }
     }
     let idx_path = env::var_os("GIT_INDEX_FILE")
-        .map(PathBuf::from)
+        .map(|os| {
+            let p = PathBuf::from(os);
+            if p.is_absolute() { p } else { orig_cwd.join(p) }
+        })
         .unwrap_or_else(|| canon_gd.join("index"));
-    if let Ok(im) = fs::metadata(&idx_path) {
-        // Track index byte length (invariant across Git's opportunistic stat-cache refreshes,
-        // while changing immediately when entries are added/removed).
-        acc.extend_from_slice(&im.len().to_le_bytes());
+    hash_index_tail_into(&mut acc, &idx_path);
+
+    for rel in [
+        "config",
+        "packed-refs",
+        "reftable/tables.list",
+        "info/exclude",
+        "info/attributes",
+    ] {
+        hash_file_meta_into(&mut acc, &canon_common.join(rel));
     }
-    for meta_rel in ["config", "packed-refs"] {
-        if let Ok(cm) = fs::metadata(canon_gd.join(meta_rel)) {
-            acc.extend_from_slice(&cm.len().to_le_bytes());
-            if let Ok(mt) = cm.modified()
-                && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
-            {
-                acc.extend_from_slice(&d.as_nanos().to_le_bytes());
+    if canon_common != canon_gd {
+        for rel in ["config.worktree", "info/attributes"] {
+            hash_file_meta_into(&mut acc, &canon_gd.join(rel));
+        }
+    }
+    let eff_wt = wt_override
+        .map(|w| if w.is_absolute() { w } else { base.join(w) })
+        .or(discovered_wt);
+    if let Some(wt) = eff_wt {
+        hash_file_meta_into(&mut acc, &wt.join(".gitignore"));
+        hash_file_meta_into(&mut acc, &wt.join(".gitattributes"));
+    }
+    // Stamp up to 32 submodule HEAD + index checksums so superproject status/diff invalidates on submodule moves.
+    if let Ok(mrd) = fs::read_dir(canon_common.join("modules")) {
+        let mut subs: Vec<PathBuf> = mrd.flatten().take(32).map(|e| e.path()).collect();
+        subs.sort();
+        for sub in subs {
+            if let Ok(hb) = fs::read(sub.join("HEAD")) {
+                acc.extend_from_slice(&hb);
             }
+            hash_index_tail_into(&mut acc, &sub.join("index"));
         }
     }
     fnv1a_128(&acc) as u64
@@ -2023,18 +2321,30 @@ fn is_singleflight_env_key(b: &[u8]) -> bool {
                 | b"CLICOLOR_FORCE"
                 | b"TERM"
                 | b"COLORTERM"
+                | b"PAGER"
+                | b"LESS"
+                | b"LV"
+                | b"MORE"
+                | b"USER"
+                | b"LOGNAME"
                 | b"TMPDIR"
                 | b"TMP"
                 | b"TEMP"
         )
 }
 
+fn push_framed_bytes(buf: &mut Vec<u8>, s: &[u8]) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s);
+}
+
 fn compute_singleflight_hash_and_stripe(git_bin: &Path, args: &[OsString]) -> (u128, u16) {
     let mut buf = Vec::with_capacity(512);
-    buf.extend_from_slice(git_bin.as_os_str().as_encoded_bytes());
-    buf.push(0);
+    push_framed_bytes(&mut buf, git_bin.as_os_str().as_encoded_bytes());
     if let Ok(cwd) = env::current_dir() {
-        buf.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
+        push_framed_bytes(&mut buf, cwd.as_os_str().as_encoded_bytes());
+    } else {
+        push_framed_bytes(&mut buf, b"");
     }
     #[cfg(unix)]
     {
@@ -2058,11 +2368,10 @@ fn compute_singleflight_hash_and_stripe(git_bin: &Path, args: &[OsString]) -> (u
             }
         }
         pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        buf.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
         for (k, v) in pairs {
-            buf.push(0);
-            buf.extend_from_slice(k);
-            buf.push(b'=');
-            buf.extend_from_slice(v);
+            push_framed_bytes(&mut buf, k);
+            push_framed_bytes(&mut buf, v);
         }
     }
     #[cfg(not(unix))]
@@ -2078,16 +2387,15 @@ fn compute_singleflight_hash_and_stripe(git_bin: &Path, args: &[OsString]) -> (u
             })
             .collect();
         envs.sort_by(|a, b| a.0.cmp(&b.0));
+        buf.extend_from_slice(&(envs.len() as u32).to_le_bytes());
         for (k_up, v) in envs {
-            buf.push(0);
-            buf.extend_from_slice(&k_up);
-            buf.push(b'=');
-            buf.extend_from_slice(v.as_encoded_bytes());
+            push_framed_bytes(&mut buf, &k_up);
+            push_framed_bytes(&mut buf, v.as_encoded_bytes());
         }
     }
+    buf.extend_from_slice(&(args.len() as u32).to_le_bytes());
     for a in args {
-        buf.push(0);
-        buf.extend_from_slice(a.as_encoded_bytes());
+        push_framed_bytes(&mut buf, a.as_encoded_bytes());
     }
     let h = fnv1a_128(&buf);
     let x = mix64((h as u64) ^ ((h >> 64) as u64));
@@ -2181,11 +2489,15 @@ impl BoundedByteQueue {
             self.cv.notify_all();
         }
     }
+    fn is_reader_closed(&self) -> bool {
+        self.inner.lock().map(|g| g.3).unwrap_or(true)
+    }
 }
 
 /// Drains `src` at wire speed into `saved` (up to `cap`) while streaming to an independent
 /// byte-bounded writer (`<= 8.25 MiB`), so a paused leader consumer never holds `{key}.lock`
-/// while `git diff | head` still receives its first bytes and `SIGPIPE` immediately.
+/// while `git diff | head` still receives its first bytes immediately without orphaning `git`
+/// or starving waiting followers of `.flight`!
 fn drain_and_forward(
     mut src: impl Read,
     q: &BoundedByteQueue,
@@ -2196,6 +2508,13 @@ fn drain_and_forward(
     let mut unshareable = false;
     let mut chunk = [0u8; 32_768];
     loop {
+        #[cfg(unix)]
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            unshareable = true;
+            saved = Vec::new();
+            drop(slot.lock().map(|mut s| s.take()));
+            break;
+        }
         let n = match src.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
@@ -2211,10 +2530,10 @@ fn drain_and_forward(
                 drop(slot.lock().map(|mut s| s.take()));
             }
         }
-        if !q.push(chunk[..n].to_vec()) {
-            unshareable = true;
-            saved = Vec::new();
-            drop(slot.lock().map(|mut s| s.take()));
+        if !q.is_reader_closed() && !q.push(chunk[..n].to_vec()) && unshareable {
+            break;
+        }
+        if q.is_reader_closed() && unshareable {
             break;
         }
     }
@@ -2226,21 +2545,33 @@ fn forward_from_queue(
     q: &BoundedByteQueue,
     mut sink: impl Write,
     #[cfg(unix)] raw_fd: libc::c_int,
+    epipe_flag: Option<&AtomicBool>,
 ) {
     while let Some(c) = q.pop() {
         #[cfg(unix)]
-        let ok = write_all_patient(&mut sink, &c, raw_fd).is_ok();
+        let res = write_all_patient(&mut sink, &c, raw_fd);
         #[cfg(not(unix))]
-        let ok = sink.write_all(&c).is_ok();
-        if !ok {
+        let res = sink.write_all(&c);
+        if let Err(e) = res {
+            if e.kind() == std::io::ErrorKind::BrokenPipe
+                && let Some(fl) = epipe_flag
+            {
+                fl.store(true, AtomicOrdering::Release);
+            }
             q.mark_reader_closed();
             return;
         }
     }
     #[cfg(unix)]
-    let _ = flush_patient(&mut sink, raw_fd);
+    let flush_res = flush_patient(&mut sink, raw_fd);
     #[cfg(not(unix))]
-    let _ = sink.flush();
+    let flush_res = sink.flush();
+    if let Err(e) = flush_res
+        && e.kind() == std::io::ErrorKind::BrokenPipe
+        && let Some(fl) = epipe_flag
+    {
+        fl.store(true, AtomicOrdering::Release);
+    }
 }
 
 fn execute_singleflight_leader(
@@ -2252,7 +2583,13 @@ fn execute_singleflight_leader(
     pre_stamp: u64,
     guard: File,
 ) -> i32 {
-    reset_sigpipe_default();
+    // Keep `SIGPIPE` ignored (`SIG_IGN`) in `zgit` itself so a leader whose downstream pipe closes
+    // early (`git diff | head -n 1`) never dies mid-flight leaving an orphaned `git` child or
+    // starving waiting followers; if stdout saw `BrokenPipe`, re-raise `SIGPIPE` AFTER reaping `child`!
+    #[cfg(unix)]
+    let own_pgrp = !has_any_tty();
+    #[cfg(not(unix))]
+    let own_pgrp = true;
     let mut cmd = Command::new(git_bin);
     scrub_internal_zgit_env(&mut cmd);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -2260,7 +2597,7 @@ fn execute_singleflight_leader(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_child_pre_exec(&mut cmd, true, false);
+    configure_child_pre_exec(&mut cmd, own_pgrp, false);
     let started_mono = monotonic_nanos();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -2270,16 +2607,22 @@ fn execute_singleflight_leader(
         }
     };
     #[cfg(unix)]
-    ACTIVE_LEADER_PGID.store(child.id() as i32, AtomicOrdering::Release);
+    let child_pid = child.id() as libc::pid_t;
+    #[cfg(unix)]
+    if own_pgrp {
+        ACTIVE_LEADER_PGID.store(child_pid, AtomicOrdering::Release);
+    }
     let slot = Mutex::new(Some(guard));
     let out_q = BoundedByteQueue::new(MAX_FLIGHT_BYTES + 262_144);
     let err_q = BoundedByteQueue::new(MAX_FLIGHT_STDERR + 65_536);
+    let stdout_epipe = AtomicBool::new(false);
     let (so, se) = (child.stdout.take(), child.stderr.take());
 
-    let status = std::thread::scope(|s| {
+    let outcome = std::thread::scope(|s| {
         let oq_ref = &out_q;
         let eq_ref = &err_q;
         let slot_ref = &slot;
+        let epipe_ref = &stdout_epipe;
         let abort_spawn = |ch: &mut std::process::Child| {
             oq_ref.mark_reader_closed();
             eq_ref.mark_reader_closed();
@@ -2297,6 +2640,7 @@ fn execute_singleflight_leader(
                 std::io::stdout(),
                 #[cfg(unix)]
                 libc::STDOUT_FILENO,
+                Some(epipe_ref),
             );
         });
         if h_out_fwd.is_err() {
@@ -2309,6 +2653,7 @@ fn execute_singleflight_leader(
                 std::io::stderr(),
                 #[cfg(unix)]
                 libc::STDERR_FILENO,
+                None,
             );
         });
         if h_err_fwd.is_err() {
@@ -2340,9 +2685,33 @@ fn execute_singleflight_leader(
                 (Vec::new(), false)
             }
         };
+        #[cfg(unix)]
+        {
+            let fwd_sig = take_forwarded_signal();
+            if fwd_sig != 0 {
+                let _ = terminate_with_signal_grace(
+                    &mut child,
+                    child_pid,
+                    fwd_sig,
+                    own_pgrp,
+                    128 + fwd_sig,
+                );
+                ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
+                drop(slot_ref.lock().map(|mut g| g.take()));
+                return Some((Err(std::io::Error::other("signaled")), fwd_sig));
+            }
+        }
         let status = child.wait();
         #[cfg(unix)]
         ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
+        #[cfg(unix)]
+        let post_sig = take_forwarded_signal();
+        #[cfg(not(unix))]
+        let post_sig = 0i32;
+        if post_sig != 0 {
+            drop(slot_ref.lock().map(|mut g| g.take()));
+            return Some((status, post_sig));
+        }
         let completed_mono = monotonic_nanos();
         if (completed_mono & 0x1f00) == 0 || out_b.len() >= 262_144 {
             prune_stale_flights(sf_dir);
@@ -2373,11 +2742,21 @@ fn execute_singleflight_leader(
         }
         // Publish `.flight` and release `{key}.lock` BEFORE waiting for downstream stdout/stderr drain!
         drop(slot_ref.lock().map(|mut g| g.take()));
-        Some(status)
+        Some((status, 0))
     });
-    match status {
-        Some(Ok(st)) => propagate_exit_status(st),
-        Some(Err(_)) => 1,
+    #[cfg(unix)]
+    if let Some((_, sig)) = outcome
+        && sig != 0
+    {
+        reraise_fatal_signal(sig);
+    }
+    #[cfg(unix)]
+    if stdout_epipe.load(AtomicOrdering::Acquire) {
+        reraise_fatal_signal(libc::SIGPIPE);
+    }
+    match outcome {
+        Some((Ok(st), _)) => propagate_exit_status(st),
+        Some((Err(_), _)) => 1,
         None => run_git_supervised(git_bin, args, None),
     }
 }
@@ -2426,8 +2805,18 @@ fn read_linearizable_flight(
 
 fn prune_stale_flights(dir: &Path) {
     const MAX_SF_DIR_BYTES: u64 = 64 * 1024 * 1024;
-    let cutoff = std::time::SystemTime::now()
+    let Ok(prune_lock) = open_private_rw(&dir.join(".prune.lock"), false) else {
+        return;
+    };
+    if prune_lock.try_lock().is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now();
+    let cutoff = now
         .checked_sub(Duration::from_secs(30))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let young_guard = now
+        .checked_sub(Duration::from_secs(5))
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut kept_flights: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
@@ -2435,7 +2824,7 @@ fn prune_stale_flights(dir: &Path) {
     for ent in rd.flatten() {
         let nb = ent.file_name();
         let b = nb.as_encoded_bytes();
-        let is_tmp = contains_subslice(b, b".tmp.");
+        let is_tmp = contains_subslice(b, b".tmp.") || contains_subslice(b, b".retire.");
         let is_flight = b.ends_with(b".flight");
         if !is_tmp && !is_flight {
             continue;
@@ -2452,15 +2841,20 @@ fn prune_stale_flights(dir: &Path) {
     }
     if total_bytes > MAX_SF_DIR_BYTES {
         kept_flights.sort_by_key(|(mt, _, _)| *mt);
-        for (_, len, p) in kept_flights {
+        for (mt, len, p) in kept_flights {
             if total_bytes <= MAX_SF_DIR_BYTES {
                 break;
+            }
+            // Protect active `< 5s` `.flight` files so waiting followers can read them before eviction.
+            if mt >= young_guard {
+                continue;
             }
             if fs::remove_file(&p).is_ok() {
                 total_bytes = total_bytes.saturating_sub(len);
             }
         }
     }
+    drop(prune_lock);
 }
 
 fn monotonic_nanos() -> u64 {

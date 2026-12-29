@@ -124,7 +124,17 @@ param(
         if (Test-Link $Dest) { [IO.File]::Delete($Dest) }
         if (-not (Test-Exists $Dest)) { [IO.File]::Move($New, $Dest); return }
         $old = Join-Path (Split-Path -Parent $Dest) ('.zgit-old-' + [guid]::NewGuid().ToString('N'))
-        [IO.File]::Replace($New, $Dest, $old, $true)
+        try {
+            [IO.File]::Replace($New, $Dest, $old, $true)
+        } catch {
+            [IO.File]::Move($Dest, $old)
+            try {
+                [IO.File]::Move($New, $Dest)
+            } catch {
+                try { [IO.File]::Move($old, $Dest) } catch {}
+                throw
+            }
+        }
         Remove-Quietly $old
     }
 
@@ -134,10 +144,25 @@ param(
     }
 
     function Test-Managed([string]$Path) {
-        if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or -not (Test-Executable $Path)) { return $false }
-        $text = $Latin1.GetString([IO.File]::ReadAllBytes($Path))
-        $marker = ('ZGIT_SELF_' + '9F4A2C')
-        $text.IndexOf($marker, [StringComparison]::Ordinal) -ge 0
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        try {
+            if ($stream.Length -lt 64 -or $stream.Length -gt 33554432) { return $false }
+            if ($stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) { return $false }
+            $stream.Position = 0
+            $buf = New-Object byte[] ([int]$stream.Length)
+            $off = 0
+            while ($off -lt $buf.Length) {
+                $n = $stream.Read($buf, $off, $buf.Length - $off)
+                if ($n -le 0) { break }
+                $off += $n
+            }
+            $text = $Latin1.GetString($buf, 0, $off)
+            $marker = ('ZGIT_SELF_' + '9F4A2C')
+            return ($text.IndexOf($marker, [StringComparison]::Ordinal) -ge 0)
+        } finally {
+            $stream.Dispose()
+        }
     }
 
     function Assert-Replaceable([string]$Dest) {

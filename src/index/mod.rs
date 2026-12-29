@@ -24,9 +24,9 @@ pub(crate) use self::{
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
-pub(super) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK4";
+pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
-pub const FORMAT_VERSION: u32 = 36;
+pub const FORMAT_VERSION: u32 = 37;
 pub(super) const HEADER_LEN: usize = 80;
 pub(super) const WORDS_BLOCK_SHIFT: usize = 9;
 /// `512` `u64` words (`4 KiB`, 1 OS page) per independently authenticated Bloom block.
@@ -52,6 +52,8 @@ pub const REPO_FLAG_CLOCK_SKEW: u32 = 1 << 3;
 pub const REPO_FLAG_HAS_GITLINKS: u32 = 1 << 4;
 pub const REPO_FLAG_HAD_COMMIT_GRAPH: u32 = 1 << 5;
 pub const REPO_FLAG_MAY_NEED_ASTEXTPLAIN: u32 = 1 << 6;
+pub const REPO_FLAG_MAIN_WALK_LINEAR: u32 = 1 << 7;
+pub const REPO_FLAG_COMPLETE_DAG: u32 = 1 << 8;
 
 pub(super) const SHORT_GRAM_BYTE_BUDGET: usize = 8_192;
 pub(super) const FAST_DEDUP_LIMIT: usize = 14_336;

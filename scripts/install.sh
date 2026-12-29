@@ -57,6 +57,38 @@ normalize_abs_path() {
   if [[ ${#parts[@]} -eq 0 ]]; then printf '/'; else for tok in "${parts[@]}"; do joined="${joined}/${tok}"; done; printf '%s' "$joined"; fi
 }
 
+resolve_physical_abs_path() {
+  local cur="$1" tail="" base phys
+  while [[ "$cur" != "/" && ! -e "$cur" && ! -L "$cur" ]]; do
+    base="${cur##*/}"
+    tail="/${base}${tail}"
+    cur="${cur%/*}"
+    [[ -n "$cur" ]] || cur="/"
+  done
+  if [[ -d "$cur" ]]; then
+    phys="$(cd -P "$cur" 2>/dev/null && pwd -P)" || phys="$cur"
+  elif [[ -L "$cur" ]]; then
+    local parent="${cur%/*}" leaf="${cur##*/}" tgt
+    [[ -n "$parent" ]] || parent="/"
+    tgt="$(readlink "$cur" 2>/dev/null || true)"
+    if [[ -n "$tgt" ]]; then
+      if [[ "$tgt" == /* ]]; then
+        phys="$(normalize_abs_path "$tgt")"
+      else
+        phys="$(normalize_abs_path "${parent}/${tgt}")"
+      fi
+      if [[ -d "$phys" ]]; then
+        phys="$(cd -P "$phys" 2>/dev/null && pwd -P)" || true
+      fi
+    else
+      phys="$cur"
+    fi
+  else
+    phys="$cur"
+  fi
+  normalize_abs_path "${phys%/}${tail}"
+}
+
 _SAFE_DIR=""
 resolve_safe_abs_dir() {
   local strict_mode="$1" label="$2" raw_dir="$3" forbid_colon="${4:-0}" norm_dir resolved_dir _chk
@@ -65,7 +97,7 @@ resolve_safe_abs_dir() {
     die2 "invalid $label '$raw_dir' (must be an absolute directory path without tabs, newlines, or colons)"
   fi
   norm_dir="$(normalize_abs_path "$raw_dir")"
-  resolved_dir="$(realpath -m "$norm_dir" 2>/dev/null || printf '%s' "$norm_dir")"
+  resolved_dir="$(resolve_physical_abs_path "$norm_dir")"
   for _chk in "$norm_dir" "$resolved_dir"; do
     case "$_chk" in
       /) [[ "$strict_mode" == "soft" ]] && return 1; die2 "refusing $label '$raw_dir' (resolves to '/')" ;;
@@ -170,7 +202,14 @@ detect_release_target() {
 }
 
 BOOTSTRAP_CLEANUP_DIR=""
-trap '[[ -z "$BOOTSTRAP_CLEANUP_DIR" || ! -d "$BOOTSTRAP_CLEANUP_DIR" ]] || rm -rf "$BOOTSTRAP_CLEANUP_DIR" 2>/dev/null || true' EXIT
+_TMP_DEST=""
+cleanup_installer_temps() {
+  [[ -z "$_TMP_DEST" || ! -e "$_TMP_DEST" ]] || rm -f "$_TMP_DEST" 2>/dev/null || true
+  [[ -z "$BOOTSTRAP_CLEANUP_DIR" || ! -d "$BOOTSTRAP_CLEANUP_DIR" ]] || rm -rf "$BOOTSTRAP_CLEANUP_DIR" 2>/dev/null || true
+}
+trap cleanup_installer_temps EXIT
+trap 'cleanup_installer_temps; exit 130' INT
+trap 'cleanup_installer_temps; exit 143' TERM
 
 ZGIT_SRC_BIN=""
 if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
@@ -266,6 +305,7 @@ else
   cp -f "$ZGIT_SRC_BIN" "$_TMP_DEST"
   chmod 0755 "$_TMP_DEST"
   mv -f "$_TMP_DEST" "$PREFIX/zgit${EXE_EXT}"
+  _TMP_DEST=""
 fi
 
 if [[ "$AUTO_WIRE" -eq 1 ]]; then
