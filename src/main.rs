@@ -152,7 +152,10 @@ fn main() {
         } => {
             if args.iter().any(|a| {
                 let b = a.as_encoded_bytes();
-                b.starts_with(b"-S") || b.starts_with(b"-G")
+                b.starts_with(b"-S")
+                    || b.starts_with(b"-G")
+                    || b == b"--name-only"
+                    || b == b"--name-status"
             }) && let Some(accel_code) = try_accelerated_readonly_subcmd(&git_bin, args)
             {
                 let (cnt, rk) = recorded_route_pair(stats::CNT_GUARDED_RO, stats::ROUTE_GUARDED_RO);

@@ -476,6 +476,7 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
             || nb == b"singleflight"
             || nb == b"quiet-setups"
             || nb == b"rename-warns"
+            || nb == b"stock-git-bins"
             || nb == b"stats.bin"
             || nb.ends_with(b".zgidx")
             || nb.ends_with(b".zgmeta")
@@ -540,6 +541,7 @@ pub(crate) fn heal_cache_permissions(cache_file: &Path) {
         if let Some(dir) = cache_file.parent() {
             files.push(dir.join("quiet-setups"));
             files.push(dir.join("rename-warns"));
+            files.push(dir.join("stock-git-bins"));
             files.push(dir.join("stats.bin"));
         }
         for p in files {

@@ -626,7 +626,7 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
         found.unwrap_or_else(|| "Command::new".to_string())
     };
     let rx_tok = format!("{sample_tok}[A-Za-z0-9_]*");
-    let cases: [(&str, Vec<&str>); 5] = [
+    let mut cases: Vec<(&str, Vec<&str>)> = vec![
         (
             "0-hit missing symbol (-S)",
             vec![
@@ -652,7 +652,17 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
             "Regex hunk search (-G)",
             vec!["log", "--oneline", "-G", rx_tok.as_str()],
         ),
+        (
+            "Commit count (rev-list)",
+            vec!["rev-list", "--count", "HEAD"],
+        ),
     ];
+    if idx.num_commits() >= 2 {
+        cases.push((
+            "Changed files (--name-only)",
+            vec!["diff", "--no-renames", "--name-only", "HEAD~1", "HEAD"],
+        ));
+    }
 
     if !t.bench_json {
         println!(
@@ -781,6 +791,7 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
         .bench_min_speedup
         .is_none_or(|min_s| geomean_speedup >= min_s);
 
+    let total_parity_runs = speedups.len() * 7;
     if t.bench_json {
         let min_json = t
             .bench_min_speedup
@@ -795,7 +806,7 @@ fn run_bench(git_bin: &Path, t: &MetaTarget) -> i32 {
         );
     } else {
         println!(
-            "{}\nGeometric-mean ABBA speedup: {geomean_speedup:.2}x (35/35 runs byte-identical)",
+            "{}\nGeometric-mean ABBA speedup: {geomean_speedup:.2}x ({total_parity_runs}/{total_parity_runs} runs byte-identical)",
             "-".repeat(90)
         );
     }
@@ -1289,6 +1300,8 @@ fn run_cache_cmd(git_bin: &Path, action: CacheAction) -> i32 {
                         }
                     } else if sf_ext == "lock"
                         && !sf_name.starts_with("slot_")
+                        && !sf_name.starts_with("batch_")
+                        && sf_name != ".prune.lock"
                         && meta
                             .modified()
                             .ok()

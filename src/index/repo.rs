@@ -6,14 +6,12 @@ use std::{
     collections::VecDeque,
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, OnceLock},
 };
-
-use memmap2::Mmap;
 
 use crate::{
     auth::fnv1a_128,
@@ -32,7 +30,7 @@ use super::{
     FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
     build::pending_head_tips_for_index,
     cache::{is_autowarm_eligible, maybe_spawn_background_autowarm},
-    extract::gitattributes_mentions_astextplain_or_macro,
+    extract::{gitattributes_has_warn_syntax, gitattributes_mentions_astextplain_or_macro},
     refs::{PackedRefsCache, is_ambig_head_ref_bytes, resolve_worktree_head_raw},
 };
 
@@ -54,6 +52,7 @@ pub struct RepoContext {
     pub packed_refs: Arc<PackedRefsCache>,
     ambiguous_head_loose: bool,
     fp_cache: OnceLock<Option<(u32, u32)>>,
+    warn_wt_gitattr_cache: OnceLock<bool>,
 }
 
 impl RepoContext {
@@ -318,6 +317,7 @@ impl RepoContext {
             packed_refs,
             ambiguous_head_loose,
             fp_cache: OnceLock::new(),
+            warn_wt_gitattr_cache: OnceLock::new(),
         })
     }
 
@@ -413,7 +413,7 @@ impl RepoContext {
             && is_autowarm_eligible(self, &cp)
             && (fp_stale
                 || pending_head_tips_for_index(self, &m, &self.head_oid.unwrap_or(ZERO_OID))
-                    .is_none_or(|t| t.len() >= 24))
+                    .is_none_or(|(t, _)| t.len() >= 24))
         {
             maybe_spawn_background_autowarm(git_bin, self);
         }
@@ -488,6 +488,208 @@ impl RepoContext {
         })
     }
 
+    pub fn for_each_nested_gitattributes_bounded(&self, mut visit: impl FnMut(&Path)) {
+        let Some(ref wt_root) = self.worktree_root else {
+            return;
+        };
+        let mut q: VecDeque<(PathBuf, u8)> = VecDeque::new();
+        q.push_back((wt_root.clone(), 0));
+        let mut dirs_scanned = 0usize;
+        let mut entries_scanned = 0usize;
+        while let Some((dir, depth)) = q.pop_front() {
+            if dirs_scanned >= 64 {
+                break;
+            }
+            if depth > 0 {
+                let cand = dir.join(".gitattributes");
+                if cand.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    visit(&cand);
+                }
+            }
+            if depth >= 4 || entries_scanned >= 512 {
+                continue;
+            }
+            dirs_scanned += 1;
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                entries_scanned += 1;
+                if entries_scanned > 512 {
+                    break;
+                }
+                let name = ent.file_name();
+                let nb = name.as_encoded_bytes();
+                if matches!(
+                    nb,
+                    b".git"
+                        | b"node_modules"
+                        | b"target"
+                        | b".venv"
+                        | b"vendor"
+                        | b"dist"
+                        | b"build"
+                ) {
+                    continue;
+                }
+                if ent.file_type().is_ok_and(|ft| ft.is_dir()) && q.len() < 128 {
+                    q.push_back((ent.path(), depth + 1));
+                }
+            }
+        }
+    }
+
+    pub fn has_warn_worktree_gitattributes(&self) -> bool {
+        *self.warn_wt_gitattr_cache.get_or_init(|| {
+            let check_file = |p: &Path, nested: bool| -> bool {
+                match read_bounded_regular_file(p, 2 * 1024 * 1024) {
+                    Ok(b) => gitattributes_has_warn_syntax(&b, nested),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                }
+            };
+            if check_file(&self.common_git_dir.join("info/attributes"), false)
+                || check_file(&self.git_dir.join("info/attributes"), false)
+            {
+                return true;
+            }
+            if let Some(ref wt) = self.worktree_root
+                && check_file(&wt.join(".gitattributes"), false)
+            {
+                return true;
+            }
+            let wt_root = self.worktree_root.as_deref();
+            if self.any_dircache_gitattributes(|wt_file| {
+                let nested = wt_root.is_none_or(|r| wt_file != r.join(".gitattributes"));
+                check_file(wt_file, nested)
+            }) {
+                return true;
+            }
+            let mut warn = false;
+            self.for_each_nested_gitattributes_bounded(|cand| {
+                if !warn && check_file(cand, true) {
+                    warn = true;
+                }
+            });
+            warn
+        })
+    }
+
+    pub fn dircache_stage0_oid_for_path(&self, target_path: &[u8]) -> Option<Oid20> {
+        let idx_path = match env::var_os("GIT_INDEX_FILE").filter(|v| !v.is_empty()) {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.work_base.join(pb)
+                }
+            }
+            None => self.git_dir.join("index"),
+        };
+        let bytes = read_bounded_regular_file(&idx_path, 64 * 1024 * 1024).ok()?;
+        let bytes = &bytes[..];
+        if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
+            return None;
+        }
+        let ver = be_u32(bytes, 4);
+        let count = be_u32(bytes, 8) as usize;
+        let end = bytes.len() - 20;
+        if !matches!(ver, 2..=4) || count > (end - 12) / 62 {
+            return None;
+        }
+        let mut pos = 12usize;
+        let mut prev_path: Vec<u8> = Vec::new();
+        let mut found: Option<Oid20> = None;
+        for _ in 0..count {
+            if pos + 62 > end {
+                return None;
+            }
+            let mode = be_u32(bytes, pos + 24);
+            let flags = be_u16(bytes, pos + 60);
+            let stage = (flags >> 12) & 3;
+            let extended = ver >= 3 && (flags & 0x4000) != 0;
+            let ext_flags = if extended {
+                if pos + 64 > end {
+                    return None;
+                }
+                be_u16(bytes, pos + 62)
+            } else {
+                0
+            };
+            let hdr_len = if extended { 64usize } else { 62usize };
+            if pos + hdr_len > end {
+                return None;
+            }
+            let oid: Oid20 = bytes[pos + 40..pos + 60].try_into().ok()?;
+            let entry_matches = if ver <= 3 {
+                let path_start = pos + hdr_len;
+                let name_len_hint = (flags & 0x0fff) as usize;
+                let rel_nul = if name_len_hint < 0x0fff {
+                    if path_start + name_len_hint >= end || bytes[path_start + name_len_hint] != 0 {
+                        return None;
+                    }
+                    name_len_hint
+                } else {
+                    bytes[path_start..end].iter().position(|&b| b == 0)?
+                };
+                let p = &bytes[path_start..path_start + rel_nul];
+                let m = p == target_path;
+                let entry_len = (hdr_len + rel_nul + 8) & !7;
+                pos = pos.checked_add(entry_len).filter(|&np| np <= end)?;
+                m
+            } else {
+                let mut cur = pos + hdr_len;
+                if cur >= end {
+                    return None;
+                }
+                let mut b = bytes[cur];
+                cur += 1;
+                let mut strip = (b & 0x7f) as usize;
+                while (b & 0x80) != 0 {
+                    if cur >= end {
+                        return None;
+                    }
+                    b = bytes[cur];
+                    cur += 1;
+                    strip = strip.checked_add(1)?.checked_mul(128)? | ((b & 0x7f) as usize);
+                }
+                if strip > prev_path.len() {
+                    return None;
+                }
+                let rel_nul = bytes[cur..end].iter().position(|&b| b == 0)?;
+                let new_prefix_len = prev_path.len() - strip;
+                prev_path.truncate(new_prefix_len);
+                prev_path.extend_from_slice(&bytes[cur..cur + rel_nul]);
+                pos = cur + rel_nul + 1;
+                prev_path.as_slice() == target_path
+            };
+            if entry_matches {
+                if stage != 0 || (ext_flags & 0x6000) != 0 || (mode & 0o170000) != 0o100000 {
+                    return None;
+                }
+                if found.replace(oid).is_some() {
+                    return None;
+                }
+            }
+        }
+        while pos + 8 <= end {
+            let sig = &bytes[pos..pos + 4];
+            if sig == b"link" || sig == b"sdir" {
+                return None;
+            }
+            let ext_len = be_u32(bytes, pos + 4) as usize;
+            let Some(np) = pos.checked_add(8).and_then(|p| p.checked_add(ext_len)) else {
+                break;
+            };
+            if np > end {
+                break;
+            }
+            pos = np;
+        }
+        found
+    }
+
     pub fn has_live_astextplain_attr(&self) -> bool {
         if !self.cfg.has_astextplain_textconv {
             return false;
@@ -540,29 +742,29 @@ impl RepoContext {
         let idx_path = match env::var_os("GIT_INDEX_FILE").filter(|v| !v.is_empty()) {
             Some(p) => {
                 let pb = PathBuf::from(p);
-                let base = self.worktree_root.as_deref().unwrap_or(&self.work_base);
-                if pb.is_absolute() { pb } else { base.join(pb) }
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.work_base.join(pb)
+                }
             }
             None => self.git_dir.join("index"),
         };
-        let f = match File::open(&idx_path) {
-            Ok(f) => f,
+        let bytes_buf = match read_bounded_regular_file(&idx_path, 64 * 1024 * 1024) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true,
         };
-        let Ok(mmap) = (unsafe { Mmap::map(&f) }) else {
-            return true;
-        };
-        let bytes = &mmap[..];
+        let bytes = &bytes_buf[..];
         if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
             return false;
         }
         let ver = be_u32(bytes, 4);
         let count = be_u32(bytes, 8) as usize;
-        if !matches!(ver, 2..=4) {
+        let end = bytes.len() - 20;
+        if !matches!(ver, 2..=4) || count > (end - 12) / 62 {
             return true;
         }
-        let end = bytes.len() - 20;
         let mut pos = 12usize;
         let mut prev_path: Vec<u8> = Vec::new();
         let mut check_path = |p: &[u8]| -> bool {

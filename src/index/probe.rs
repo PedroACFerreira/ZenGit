@@ -259,7 +259,8 @@ impl PathSet {
 #[derive(Default)]
 pub(super) struct CheapProbeTracker {
     best: Option<(usize, Oid20)>,
-    fallback: Option<Oid20>,
+    fallback_non_empty: Option<(usize, Oid20)>,
+    fallback_empty: Option<Oid20>,
 }
 
 impl CheapProbeTracker {
@@ -274,16 +275,26 @@ impl CheapProbeTracker {
             return;
         }
         let (_, nw, fl) = idx.meta_at(cid);
-        if self.fallback.is_none() {
-            self.fallback = Some(idx.oid_at(cid));
+        if nw == 0 {
+            if self.fallback_empty.is_none() {
+                self.fallback_empty = Some(idx.oid_at(cid));
+            }
+            return;
         }
-        if nw > 0 && (fl & COMMIT_FLAG_MERGE) == 0 && self.best.is_none_or(|(b_nw, _)| nw < b_nw) {
-            self.best = Some((nw, idx.oid_at(cid)));
+        if (fl & COMMIT_FLAG_MERGE) == 0 {
+            if self.best.is_none_or(|(b_nw, _)| nw < b_nw) {
+                self.best = Some((nw, idx.oid_at(cid)));
+            }
+        } else if self.fallback_non_empty.is_none_or(|(b_nw, _)| nw < b_nw) {
+            self.fallback_non_empty = Some((nw, idx.oid_at(cid)));
         }
     }
 
     #[inline]
     pub fn finish(self) -> Option<Oid20> {
-        self.best.map(|(_, o)| o).or(self.fallback)
+        self.best
+            .or(self.fallback_non_empty)
+            .map(|(_, o)| o)
+            .or(self.fallback_empty)
     }
 }

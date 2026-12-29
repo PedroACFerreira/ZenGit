@@ -8,7 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::sys::contains_subslice;
+use crate::{
+    auth::{cache_secret_for_file, keyed_fast_hash64},
+    sys::{
+        cache_root_dir, contains_subslice, open_private_ro, open_private_rw, read_exact_at_file,
+        write_all_at_file,
+    },
+};
 
 /// Embedded marker inside `.rodata` used to recognize another `zgit` binary (including large debug,
 /// Mach-O, or PE builds up to `16 MiB` via zero-copy `Mmap` scan) without loop recursion.
@@ -514,6 +520,78 @@ pub(crate) fn is_confirmed_stock_git(p: &Path) -> bool {
         && !is_zgit_shim_binary(&canon)
 }
 
+/// Keyed `(dev, ino, size, mtime, ctime)` cache for verified non-wrapper stock `git` binaries
+/// (`256` 8-byte slots = `2 KiB` inside existing `cache_root_dir`), avoiding repeated `~5 MiB`
+/// `.rodata` scans of `/usr/bin/git` on every invocation while immediately invalidating on any
+/// upgrade, append, overwrite, `chmod`, or atomic rename.
+fn lookup_or_record_clean_git_bin(
+    p: &Path,
+    meta: &fs::Metadata,
+    domain: u8,
+    compute_is_wrapper: impl FnOnce() -> bool,
+) -> bool {
+    const SLOTS: u64 = 256;
+    let cache_entry = (|| -> Option<(PathBuf, u64, u64)> {
+        let dir = cache_root_dir().filter(|d| d.is_dir())?;
+        let table = dir.join("stock-git-bins");
+        let secret = cache_secret_for_file(&table)?;
+        let mut raw = Vec::with_capacity(128);
+        raw.push(domain);
+        raw.extend_from_slice(p.as_os_str().as_encoded_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&meta.len().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            raw.extend_from_slice(&meta.dev().to_le_bytes());
+            raw.extend_from_slice(&meta.ino().to_le_bytes());
+            raw.extend_from_slice(&meta.mtime().to_le_bytes());
+            raw.extend_from_slice(&meta.mtime_nsec().to_le_bytes());
+            raw.extend_from_slice(&meta.ctime().to_le_bytes());
+            raw.extend_from_slice(&meta.ctime_nsec().to_le_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            let mod_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let cre_ns = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            raw.extend_from_slice(&mod_ns.to_le_bytes());
+            raw.extend_from_slice(&cre_ns.to_le_bytes());
+        }
+        let key = keyed_fast_hash64(&secret, &raw) | 1;
+        let at = (key % SLOTS) * 8;
+        Some((table, key, at))
+    })();
+
+    if let Some((ref table, key, at)) = cache_entry {
+        let mut seen = [0u8; 8];
+        if let Some(f) = open_private_ro(table)
+            && read_exact_at_file(&f, &mut seen, at).is_ok()
+            && u64::from_le_bytes(seen) == key
+        {
+            return false;
+        }
+    }
+
+    let is_wrapper = compute_is_wrapper();
+    if !is_wrapper
+        && let Some((table, key, at)) = cache_entry
+        && let Ok(f) = open_private_rw(&table, false)
+    {
+        let _ = write_all_at_file(&f, &key.to_le_bytes(), at);
+    }
+    is_wrapper
+}
+
 /// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` via bounded streaming reads
 /// (avoiding `mmap` `SIGBUS` hazards if an external candidate binary is concurrently truncated).
 pub(crate) fn is_zgit_shim_binary(p: &Path) -> bool {
@@ -523,10 +601,12 @@ pub(crate) fn is_zgit_shim_binary(p: &Path) -> bool {
     if !meta.file_type().is_file() || meta.len() < 16 || meta.len() > 16 * 1024 * 1024 {
         return false;
     }
-    let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
-        return false;
-    };
-    stream_contains_self_marker(&mut f, &[0u8; 0])
+    lookup_or_record_clean_git_bin(p, &meta, 1, || {
+        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
+            return false;
+        };
+        stream_contains_self_marker(&mut f, &[0u8; 0])
+    })
 }
 
 fn stream_contains_self_marker(f: &mut fs::File, seed_tail: &[u8]) -> bool {
@@ -567,36 +647,40 @@ pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool
     if !meta.is_file() {
         return false;
     }
-    let file_len = meta.len();
-    let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
-        return false;
-    };
-    // `ZGIT_SELF_MARKER` lives in `.rodata` (~53 KiB release ELF), while unstripped debug or
-    // PE/Mach-O builds up to 16 MiB may place `.rdata`/`__const` past 256 KiB.
-    let cap = file_len.min(256 * 1024) as usize;
-    let mut buf = vec![0u8; cap];
-    let mut filled = 0usize;
-    while filled < cap {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
+    let domain = if from_path_search { 3u8 } else { 2u8 };
+    lookup_or_record_clean_git_bin(p, &meta, domain, || {
+        let file_len = meta.len();
+        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
+            return false;
+        };
+        // `ZGIT_SELF_MARKER` lives in `.rodata` (~53 KiB release ELF), while unstripped debug or
+        // PE/Mach-O builds up to 16 MiB may place `.rdata`/`__const` past 256 KiB.
+        let cap = file_len.min(256 * 1024) as usize;
+        let mut buf = vec![0u8; cap];
+        let mut filled = 0usize;
+        while filled < cap {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
         }
-    }
-    let slice = &buf[..filled];
-    if (from_path_search && slice.starts_with(b"#!")) || contains_subslice(slice, &ZGIT_SELF_MARKER)
-    {
-        return true;
-    }
-    if file_len > 256 * 1024
-        && file_len <= 16 * 1024 * 1024
-        && filled >= 16
-        && stream_contains_self_marker(&mut f, &slice[filled - 16..])
-    {
-        return true;
-    }
-    file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit"))
+        let slice = &buf[..filled];
+        if (from_path_search && slice.starts_with(b"#!"))
+            || contains_subslice(slice, &ZGIT_SELF_MARKER)
+        {
+            return true;
+        }
+        if file_len > 256 * 1024
+            && file_len <= 16 * 1024 * 1024
+            && filled >= 16
+            && stream_contains_self_marker(&mut f, &slice[filled - 16..])
+        {
+            return true;
+        }
+        file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit"))
+    })
 }
 
 #[inline]

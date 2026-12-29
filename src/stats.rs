@@ -171,7 +171,7 @@ fn stats_handle() -> Option<&'static SharedStats> {
 impl SharedStats {
     #[inline]
     fn counter(&self, idx: usize) -> &AtomicU64 {
-        debug_assert!(idx < NUM_COUNTERS);
+        assert!(idx < NUM_COUNTERS);
         let off = COUNTERS_OFF + idx * 8;
         unsafe { &*(self.mmap.as_mut_ptr().add(off) as *const AtomicU64) }
     }
@@ -224,17 +224,23 @@ impl SharedStats {
             return;
         }
 
+        const REPO_OFF: usize = 24;
+        const REPO_CAP: usize = 32;
+        const SUMM_OFF: usize = REPO_OFF + REPO_CAP;
+        const SUMM_CAP: usize = 128;
+        const _: () = assert!(SUMM_OFF + SUMM_CAP <= SLOT_BYTES - 8);
+
         let mut payload = [0u8; SLOT_BYTES - 8];
-        let rlen = repo.len().min(32);
-        let slen = summary.len().min(128);
+        let rlen = repo.len().min(REPO_CAP);
+        let slen = summary.len().min(SUMM_CAP);
         payload[0..8].copy_from_slice(&ts.to_le_bytes());
         payload[8..16].copy_from_slice(&dur_us.to_le_bytes());
         payload[16..20].copy_from_slice(&exit_code.to_le_bytes());
         payload[20..22].copy_from_slice(&route_kind.to_le_bytes());
         payload[22] = rlen as u8;
         payload[23] = slen as u8;
-        payload[24..24 + rlen].copy_from_slice(&repo[..rlen]);
-        payload[56..56 + slen].copy_from_slice(&summary[..slen]);
+        payload[REPO_OFF..REPO_OFF + rlen].copy_from_slice(&repo[..rlen]);
+        payload[SUMM_OFF..SUMM_OFF + slen].copy_from_slice(&summary[..slen]);
 
         let words = (SLOT_BYTES - 8) / 8;
         for w in 0..words {

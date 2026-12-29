@@ -1055,3 +1055,254 @@ pub(super) fn try_accel_blob_show(
     }
     res
 }
+
+/// Pure-Rust in-process `git diff [--no-renames] (--name-only | --name-status) [-z] <A> <B>|<A>..<B>|<A>...<B> [-- <paths...>]`
+/// when rename/copy/typechange output cannot differ from direct two-tree diffing.
+pub(super) fn try_accel_diff_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    if sp.saw_nonbenign_dash_c
+        || !global_args_safe_for_odb_fast(&sp.global_args)
+        || default_paginate_on_tty(&sp.global_args)
+        || explicit_paginate_on_tty(&sp.global_args)
+        || env::var_os("GIT_EXTERNAL_DIFF").is_some()
+        || env::var_os("GIT_PAGER_IN_USE").is_some()
+    {
+        return None;
+    }
+    let dd_pos = sp.rest.iter().position(|a| a.as_encoded_bytes() == b"--");
+    let pre_dd = match dd_pos {
+        Some(p) => &sp.rest[..p],
+        None => sp.rest,
+    };
+    let post_dd = match dd_pos {
+        Some(p) => &sp.rest[p + 1..],
+        None => &[],
+    };
+
+    let mut name_only = false;
+    let mut name_status = false;
+    let mut nul_term = false;
+    let mut cli_no_renames = false;
+    let mut revs: Vec<&OsString> = Vec::with_capacity(2);
+    for arg in pre_dd {
+        let b = arg.as_encoded_bytes();
+        if !b.starts_with(b"-") {
+            if b.is_empty()
+                || b.starts_with(b":")
+                || b.windows(2)
+                    .any(|w| w == b"^!" || w == b"^-" || w == b"@{" || w == b"^{")
+                || revs.len() >= 2
+            {
+                return None;
+            }
+            revs.push(arg);
+            continue;
+        }
+        match b {
+            b"--name-only" => name_only = true,
+            b"--name-status" => name_status = true,
+            b"-z" => nul_term = true,
+            b"--no-renames" => cli_no_renames = true,
+            b"--no-ext-diff" | b"--no-textconv" | b"--no-color" => {}
+            _ => return None,
+        }
+    }
+    if name_only == name_status || revs.is_empty() {
+        return None;
+    }
+
+    let repo = RepoContext::resolve(
+        git_bin,
+        &sp.global_args,
+        &sp.cwd_ov,
+        sp.gd_ov.as_ref(),
+        &sp.cli_cfg,
+    )?;
+    if !repo.is_trusted_same_owner_worktree()
+        || repo.cfg.passthrough_only
+        || repo.cfg.index_off
+        || repo.cfg.color_always()
+        || repo.cfg.submodule_recurse
+        || repo.has_ambiguous_head_ref()
+    {
+        return None;
+    }
+    if dd_pos.is_none() && revs.iter().any(|r| rev_may_name_a_file(&repo.work_base, r)) {
+        return None;
+    }
+    let exact_paths = if post_dd.is_empty() {
+        None
+    } else {
+        if repo.cfg.effective_precompose_unicode()
+            && post_dd.iter().any(|p| !p.as_encoded_bytes().is_ascii())
+        {
+            return None;
+        }
+        let ps = index::PathSet::compile_raw(&sp.global_args, post_dd, &repo)?;
+        Some(ps.exact_repo_paths()?.to_vec())
+    };
+
+    let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
+    let (oid_a, oid_b) = if revs.len() == 2 {
+        let sa = std::str::from_utf8(revs[0].as_encoded_bytes()).ok()?;
+        let sb = std::str::from_utf8(revs[1].as_encoded_bytes()).ok()?;
+        if sa.contains("..") || sb.contains("..") {
+            return None;
+        }
+        (
+            repo.resolve_rev_to_oid(&odb, sa)?,
+            repo.resolve_rev_to_oid(&odb, sb)?,
+        )
+    } else {
+        let s = std::str::from_utf8(revs[0].as_encoded_bytes()).ok()?;
+        if let Some((lhs, rhs)) = s.split_once("...") {
+            if (lhs.is_empty() && rhs.is_empty())
+                || lhs.ends_with('.')
+                || rhs.starts_with('.')
+                || rhs.contains("..")
+            {
+                return None;
+            }
+            let ls = if lhs.is_empty() { "HEAD" } else { lhs };
+            let rs = if rhs.is_empty() { "HEAD" } else { rhs };
+            let mapped = repo.open_any_valid_index(git_bin)?;
+            let ca = mapped.resolve_rev_cid(&repo, ls)?;
+            let cb = mapped.resolve_rev_cid(&repo, rs)?;
+            let bases = mapped.merge_bases(ca, cb, false)?;
+            if bases.len() != 1 {
+                return None;
+            }
+            (bases[0], mapped.oid_at(cb))
+        } else if let Some((lhs, rhs)) = s.split_once("..") {
+            if (lhs.is_empty() && rhs.is_empty())
+                || lhs.ends_with('.')
+                || rhs.starts_with('.')
+                || rhs.contains("..")
+            {
+                return None;
+            }
+            let ls = if lhs.is_empty() { "HEAD" } else { lhs };
+            let rs = if rhs.is_empty() { "HEAD" } else { rhs };
+            (
+                repo.resolve_rev_to_oid(&odb, ls)?,
+                repo.resolve_rev_to_oid(&odb, rs)?,
+            )
+        } else {
+            return None;
+        }
+    };
+
+    let t1 = odb.peel_to_tree_oid(&oid_a)?;
+    let t2 = odb.peel_to_tree_oid(&oid_b)?;
+    if t1 == t2 {
+        return emit_accel_raw_or_fallback(b"");
+    }
+
+    let mut changes = Vec::new();
+    if odb.diff_trees_with_paths_checked(Some(&t1), Some(&t2), 8192, &mut changes)
+        != odb::TreeDiffOutcome::Ok
+    {
+        return None;
+    }
+    if let Some(ref eps) = exact_paths {
+        let is_gitlink_change = |ch: &odb::FileChange| -> bool {
+            match *ch {
+                odb::FileChange::Added { mode, .. } | odb::FileChange::Deleted { mode, .. } => {
+                    odb::is_gitlink_mode(mode)
+                }
+                odb::FileChange::Modified {
+                    old_mode, new_mode, ..
+                } => odb::is_gitlink_mode(old_mode) || odb::is_gitlink_mode(new_mode),
+            }
+        };
+        changes.retain(|pc| {
+            eps.iter().any(|(ep, is_dir)| {
+                if *is_dir {
+                    (pc.path.starts_with(ep) && pc.path.get(ep.len()) == Some(&b'/'))
+                        || (pc.path == *ep && is_gitlink_change(&pc.change))
+                } else {
+                    pc.path == *ep
+                        || (pc.path.starts_with(ep) && pc.path.get(ep.len()) == Some(&b'/'))
+                }
+            })
+        });
+    }
+    if changes.is_empty() {
+        return emit_accel_raw_or_fallback(b"");
+    }
+
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    for pc in &changes {
+        if !nul_term
+            && pc
+                .path
+                .iter()
+                .any(|&c| !(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\')
+        {
+            return None;
+        }
+        match pc.change {
+            odb::FileChange::Added { mode, .. } => {
+                if odb::is_gitlink_mode(mode) {
+                    return None;
+                }
+                adds += 1;
+            }
+            odb::FileChange::Deleted { mode, .. } => {
+                if odb::is_gitlink_mode(mode) {
+                    return None;
+                }
+                dels += 1;
+            }
+            odb::FileChange::Modified {
+                old_mode, new_mode, ..
+            } => {
+                if odb::is_gitlink_mode(old_mode)
+                    || odb::is_gitlink_mode(new_mode)
+                    || (old_mode & 0o170000) != (new_mode & 0o170000)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Without `--no-renames`:
+    // - `--name-only` only changes when a rename collapses `(deleted, added)` into `added` (`adds > 0 && dels > 0`);
+    //   copy detection (`C100 src dst`) still prints only `dst`, identical to `A dst`.
+    // - `--name-status` changes on renames (`adds > 0 && dels > 0`) or copies (`renames_copies && adds > 0`).
+    let copy_limit_may_warn = repo.cfg.renames_copies && adds > 0 && {
+        let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(1000);
+        lim <= 0 || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
+    };
+    let rename_may_change_output = if name_only {
+        (adds > 0 && dels > 0) || copy_limit_may_warn
+    } else {
+        (adds > 0 && dels > 0) || (repo.cfg.renames_copies && adds > 0)
+    };
+    if !cli_no_renames && rename_may_change_output {
+        return None;
+    }
+
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let term = if nul_term { b'\0' } else { b'\n' };
+    let mut out = Vec::with_capacity(changes.len() * 32);
+    for pc in &changes {
+        if name_status {
+            let st = match pc.change {
+                odb::FileChange::Added { .. } => b'A',
+                odb::FileChange::Deleted { .. } => b'D',
+                odb::FileChange::Modified { .. } => b'M',
+            };
+            out.push(st);
+            out.push(if nul_term { b'\0' } else { b'\t' });
+        }
+        out.extend_from_slice(&pc.path);
+        out.push(term);
+    }
+    let res = emit_accel_raw_or_fallback(&out);
+    if res.is_some() {
+        std::mem::forget(odb);
+    }
+    res
+}

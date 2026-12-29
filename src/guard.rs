@@ -474,7 +474,12 @@ pub fn arm_process_orphan_guard() {
                                 unsafe {
                                     let _ = libc::kill(-pgid, libc::SIGTERM);
                                 }
-                                std::thread::sleep(Duration::from_millis(80));
+                                for _ in 0..150 {
+                                    if unsafe { libc::kill(-pgid, 0) } != 0 {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
                                 unsafe {
                                     let _ = libc::kill(-pgid, libc::SIGKILL);
                                 }
@@ -1416,6 +1421,102 @@ fn supervise_child_loop(
     code
 }
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn attach_child_to_kill_on_close_job(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *mut std::ffi::c_void,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn SetInformationJobObject(
+            h_job: *mut std::ffi::c_void,
+            job_object_information_class: i32,
+            lp_job_object_information: *const std::ffi::c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            h_job: *mut std::ffi::c_void,
+            h_process: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    // Intentionally kept open for the lifetime of the `zgit` process so Windows closes the job
+    // handle on `zgit` exit/crash and atomically terminates any orphaned `git` child tree.
+    static WIN_JOB: OnceLock<usize> = OnceLock::new();
+    let job_addr = *WIN_JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if h.is_null() {
+            return 0;
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let info_len =
+            u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>()).unwrap_or(0);
+        let ok = SetInformationJobObject(
+            h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&info as *const JobObjectExtendedLimitInformation).cast(),
+            info_len,
+        );
+        if ok == 0 {
+            let _ = CloseHandle(h);
+            return 0;
+        }
+        h as usize
+    });
+    if job_addr != 0 {
+        unsafe {
+            let _ =
+                AssignProcessToJobObject(job_addr as *mut std::ffi::c_void, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(all(windows, not(target_pointer_width = "64")))]
+fn attach_child_to_kill_on_close_job(_child: &std::process::Child) {}
+
 #[cfg(not(unix))]
 fn run_git_watched_group(
     git_bin: &Path,
@@ -1449,6 +1550,8 @@ fn run_git_watched_group(
             return 127;
         }
     };
+    #[cfg(windows)]
+    attach_child_to_kill_on_close_job(&child);
     let h = Mutex::new(child.stdin.take());
     let status = std::thread::scope(|s| {
         if let Some(payload) = stdin_payload
@@ -1507,7 +1610,7 @@ fn terminate_with_signal_grace(
 #[cfg(unix)]
 fn terminate_and_reap(child: &mut Child, pid: libc::pid_t, own_pgrp: bool, rc: i32) -> i32 {
     terminate_target(pid, libc::SIGTERM, own_pgrp);
-    for _ in 0..15 {
+    for _ in 0..150 {
         if let Ok(Some(_)) = child.try_wait() {
             return rc;
         }
@@ -1973,7 +2076,9 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
     #[cfg(unix)]
     let _ = install_supervisor_signal_handlers(!has_any_tty());
 
-    let pre_stamp = quick_repo_state_stamp(args);
+    let Some(pre_stamp) = quick_repo_state_stamp(args) else {
+        return fallback_supervised();
+    };
     let key = format!("{key_hash:032x}_{pre_stamp:016x}");
     let data_path = sf_dir.join(format!("{key}.flight"));
     let arrival = monotonic_nanos();
@@ -2118,15 +2223,358 @@ fn hash_index_tail_into(acc: &mut Vec<u8>, idx_path: &Path) {
     }
 }
 
-/// Lightweight repo-identity + HEAD/config/index-SHA1 stamp computed ONLY on the contended
-/// singleflight batch lane (zero syscalls on uncontended solo calls). Separates distinct bind
-/// mounts / repointed symlinks / linked worktrees and prevents leaders from publishing torn results
-/// if a mutator (`git commit`, `git checkout`, `git add`, `git config`, `.gitignore`) modifies state.
-fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
-    let orig_cwd = env::current_dir().unwrap_or_default();
+/// Returns `(depends_on_worktree, enumerates_untracked_dirs)` under a strictly conservative
+/// allowlist so no command that inspects working-tree files or untracked directories can ever
+/// reuse a singleflight entry after a live filesystem edit.
+fn singleflight_worktree_mode(args: &[OsString]) -> (bool, bool) {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let b = args[idx].as_encoded_bytes();
+        if !b.starts_with(b"-") || b == b"-" {
+            break;
+        }
+        if matches!(
+            b,
+            b"-C" | b"--git-dir" | b"--work-tree" | b"-c" | b"--namespace" | b"--config-env"
+        ) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    let Some(sub) = args.get(idx).map(|a| a.as_encoded_bytes()) else {
+        return (true, true);
+    };
+    let pre_dd: Vec<&[u8]> = args[idx + 1..]
+        .iter()
+        .map(|a| a.as_encoded_bytes())
+        .take_while(|&b| b != b"--")
+        .collect();
+    match sub {
+        b"ls-files" => {
+            let has_others = pre_dd.iter().any(|&b| {
+                matches!(b, b"-o" | b"--others")
+                    || (b.len() >= 2 && b[0] == b'-' && b[1] != b'-' && b[1..].contains(&b'o'))
+            });
+            if has_others {
+                return (true, true);
+            }
+            let cached_only = pre_dd.iter().all(|&b| {
+                !b.starts_with(b"-")
+                    || matches!(
+                        b,
+                        b"-c"
+                            | b"--cached"
+                            | b"-s"
+                            | b"--stage"
+                            | b"-z"
+                            | b"-t"
+                            | b"-v"
+                            | b"--full-name"
+                            | b"--deduplicate"
+                            | b"--abbrev"
+                            | b"--eol"
+                    )
+                    || b.starts_with(b"--abbrev=")
+            });
+            (!cached_only, false)
+        }
+        b"status" => {
+            let untracked_off = pre_dd
+                .iter()
+                .any(|&b| matches!(b, b"-uno" | b"--untracked-files=no"));
+            (true, !untracked_off)
+        }
+        b"diff" => {
+            let is_cached = pre_dd
+                .iter()
+                .any(|&b| matches!(b, b"--cached" | b"--staged"))
+                && !pre_dd
+                    .iter()
+                    .any(|&b| b == b"--no-index" || b.starts_with(b"--output"));
+            (!is_cached, false)
+        }
+        _ => (true, false),
+    }
+}
+
+fn hash_meta_full_into(acc: &mut Vec<u8>, p: &Path) {
+    match fs::symlink_metadata(p) {
+        Ok(cm) => {
+            acc.push(1);
+            acc.extend_from_slice(&cm.len().to_le_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                acc.extend_from_slice(&cm.mode().to_le_bytes());
+                acc.extend_from_slice(&cm.ino().to_le_bytes());
+                acc.extend_from_slice(&cm.mtime().to_le_bytes());
+                acc.extend_from_slice(&cm.mtime_nsec().to_le_bytes());
+                acc.extend_from_slice(&cm.ctime().to_le_bytes());
+                acc.extend_from_slice(&cm.ctime_nsec().to_le_bytes());
+            }
+            #[cfg(not(unix))]
+            if let Ok(mt) = cm.modified()
+                && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
+            {
+                acc.extend_from_slice(&d.as_nanos().to_le_bytes());
+            }
+        }
+        Err(_) => acc.push(0),
+    }
+}
+
+fn hash_small_file_contents_into(acc: &mut Vec<u8>, p: &Path, cap: usize) {
+    hash_meta_full_into(acc, p);
+    if let Ok(b) = crate::sys::read_bounded_regular_file(p, cap) {
+        acc.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        acc.extend_from_slice(&b);
+    }
+}
+
+fn hash_loose_refs_bounded(acc: &mut Vec<u8>, refs_root: &Path, remaining: &mut usize) -> bool {
+    let mut q: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    if !refs_root.exists() {
+        return true;
+    }
+    q.push_back(refs_root.to_path_buf());
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = 0usize;
+    while let Some(dir) = q.pop_front() {
+        dirs += 1;
+        if dirs > 128 {
+            return false;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                return false;
+            };
+            if ft.is_dir() {
+                q.push_back(ent.path());
+            } else {
+                if *remaining == 0 {
+                    return false;
+                }
+                *remaining -= 1;
+                files.push(ent.path());
+            }
+        }
+    }
+    files.sort();
+    for fp in files {
+        acc.extend_from_slice(fp.as_os_str().as_encoded_bytes());
+        acc.push(0);
+        hash_small_file_contents_into(acc, &fp, 256);
+    }
+    true
+}
+
+fn stamp_untracked_worktree_dirs_bounded(acc: &mut Vec<u8>, wt_root: &Path) -> bool {
+    const MAX_WT_DIRS: usize = 256;
+    const MAX_WT_ENTRIES: usize = 4_096;
+    let mut q: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    q.push_back(wt_root.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut entries = 0usize;
+    while let Some(dir) = q.pop_front() {
+        if dirs.len() >= MAX_WT_DIRS {
+            return false;
+        }
+        dirs.push(dir.clone());
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for ent in rd.flatten() {
+            if ent.file_name().as_encoded_bytes() == b".git" {
+                continue;
+            }
+            entries += 1;
+            if entries > MAX_WT_ENTRIES {
+                return false;
+            }
+            let Ok(ft) = ent.file_type() else {
+                return false;
+            };
+            if ft.is_dir() {
+                q.push_back(ent.path());
+            }
+        }
+    }
+    dirs.sort();
+    for d in dirs {
+        acc.extend_from_slice(d.as_os_str().as_encoded_bytes());
+        acc.push(0);
+        hash_meta_full_into(acc, &d);
+        hash_small_file_contents_into(acc, &d.join(".gitignore"), 65_536);
+    }
+    true
+}
+
+fn stamp_worktree_via_dircache(
+    acc: &mut Vec<u8>,
+    idx_path: &Path,
+    wt_root: &Path,
+    needs_untracked_dirs: bool,
+) -> bool {
+    const MAX_STAMP_ENTRIES: usize = 4_096;
+    const MAX_STAMP_DIRS: usize = 256;
+
+    hash_meta_full_into(acc, wt_root);
+    let Ok(bytes_buf) = crate::sys::read_bounded_regular_file(idx_path, 32 * 1024 * 1024) else {
+        return false;
+    };
+    let bytes = &bytes_buf[..];
+    if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
+        return false;
+    }
+    let ver = crate::sys::be_u32(bytes, 4);
+    let count = crate::sys::be_u32(bytes, 8) as usize;
+    let end = bytes.len() - 20;
+    if !matches!(ver, 2..=4) || count > MAX_STAMP_ENTRIES || count > (end - 12) / 62 {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut prev_path: Vec<u8> = Vec::new();
+    let mut seen_dirs: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::with_capacity(64);
+
+    let mut visit_rel_path = |rel_b: &[u8]| -> bool {
+        let Some(rel_p) = crate::sys::path_from_os_bytes(rel_b) else {
+            return false;
+        };
+        let joined = wt_root.join(rel_p);
+        if rel_b == b".gitignore"
+            || rel_b.ends_with(b"/.gitignore")
+            || rel_b == b".gitattributes"
+            || rel_b.ends_with(b"/.gitattributes")
+        {
+            hash_small_file_contents_into(acc, &joined, 65_536);
+        } else {
+            hash_meta_full_into(acc, &joined);
+        }
+        let mut slash_scan = rel_b;
+        while let Some(slash) = slash_scan.iter().rposition(|&c| c == b'/') {
+            let parent_b = &slash_scan[..slash];
+            slash_scan = parent_b;
+            if parent_b.is_empty() || seen_dirs.contains(parent_b) {
+                break;
+            }
+            if seen_dirs.len() >= MAX_STAMP_DIRS {
+                return false;
+            }
+            seen_dirs.insert(parent_b.to_vec());
+            if let Some(dir_p) = crate::sys::path_from_os_bytes(parent_b) {
+                hash_meta_full_into(acc, &wt_root.join(dir_p));
+            }
+        }
+        true
+    };
+
+    for _ in 0..count {
+        if pos + 62 > end {
+            return false;
+        }
+        let mode = crate::sys::be_u32(bytes, pos + 24);
+        if (mode & 0o170000) == 0o160000 {
+            // Repositories with gitlink/submodule entries decline contended singleflight sharing
+            // so dirty submodule worktree changes can never serve stale status/diff output.
+            return false;
+        }
+        let flags = crate::sys::be_u16(bytes, pos + 60);
+        let extended = ver >= 3 && (flags & 0x4000) != 0;
+        let hdr_len = if extended { 64usize } else { 62usize };
+        if pos + hdr_len > end {
+            return false;
+        }
+        if ver <= 3 {
+            let path_start = pos + hdr_len;
+            let name_len_hint = (flags & 0x0fff) as usize;
+            let rel_nul = if name_len_hint < 0x0fff {
+                if path_start + name_len_hint >= end || bytes[path_start + name_len_hint] != 0 {
+                    return false;
+                }
+                name_len_hint
+            } else {
+                let Some(n) = bytes[path_start..end].iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                n
+            };
+            if !visit_rel_path(&bytes[path_start..path_start + rel_nul]) {
+                return false;
+            }
+            let entry_len = (hdr_len + rel_nul + 8) & !7;
+            let Some(np) = pos.checked_add(entry_len).filter(|&np| np <= end) else {
+                return false;
+            };
+            pos = np;
+        } else {
+            let mut cur = pos + hdr_len;
+            if cur >= end {
+                return false;
+            }
+            let mut b = bytes[cur];
+            cur += 1;
+            let mut strip = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                if cur >= end {
+                    return false;
+                }
+                b = bytes[cur];
+                cur += 1;
+                let Some(s) = strip.checked_add(1).and_then(|s| s.checked_mul(128)) else {
+                    return false;
+                };
+                strip = s | ((b & 0x7f) as usize);
+            }
+            if strip > prev_path.len() {
+                return false;
+            }
+            let Some(rel_nul) = bytes[cur..end].iter().position(|&b| b == 0) else {
+                return false;
+            };
+            let new_prefix_len = prev_path.len() - strip;
+            prev_path.truncate(new_prefix_len);
+            prev_path.extend_from_slice(&bytes[cur..cur + rel_nul]);
+            if !visit_rel_path(&prev_path) {
+                return false;
+            }
+            pos = cur + rel_nul + 1;
+        }
+    }
+    while pos + 8 <= end {
+        let sig = &bytes[pos..pos + 4];
+        if sig == b"link" || sig == b"sdir" {
+            return false;
+        }
+        let ext_len = crate::sys::be_u32(bytes, pos + 4) as usize;
+        let Some(np) = pos.checked_add(8).and_then(|p| p.checked_add(ext_len)) else {
+            break;
+        };
+        if np > end {
+            break;
+        }
+        pos = np;
+    }
+    !needs_untracked_dirs || stamp_untracked_worktree_dirs_bounded(acc, wt_root)
+}
+
+/// Lightweight repo-identity + HEAD/refs/config/index-SHA1 (+ bounded worktree/dir/ignore) stamp
+/// computed ONLY on the contended singleflight batch lane (zero syscalls on uncontended solo calls).
+/// Returns `None` if a worktree-dependent command exceeds the fast stat budget so zero torn or
+/// stale worktree snapshots can ever be published.
+fn quick_repo_state_stamp(args: &[OsString]) -> Option<u64> {
+    let orig_cwd = env::current_dir().ok()?;
     let mut base = orig_cwd.clone();
-    let mut gd_override: Option<PathBuf> = env::var_os("GIT_DIR").map(PathBuf::from);
-    let mut wt_override: Option<PathBuf> = env::var_os("GIT_WORK_TREE").map(PathBuf::from);
+    if env::var_os("GIT_DIR").is_some()
+        || env::var_os("GIT_WORK_TREE").is_some()
+        || env::var_os("GIT_COMMON_DIR").is_some()
+    {
+        return None;
+    }
     let mut i = 0usize;
     while i < args.len() {
         let b = args[i].as_encoded_bytes();
@@ -2146,28 +2594,19 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
             }
             i += 2;
         } else if b.starts_with(b"-C") && b.len() > 2 {
-            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[2..]) };
-            let p = Path::new(sub);
-            base = if p.is_absolute() {
-                p.to_path_buf()
+            let sub = crate::sys::path_from_os_bytes(&b[2..])?;
+            base = if sub.is_absolute() {
+                sub
             } else {
-                base.join(p)
+                base.join(sub)
             };
             i += 1;
-        } else if b == b"--git-dir" {
-            gd_override = args.get(i + 1).map(PathBuf::from);
-            i += 2;
-        } else if let Some(rest) = b.strip_prefix(b"--git-dir=") {
-            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) };
-            gd_override = Some(PathBuf::from(sub));
-            i += 1;
-        } else if b == b"--work-tree" {
-            wt_override = args.get(i + 1).map(PathBuf::from);
-            i += 2;
-        } else if let Some(rest) = b.strip_prefix(b"--work-tree=") {
-            let sub = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) };
-            wt_override = Some(PathBuf::from(sub));
-            i += 1;
+        } else if b == b"--git-dir"
+            || b.starts_with(b"--git-dir=")
+            || b == b"--work-tree"
+            || b.starts_with(b"--work-tree=")
+        {
+            return None;
         } else if matches!(b, b"-c" | b"--namespace" | b"--config-env") {
             i += 2;
         } else {
@@ -2175,50 +2614,44 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
         }
     }
 
+    let (wt_dep, needs_untracked_dirs) = singleflight_worktree_mode(args);
     let mut discovered_wt: Option<PathBuf> = None;
-    let git_dir = if let Some(gd) = gd_override {
-        if gd.is_absolute() { gd } else { base.join(gd) }
-    } else {
-        let mut cur = base.clone();
-        let mut found = None;
-        loop {
-            let cand = cur.join(".git");
-            if let Ok(m) = fs::metadata(&cand) {
-                if m.is_dir() {
+    let mut cur = base.clone();
+    let mut found = None;
+    loop {
+        let cand = cur.join(".git");
+        if let Ok(m) = fs::metadata(&cand) {
+            if m.is_dir() {
+                discovered_wt = Some(cur.clone());
+                found = Some(cand);
+                break;
+            } else if m.is_file()
+                && let Ok(raw) = crate::sys::read_bounded_regular_file(&cand, 4096)
+                && let Some(rest) = raw.strip_prefix(b"gitdir: ")
+            {
+                let trimmed = rest.trim_ascii_end();
+                if let Ok(s) = std::str::from_utf8(trimmed) {
+                    let p = Path::new(s);
                     discovered_wt = Some(cur.clone());
-                    found = Some(cand);
+                    found = Some(if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cur.join(p)
+                    });
                     break;
-                } else if m.is_file()
-                    && let Ok(raw) = fs::read(&cand)
-                    && let Some(rest) = raw.strip_prefix(b"gitdir: ")
-                {
-                    let trimmed = rest.trim_ascii_end();
-                    if let Ok(s) = std::str::from_utf8(trimmed) {
-                        let p = Path::new(s);
-                        discovered_wt = Some(cur.clone());
-                        found = Some(if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            cur.join(p)
-                        });
-                        break;
-                    }
                 }
             }
-            if !cur.pop() {
-                break;
-            }
         }
-        let Some(gd) = found else {
-            return boot_session_nonce();
-        };
-        gd
-    };
+        if !cur.pop() {
+            break;
+        }
+    }
+    let git_dir = found?;
 
-    let mut acc = Vec::with_capacity(384);
+    let mut acc = Vec::with_capacity(512);
     acc.extend_from_slice(&boot_session_nonce().to_le_bytes());
     let canon_gd = fs::canonicalize(&git_dir).unwrap_or(git_dir);
-    let canon_common = fs::read(canon_gd.join("commondir"))
+    let canon_common = crate::sys::read_bounded_regular_file(&canon_gd.join("commondir"), 4096)
         .ok()
         .and_then(|raw| {
             let s = std::str::from_utf8(raw.trim_ascii_end()).ok()?;
@@ -2235,6 +2668,15 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
         })
         .unwrap_or_else(|| canon_gd.clone());
 
+    if let Ok(cfg_b) = crate::sys::read_bounded_regular_file(&canon_common.join("config"), 262_144)
+        && cfg_b
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"worktree"))
+        && cfg_b.windows(4).any(|w| w.eq_ignore_ascii_case(b"core"))
+    {
+        return None;
+    }
+
     acc.extend_from_slice(canon_gd.as_os_str().as_encoded_bytes());
     acc.push(0);
     acc.extend_from_slice(canon_common.as_os_str().as_encoded_bytes());
@@ -2244,23 +2686,21 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
         acc.extend_from_slice(&m.dev().to_le_bytes());
         acc.extend_from_slice(&m.ino().to_le_bytes());
     }
-    if let Ok(head_b) = fs::read(canon_gd.join("HEAD")) {
-        acc.extend_from_slice(&head_b);
-        if let Some(sym) = head_b.strip_prefix(b"ref:")
-            && let Ok(sym_s) = std::str::from_utf8(sym.trim_ascii())
-            && sym_s.starts_with("refs/")
-            && !sym_s.contains("..")
-        {
-            if let Ok(ref_b) = fs::read(canon_gd.join(sym_s)) {
-                acc.extend_from_slice(&ref_b);
-            } else if canon_common != canon_gd
-                && let Ok(ref_b) = fs::read(canon_common.join(sym_s))
-            {
-                acc.extend_from_slice(&ref_b);
-            }
+    hash_small_file_contents_into(&mut acc, &canon_gd.join("HEAD"), 512);
+    hash_file_meta_into(&mut acc, &canon_gd.join("logs/HEAD"));
+    let mut ref_budget = 256usize;
+    if !hash_loose_refs_bounded(&mut acc, &canon_common.join("refs"), &mut ref_budget) {
+        return None;
+    }
+    if canon_common != canon_gd {
+        hash_file_meta_into(&mut acc, &canon_common.join("logs/HEAD"));
+        if !hash_loose_refs_bounded(&mut acc, &canon_gd.join("refs"), &mut ref_budget) {
+            return None;
         }
     }
+
     let idx_path = env::var_os("GIT_INDEX_FILE")
+        .filter(|v| !v.is_empty())
         .map(|os| {
             let p = PathBuf::from(os);
             if p.is_absolute() { p } else { orig_cwd.join(p) }
@@ -2274,6 +2714,8 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
         "reftable/tables.list",
         "info/exclude",
         "info/attributes",
+        "info/grafts",
+        "shallow",
     ] {
         hash_file_meta_into(&mut acc, &canon_common.join(rel));
     }
@@ -2282,25 +2724,17 @@ fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
             hash_file_meta_into(&mut acc, &canon_gd.join(rel));
         }
     }
-    let eff_wt = wt_override
-        .map(|w| if w.is_absolute() { w } else { base.join(w) })
-        .or(discovered_wt);
-    if let Some(wt) = eff_wt {
-        hash_file_meta_into(&mut acc, &wt.join(".gitignore"));
-        hash_file_meta_into(&mut acc, &wt.join(".gitattributes"));
-    }
-    // Stamp up to 32 submodule HEAD + index checksums so superproject status/diff invalidates on submodule moves.
-    if let Ok(mrd) = fs::read_dir(canon_common.join("modules")) {
-        let mut subs: Vec<PathBuf> = mrd.flatten().take(32).map(|e| e.path()).collect();
-        subs.sort();
-        for sub in subs {
-            if let Ok(hb) = fs::read(sub.join("HEAD")) {
-                acc.extend_from_slice(&hb);
-            }
-            hash_index_tail_into(&mut acc, &sub.join("index"));
+    hash_small_file_contents_into(&mut acc, &canon_common.join("info/exclude"), 65_536);
+    if let Some(ref wt) = discovered_wt {
+        hash_small_file_contents_into(&mut acc, &wt.join(".gitignore"), 65_536);
+        hash_small_file_contents_into(&mut acc, &wt.join(".gitattributes"), 65_536);
+        if wt_dep && !stamp_worktree_via_dircache(&mut acc, &idx_path, wt, needs_untracked_dirs) {
+            return None;
         }
+    } else if wt_dep {
+        return None;
     }
-    fnv1a_128(&acc) as u64
+    Some(fnv1a_128(&acc) as u64)
 }
 
 fn is_singleflight_env_key(b: &[u8]) -> bool {
@@ -2445,10 +2879,18 @@ impl BoundedByteQueue {
             return false;
         };
         while !g.3 && g.1 > 0 && g.1 + chunk.len() > self.max_bytes {
-            g = match self.cv.wait(g) {
-                Ok(guard) => guard,
+            #[cfg(unix)]
+            if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+                return false;
+            }
+            g = match self.cv.wait_timeout(g, Duration::from_millis(50)) {
+                Ok((guard, _)) => guard,
                 Err(_) => return false,
             };
+        }
+        #[cfg(unix)]
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            return false;
         }
         if g.3 {
             return false;
@@ -2498,6 +2940,72 @@ impl BoundedByteQueue {
 /// byte-bounded writer (`<= 8.25 MiB`), so a paused leader consumer never holds `{key}.lock`
 /// while `git diff | head` still receives its first bytes immediately without orphaning `git`
 /// or starving waiting followers of `.flight`!
+#[cfg(unix)]
+fn drain_and_forward<R: Read + std::os::fd::AsRawFd>(
+    mut src: R,
+    q: &BoundedByteQueue,
+    cap: usize,
+    slot: &Mutex<Option<File>>,
+) -> (Vec<u8>, bool) {
+    let fd = src.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+    let mut saved = Vec::new();
+    let mut unshareable = false;
+    let mut chunk = [0u8; 32_768];
+    loop {
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            unshareable = true;
+            saved = Vec::new();
+            break;
+        }
+        let n = match src.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe {
+                    let _ = libc::poll(&mut pfd, 1, 50);
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                    && (pfd.revents & libc::POLLIN) == 0
+                {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
+        if !unshareable {
+            if saved.len() + n <= cap {
+                saved.extend_from_slice(&chunk[..n]);
+            } else {
+                unshareable = true;
+                saved = Vec::new();
+                drop(slot.lock().map(|mut s| s.take()));
+            }
+        }
+        if !q.is_reader_closed() && !q.push(chunk[..n].to_vec()) && unshareable {
+            break;
+        }
+        if q.is_reader_closed() && unshareable {
+            break;
+        }
+    }
+    q.finish_producer();
+    (saved, unshareable)
+}
+
+#[cfg(not(unix))]
 fn drain_and_forward(
     mut src: impl Read,
     q: &BoundedByteQueue,
@@ -2508,13 +3016,6 @@ fn drain_and_forward(
     let mut unshareable = false;
     let mut chunk = [0u8; 32_768];
     loop {
-        #[cfg(unix)]
-        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
-            unshareable = true;
-            saved = Vec::new();
-            drop(slot.lock().map(|mut s| s.take()));
-            break;
-        }
         let n = match src.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
@@ -2722,7 +3223,7 @@ fn execute_singleflight_leader(
             && !out_exceeded
             && !err_exceeded
             && out_b.len() + err_b.len() <= MAX_FLIGHT_BYTES
-            && quick_repo_state_stamp(args) == pre_stamp
+            && quick_repo_state_stamp(args) == Some(pre_stamp)
             && let Some(secret) = flight_secret(sf_dir)
         {
             let mut hdr = [0u8; 36];

@@ -2,6 +2,20 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## v0.1.3 (2026-12-29)
+
+Multi-model adversarial audit, 30-bit generation-number DAG engine, symmetric-diff / implicit-HEAD / tree-diff fast paths, and cross-OS supervision hardening release (`ZGITIDX1 v38`).
+
+### Engine Speedups & New Zero-Spawn / Parallel Fast Paths (`ZGITIDX1 v38`)
+
+- **Zero-byte-overhead 30-bit topological generation numbers (`ZGITIDX1 v38`):** Packs strict 30-bit generation numbers (`1..=GEN_MAX`) into the upper bits of the existing `16 B/commit` `graph` timestamp word, accelerating `git merge-base [--is-ancestor|--all]`, `git branch/tag --merged`, `git branch/tag --contains`, and `A...B` symmetric differences via $O(k \log k)$ 2-color priority-queue painting (`paint_symdiff_and_bases_gen`) even across clock-skewed histories, alongside hoisted per-`4 KiB`-block NH-SipHash verification, 8-commit `_mm_prefetch` lookahead, and adaptive contiguous builder chunks (`8..=128`).
+- **Symmetric-diff (`A...B`), `--left-right --count`, generalized `TREESAME` range paths, & parallel unindexed `-S`/`-G`:** Accelerates `git rev-list [--left-right] --count A...B` / `A..B`, `git log -S/-G A...B`, `git log` / `git rev-list --count A..B -- <path>` across both `p0` and `p1` `TREESAME` feature-branch merges (with exact boundary-merge and evil-merge safety), zero-sidecar non-linear `HEAD` walks (`Fast Path C`), rebased linked-worktree pending `HEAD` windows against any indexed ancestor, implicit-`HEAD` `git blame [-L ...] <file>` verified against stage-0 `.git/index` and working-tree SHA-1, in-process `git diff [--no-renames] --name-only|--name-status [-z] <A> <B>|<A>..<B>|<A>...<B>`, cached stock-`git` `.rodata` verification (`stock-git-bins`), and parallel chunked `stream_render` on `>= 1,500`-commit unindexable `-S`/`-G` walks.
+
+### Multi-Model Parity, Concurrency, & Cross-OS Safety Hardening
+
+- **5-model adversarial parity & ODB integrity fixes:** Preserves `--follow --diff-filter=A|D|R` commits across merge renames, handles literal `\E` in `-F` fixed-string `--grep`/`git grep`, preserves stderr warnings from nested subdirectory `.gitattributes` `[attr]` macros and `!` patterns on 0-hit fast exits, passes `zgit` meta-flags (`--verify`, `--doctor`, `--bench`, `--stats`, `--cache`) straight through to stock `git` when invoked via the `git` shim (`argv[0] = "git"`), verifies live ODB existence on 40-hex commit OIDs after `git prune` / `git gc --prune=now`, matches Git `commit-graph` precedence (`info/commit-graph` before `commit-graph-chain`), checks `MIDX` pack mapping on unique prefix lookups, bounds tag-peeling cycles and 32-bit `i686` checked offsets, and removes platform-specific `OsString` `unsafe` casts.
+- **Singleflight worktree stamping, signal responsiveness, & Windows Job Objects:** Stamps tracked `DIRC` v2/v3/v4 working-tree files, parent directories, and `.gitignore` / `info/exclude` contents on worktree-dependent singleflight commands (`status`, `ls-files`, unstaged `diff`), polls `SIGINT`/`SIGTERM` every `50 ms` on contended singleflight leaders with unified `1.5s` `SIGTERM -> SIGKILL` escalation, attaches Windows child `git` processes to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so entire child trees reap on supervisor exit, preserves live `batch_*.lock` files during `--cache --gc`, and expands `zgit --bench` to 8 workloads (`56/56` live parity checks across 54 automated test suites).
+
 ## v0.1.2 (2026-12-29)
 
 Multi-agent worktree scale, shift-left verification, cross-OS resilience, and differential parity release (`ZGITIDX1 v37`, `ZGITWLK5`).

@@ -29,7 +29,8 @@ use crate::{
 
 use super::{
     ReadonlySplit, default_paginate_on_tty, emit_accel_raw_or_fallback, explicit_paginate_on_tty,
-    resolve_p0_jump_revs, rev_may_name_a_file, verify_start_commit_regular_file,
+    resolve_p0_jump_revs, rev_may_name_a_file, verify_clean_worktree_matches_commit_file,
+    verify_start_commit_regular_file,
 };
 
 pub(super) fn try_accel_merge_base(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
@@ -991,6 +992,7 @@ pub(super) fn try_accel_diff_pickaxe(
             {
                 if let Some(mapped) = repo.open_any_valid_index(git_bin) {
                     if (mapped.repo_flags & index::REPO_FLAG_WARN_GITATTR) == 0
+                        && !repo.has_warn_worktree_gitattributes()
                         && !(repo.cfg.has_astextplain_textconv
                             && (mapped.repo_flags & index::REPO_FLAG_MAY_NEED_ASTEXTPLAIN) != 0)
                     {
@@ -998,7 +1000,12 @@ pub(super) fn try_accel_diff_pickaxe(
                             mapped
                                 .resolve_rev_cid(&repo, revs[0])
                                 .zip(mapped.resolve_rev_cid(&repo, revs[1]))
-                        } else if !is_diff_tree && let Some((lhs, rhs)) = revs[0].split_once("...")
+                        } else if !is_diff_tree
+                            && let Some((lhs, rhs)) = revs[0].split_once("...")
+                            && !(lhs.is_empty() && rhs.is_empty())
+                            && !lhs.ends_with('.')
+                            && !rhs.starts_with('.')
+                            && !rhs.contains("..")
                         {
                             let l_s = if lhs.is_empty() { "HEAD" } else { lhs };
                             let r_s = if rhs.is_empty() { "HEAD" } else { rhs };
@@ -1013,7 +1020,13 @@ pub(super) fn try_accel_diff_pickaxe(
                             } else {
                                 None
                             }
-                        } else if !is_diff_tree && let Some((lhs, rhs)) = revs[0].split_once("..") {
+                        } else if !is_diff_tree
+                            && let Some((lhs, rhs)) = revs[0].split_once("..")
+                            && !(lhs.is_empty() && rhs.is_empty())
+                            && !lhs.ends_with('.')
+                            && !rhs.starts_with('.')
+                            && !rhs.contains("..")
+                        {
                             let l_s = if lhs.is_empty() { "HEAD" } else { lhs };
                             let r_s = if rhs.is_empty() { "HEAD" } else { rhs };
                             mapped
@@ -1069,25 +1082,40 @@ pub(super) fn try_accel_blame(
     if sp.saw_dash_c {
         return None;
     }
-    let dd_pos = sp.rest.iter().position(|a| a.as_encoded_bytes() == b"--")?;
-    let post_dd = &sp.rest[dd_pos + 1..];
-    if post_dd.len() != 1 {
-        return None;
-    }
-    let file_arg = &post_dd[0];
+    let dd_opt = sp.rest.iter().position(|a| a.as_encoded_bytes() == b"--");
+    let (opt_end, file_arg, saw_dd) = match dd_opt {
+        Some(dd_pos) => {
+            let post_dd = &sp.rest[dd_pos + 1..];
+            if post_dd.len() != 1 {
+                return None;
+            }
+            (dd_pos, &post_dd[0], true)
+        }
+        None => {
+            if sp.rest.is_empty() {
+                return None;
+            }
+            let last_idx = sp.rest.len() - 1;
+            let last_b = sp.rest[last_idx].as_encoded_bytes();
+            if last_b.is_empty() || last_b.starts_with(b"-") || last_b.starts_with(b":") {
+                return None;
+            }
+            (last_idx, &sp.rest[last_idx], false)
+        }
+    };
     let mut rev_rel_idx: Option<usize> = None;
     let mut i = 0usize;
-    while i < dd_pos {
+    while i < opt_end {
         let b = sp.rest[i].as_encoded_bytes();
         if b == b"-L" {
-            if i + 1 >= dd_pos {
+            if i + 1 >= opt_end {
                 return None;
             }
             i += 2;
             continue;
         }
         if !b.starts_with(b"-") {
-            if rev_rel_idx.is_some() || b.windows(2).any(|w| w == b"..") {
+            if !saw_dd || rev_rel_idx.is_some() || b.windows(2).any(|w| w == b"..") {
                 return None;
             }
             rev_rel_idx = Some(i);
@@ -1131,8 +1159,6 @@ pub(super) fn try_accel_blame(
         }
         i += 1;
     }
-    let rel_idx = rev_rel_idx?;
-    let rev_str = std::str::from_utf8(sp.rest[rel_idx].as_encoded_bytes()).ok()?;
     let repo = RepoContext::resolve(
         git_bin,
         &sp.global_args,
@@ -1156,16 +1182,58 @@ pub(super) fn try_accel_blame(
         index::maybe_spawn_background_autowarm(git_bin, &repo);
         return None;
     };
-    let start_cid = mapped.resolve_rev_cid(&repo, rev_str)?;
+    let start_cid = match rev_rel_idx {
+        Some(rel_idx) => {
+            let rev_str = std::str::from_utf8(sp.rest[rel_idx].as_encoded_bytes()).ok()?;
+            let cid = mapped.resolve_rev_cid(&repo, rev_str)?;
+            if !verify_start_commit_regular_file(&repo, &mapped, cid, &exact[0].0) {
+                return None;
+            }
+            cid
+        }
+        None => {
+            let head_oid = repo.head_oid?;
+            let cid = mapped.lookup_oid(&head_oid)?;
+            let ref_check = if saw_dd {
+                None
+            } else {
+                Some(std::str::from_utf8(file_arg.as_encoded_bytes()).ok()?)
+            };
+            if !verify_clean_worktree_matches_commit_file(
+                &repo,
+                &mapped,
+                cid,
+                &exact[0].0,
+                ref_check,
+            ) {
+                return None;
+            }
+            cid
+        }
+    };
     let jumped_cid = mapped.jump_untouched_p0_chain(start_cid, None, &ps)?;
-    if jumped_cid == start_cid
-        || !verify_start_commit_regular_file(&repo, &mapped, start_cid, &exact[0].0)
-    {
+    if jumped_cid == start_cid {
         return None;
     }
-    let mut rewritten = raw_args.to_vec();
-    rewritten[sp.sub_idx + 1 + rel_idx] =
-        OsString::from(hex_oid(&mapped.oid_at(jumped_cid)).as_str());
+    let jumped_hex = OsString::from(hex_oid(&mapped.oid_at(jumped_cid)).as_str());
+    let rewritten = match rev_rel_idx {
+        Some(rel_idx) => {
+            let mut rw = raw_args.to_vec();
+            rw[sp.sub_idx + 1 + rel_idx] = jumped_hex;
+            rw
+        }
+        None => {
+            let mut rw = Vec::with_capacity(raw_args.len() + 2);
+            let insert_at = sp.sub_idx + 1 + opt_end;
+            rw.extend_from_slice(&raw_args[..insert_at]);
+            rw.push(jumped_hex);
+            if !saw_dd {
+                rw.push(OsString::from("--"));
+            }
+            rw.extend_from_slice(&raw_args[insert_at..]);
+            rw
+        }
+    };
     tools::set_recorded_route_kind(stats::ROUTE_ACCEL_LOG);
     report_executed_route("accelerated-log");
     Some(run_git_supervised_with_fallback(

@@ -26,8 +26,10 @@ pub(crate) use self::{
 pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
 pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
-pub const FORMAT_VERSION: u32 = 37;
+pub const FORMAT_VERSION: u32 = 38;
 pub(super) const HEADER_LEN: usize = 80;
+pub(super) const TS34_MASK: u64 = (1u64 << 34) - 1;
+pub(super) const GEN_MAX: u32 = (1u32 << 30) - 1;
 pub(super) const WORDS_BLOCK_SHIFT: usize = 9;
 /// `512` `u64` words (`4 KiB`, 1 OS page) per independently authenticated Bloom block.
 pub(super) const WORDS_BLOCK_U64: usize = 1 << WORDS_BLOCK_SHIFT;
@@ -71,11 +73,6 @@ pub(super) const fn weighted_cand_words(nw: usize, fl: u16) -> usize {
     } else {
         nw
     }
-}
-
-#[inline]
-pub(super) const fn align8(x: usize) -> usize {
-    x.saturating_add(7) & !7
 }
 
 #[inline]

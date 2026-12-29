@@ -29,7 +29,7 @@ use crate::{
 use super::{
     BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
     NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_COMPLETE_DAG,
-    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, WORDS_BLOCK_U64, align8,
+    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, WORDS_BLOCK_U64,
     cache::{
         enforce_cache_budget_throttled, sweep_stale_cache_temps, write_repo_meta_sidecar,
         write_worktree_walk_sidecar,
@@ -241,13 +241,16 @@ pub fn load_or_update_index(
         return None;
     }
 
-    // Compact `.zgidx` automatically after a repo history rewrite / large force-push orphans
-    // >25% AND >2,048 unreachable commits in a primary-worktree index.
+    // Compact `.zgidx` automatically after a repo history rewrite + GC prunes `prev.head_oid`
+    // and orphans >25% AND >2,048 unreachable commits in a primary-worktree index (never
+    // triggered on an orphan branch like `gh-pages` or tag checkout while `prev.head_oid` lives).
     if !linked_wt
         && !repo.git_dir.join("BISECT_START").exists()
         && let Some(ref prev) = existing
         && prev.num_commits > 4_096
         && walk_oids.len().saturating_add(2_048) < (prev.num_commits * 3) / 4
+        && !odb.is_in_commit_graph(&prev.head_oid)
+        && odb.read_object_header_info(&prev.head_oid).is_none()
     {
         existing = None;
         cg_unchanged_or_verified = false;
@@ -258,6 +261,10 @@ pub fn load_or_update_index(
     if !extra_tips.is_empty() {
         let mut seen_missing: HashSet<Oid20> = missing.iter().copied().collect();
         extra_tips.retain(|t| !seen_missing.contains(t));
+        let valid_prev_head = existing
+            .as_ref()
+            .map(|p| p.head_oid)
+            .filter(|o| odb.is_in_commit_graph(o) || odb.read_object_header_info(o).is_some());
         if !extra_tips.is_empty()
             && let Some(extra_oids) = walk_unindexed_ref_tips(
                 git_bin,
@@ -265,7 +272,7 @@ pub fn load_or_update_index(
                 &repo.work_base,
                 &extra_tips,
                 &head_oid,
-                existing.as_ref().map(|p| &p.head_oid),
+                valid_prev_head.as_ref(),
             )
         {
             for oid in extra_oids {
@@ -408,7 +415,7 @@ pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &Gi
                 return false;
             }
         }
-        return true;
+        return !prev_has_pruned_commit(prev, odb);
     }
     let mut uncovered = 0usize;
     for cid in 0..prev.num_commits {
@@ -428,7 +435,7 @@ pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &Gi
         let Some(meta) = odb.read_commit_meta_only(&oid) else {
             return false;
         };
-        if meta.commit_time != ots {
+        if meta.commit_time.min(super::TS34_MASK) != ots {
             return false;
         }
     }
@@ -640,26 +647,28 @@ pub(super) fn pending_head_tips_for_index(
     repo: &RepoContext,
     m: &MappedIndex,
     head: &Oid20,
-) -> Option<Vec<Oid20>> {
+) -> Option<(Vec<Oid20>, Oid20)> {
     if m.cg_fp != repo.cached_odb_meta_fp()? || m.shallow_fp != repo.cached_shallow_fp()? {
         return None;
     }
-    let old_head_cid = m.lookup_oid(&m.head_oid)?;
-    let (_, _, old_head_ts) = m.graph_at(old_head_cid);
+    if m.lookup_oid(head).is_some() {
+        return None;
+    }
     let odb = GitOdb::open_fast(&repo.common_git_dir)?;
     let max_pending = if odb.has_commit_graph() { 256 } else { 64 };
     let mut cur = *head;
     let mut chain = Vec::new();
     let mut prev_child_ts = u64::MAX;
     for _ in 0..max_pending {
-        if cur == m.head_oid {
-            return (!chain.is_empty() && prev_child_ts >= old_head_ts).then_some(chain);
+        if let Some(base_cid) = m.lookup_oid(&cur) {
+            let (_, _, base_ts) = m.graph_at(base_cid);
+            return (!chain.is_empty() && prev_child_ts >= base_ts).then_some((chain, cur));
         }
         let meta = odb.read_commit_meta_only(&cur)?;
         if meta.p1.is_some()
             || meta.extra_parents
+            || meta.commit_time > super::TS34_MASK
             || meta.commit_time > prev_child_ts
-            || meta.commit_time < old_head_ts
         {
             return None;
         }
@@ -667,20 +676,22 @@ pub(super) fn pending_head_tips_for_index(
         chain.push(cur);
         cur = meta.p0?;
     }
-    (cur == m.head_oid && !chain.is_empty() && prev_child_ts >= old_head_ts).then_some(chain)
+    let base_cid = m.lookup_oid(&cur)?;
+    let (_, _, base_ts) = m.graph_at(base_cid);
+    (!chain.is_empty() && prev_child_ts >= base_ts).then_some((chain, cur))
 }
 
 pub fn open_pending_head_window(
     repo: &RepoContext,
     head: &Oid20,
-) -> Option<(Vec<Oid20>, MappedIndex)> {
+) -> Option<(Vec<Oid20>, Oid20, MappedIndex)> {
     if repo.cfg.index_off || repo.cfg.passthrough_only {
         return None;
     }
     let cp = repo.cache_path()?;
     let m = MappedIndex::open(&cp)?;
-    let chain = pending_head_tips_for_index(repo, &m, head)?;
-    Some((chain, m))
+    let (chain, base_oid) = pending_head_tips_for_index(repo, &m, head)?;
+    Some((chain, base_oid, m))
 }
 
 fn try_linear_fast_forward(
@@ -984,16 +995,24 @@ fn stream_build_and_write_index(
         return StreamBuildOutcome::Failed;
     };
     let prev_len = prev.map_or(0, |p| p.num_commits);
-    let num_commits = prev_len + missing_walk_ordered.len();
+    let Some(num_commits) = prev_len.checked_add(missing_walk_ordered.len()) else {
+        return StreamBuildOutcome::Failed;
+    };
     if num_commits == 0 || num_commits >= NONE_CID as usize {
         return StreamBuildOutcome::Failed;
     }
 
     let oids_off = HEADER_LEN;
-    let meta_off = align8(oids_off + num_commits * 20);
-    let graph_off = align8(meta_off + num_commits * 8);
-    let walk_off = align8(graph_off + num_commits * 16);
-    let words_off = align8(walk_off + head_walk_oids.len() * 4);
+    let Some((meta_off, graph_off, walk_off, words_off, table_len)) = (|| {
+        let mo = super::checked_align8(oids_off.checked_add(num_commits.checked_mul(20)?)?)?;
+        let go = super::checked_align8(mo.checked_add(num_commits.checked_mul(8)?)?)?;
+        let wo = super::checked_align8(go.checked_add(num_commits.checked_mul(16)?)?)?;
+        let wdo = super::checked_align8(wo.checked_add(head_walk_oids.len().checked_mul(4)?)?)?;
+        let tlen = wdo.checked_sub(oids_off)?;
+        Some((mo, go, wo, wdo, tlen))
+    })() else {
+        return StreamBuildOutcome::Failed;
+    };
 
     let Ok((mut raw_f, tmp)) = open_private_temp(cache_path, "zgidx") else {
         return StreamBuildOutcome::Failed;
@@ -1070,6 +1089,8 @@ fn stream_build_and_write_index(
         let abort = AtomicBool::new(false);
         let missing_obj = AtomicBool::new(false);
         let mut write_failed = false;
+        let chunk_sz =
+            (missing_walk_ordered.len() / (want_workers * 4)).clamp(BUILD_BATCH_SIZE, 128);
 
         std::thread::scope(|s| {
             let (tx, rx) = sync_channel::<Vec<BuiltCommit>>(BUILD_CHANNEL_BATCHES);
@@ -1083,12 +1104,11 @@ fn stream_build_and_write_index(
                     .stack_size(2 * 1024 * 1024)
                     .spawn_scoped(s, move || {
                         while !abort_ref.load(AtomicOrdering::Relaxed) {
-                            let base =
-                                next_ref.fetch_add(BUILD_BATCH_SIZE, AtomicOrdering::Relaxed);
+                            let base = next_ref.fetch_add(chunk_sz, AtomicOrdering::Relaxed);
                             if base >= missing_walk_ordered.len() {
                                 break;
                             }
-                            let end = (base + BUILD_BATCH_SIZE).min(missing_walk_ordered.len());
+                            let end = (base + chunk_sz).min(missing_walk_ordered.len());
                             let mut batch = Vec::with_capacity(end - base);
                             let mut batch_words = 0usize;
                             let mut send_failed = false;
@@ -1248,7 +1268,7 @@ fn stream_build_and_write_index(
             head_walk_indices.push(bsearch_oid_table(&oids_bytes, num_commits, target)?);
         }
 
-        let mut tables = vec![0u8; words_off - oids_off];
+        let mut tables = vec![0u8; table_len];
         tables[..oids_bytes.len()].copy_from_slice(&oids_bytes);
         for (k, &m) in meta_words.iter().enumerate() {
             let s = (meta_off - oids_off) + k * 8;
@@ -1327,6 +1347,9 @@ fn stream_build_and_write_index(
             if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
                 complete_dag = false;
             }
+            if cts > super::TS34_MASK {
+                clock_skew = true;
+            }
             if !clock_skew {
                 let p0_skew = (p0_r & PARENT_UNINDEXED_BIT) != 0
                     || (p0_r != NONE_CID && ts_in_tables(p0_r as usize) > cts);
@@ -1357,6 +1380,75 @@ fn stream_build_and_write_index(
             repo_flags |= REPO_FLAG_COMPLETE_DAG;
         }
         drop(oids_bytes);
+
+        // Compute strict 30-bit topological generation numbers (`1..=GEN_MAX`; `0` if any
+        // ancestor has `PARENT_UNINDEXED_BIT`, cycle, or exceeds `GEN_MAX`) and pack into
+        // `((gen as u64) << 34) | (cts & TS34_MASK)` with zero extra disk bytes!
+        let mut gens = vec![0u32; num_commits];
+        let mut dfs_st = vec![0u8; num_commits];
+        let mut dfs_stack: Vec<(usize, bool)> = Vec::with_capacity(1024);
+        for root in 0..num_commits {
+            if dfs_st[root] != 0 {
+                continue;
+            }
+            dfs_stack.push((root, false));
+            while let Some((u, post)) = dfs_stack.pop() {
+                if !post {
+                    if dfs_st[u] != 0 {
+                        continue;
+                    }
+                    dfs_st[u] = 1;
+                    let s = g_base + u * 16;
+                    let p0_r = le_u32(&tables, s);
+                    let p1_r = le_u32(&tables, s + 4);
+                    if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
+                        gens[u] = 0;
+                        dfs_st[u] = 2;
+                        continue;
+                    }
+                    dfs_stack.push((u, true));
+                    for p in [p1_r, p0_r] {
+                        if p != NONE_CID {
+                            let pc = p as usize;
+                            if pc < num_commits && dfs_st[pc] == 0 {
+                                dfs_stack.push((pc, false));
+                            }
+                        }
+                    }
+                } else {
+                    let s = g_base + u * 16;
+                    let p0_r = le_u32(&tables, s);
+                    let p1_r = le_u32(&tables, s + 4);
+                    let mut max_pg = 0u32;
+                    let mut ok = true;
+                    for p in [p0_r, p1_r] {
+                        if p != NONE_CID {
+                            let pc = p as usize;
+                            if pc >= num_commits || dfs_st[pc] != 2 || gens[pc] == 0 {
+                                ok = false;
+                                break;
+                            }
+                            max_pg = max_pg.max(gens[pc]);
+                        }
+                    }
+                    gens[u] = if ok && max_pg < super::GEN_MAX {
+                        max_pg + 1
+                    } else {
+                        0
+                    };
+                    dfs_st[u] = 2;
+                }
+            }
+        }
+        drop(dfs_st);
+        drop(dfs_stack);
+        for (k, &g) in gens.iter().enumerate() {
+            let s = g_base + k * 16 + 8;
+            let cts = le_u64(&tables, s).min(super::TS34_MASK);
+            let packed = ((g as u64) << 34) | cts;
+            tables[s..s + 8].copy_from_slice(&packed.to_le_bytes());
+        }
+        drop(gens);
         let head_walk_len = head_walk_indices.len();
         let mut main_linear = head_walk_len > 0;
         for (k, &cid) in head_walk_indices.iter().enumerate() {

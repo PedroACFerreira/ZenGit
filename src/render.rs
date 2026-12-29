@@ -813,7 +813,9 @@ fn finish_remaining_nothread<W: Write>(
                             keep_child_stderr(&mut err_b, &mut err_tail, &ebuf[..n]);
                             progressed = true;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            progressed = true;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => {
                             se_opt = None;

@@ -4,7 +4,13 @@
 mod odb_fast;
 mod pruned;
 
-use std::{env, ffi::OsString, io::IsTerminal, path::Path, sync::OnceLock};
+use std::{
+    env,
+    ffi::OsString,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use crate::{
     cli,
@@ -126,7 +132,8 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
         b"log" => pruned::try_accel_log_line_range(git_bin, args, &sp)
             .or_else(|| odb_fast::try_accel_commit_show_or_log1(git_bin, &sp, true)),
         b"last-modified" => pruned::try_accel_last_modified(git_bin, args, &sp),
-        b"diff" => pruned::try_accel_diff_pickaxe(git_bin, args, &sp, false),
+        b"diff" => odb_fast::try_accel_diff_names(git_bin, &sp)
+            .or_else(|| pruned::try_accel_diff_pickaxe(git_bin, args, &sp, false)),
         b"diff-tree" => pruned::try_accel_diff_pickaxe(git_bin, args, &sp, true),
         b"grep" => {
             if let Some(code) = pruned::try_accel_git_grep(git_bin, args, &sp) {
@@ -241,6 +248,9 @@ pub(crate) fn rev_may_name_a_file(base: &Path, rev: &OsString) -> bool {
         .windows(2)
         .position(|w| w == b"^!" || w == b"^-")
         .unwrap_or(b.len());
+    // SAFETY: `b` comes from `rev.as_encoded_bytes()`; stripping leading ASCII `b"^"` and
+    // slicing before ASCII `b"^!"` / `b"^-" ` splits exclusively on single-byte ASCII boundaries
+    // (`0x00..=0x7f`), which preserves valid WTF-8 / OS-encoded byte sequences on all platforms.
     let name = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[..end]) };
     match base.join(name).symlink_metadata() {
         Ok(_) => true,
@@ -334,6 +344,140 @@ pub(super) fn verify_start_commit_regular_file(
         odb.lookup_tree_path_entry(&start_tree, &comps, false),
         Some(Some((mode, _))) if matches!(mode & 0o170000, 0o100000 | 0o120000)
     )
+}
+
+pub(super) fn attr_file_mentions_clean_conversion(p: &Path) -> bool {
+    let bytes = match crate::sys::read_bounded_regular_file(p, 2 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    body.split(|&b| b == b'\n').any(|raw| {
+        let t = raw.trim_ascii();
+        if t.is_empty() || t.starts_with(b"#") {
+            return false;
+        }
+        if t.starts_with(b"[attr]") {
+            return true;
+        }
+        t.split(u8::is_ascii_whitespace)
+            .skip(1)
+            .filter(|s| !s.is_empty())
+            .any(|tok| {
+                let core = tok
+                    .strip_prefix(b"-")
+                    .or_else(|| tok.strip_prefix(b"!"))
+                    .unwrap_or(tok);
+                let name = core.split(|&c| c == b'=').next().unwrap_or(b"");
+                matches!(
+                    name,
+                    b"filter" | b"ident" | b"working-tree-encoding" | b"crlf" | b"eol"
+                ) || (name == b"text" && tok != b"text=auto" && tok != b"-text")
+            })
+    })
+}
+
+fn verify_clean_worktree_matches_commit_file(
+    repo: &RepoContext,
+    mapped: &MappedIndex,
+    start_cid: usize,
+    exact_path: &[u8],
+    check_no_ref_collision: Option<&str>,
+) -> bool {
+    if repo.cfg.is_bare
+        || repo.cfg.has_textconv_driver
+        || env::var_os("GIT_ATTR_SOURCE").is_some()
+        || repo.has_warn_worktree_gitattributes()
+        || repo.has_live_astextplain_attr()
+    {
+        return false;
+    }
+    let Some(ref wt_root) = repo.worktree_root else {
+        return false;
+    };
+    let Some(odb) = odb::GitOdb::open_fast(&repo.common_git_dir) else {
+        return false;
+    };
+    if let Some(cand_ref) = check_no_ref_collision
+        && (mapped.resolve_rev_cid(repo, cand_ref).is_some()
+            || repo.resolve_rev_to_oid(&odb, cand_ref).is_some())
+    {
+        return false;
+    }
+    let Some(start_tree) = odb.read_tree_oid_fast(&mapped.oid_at(start_cid)) else {
+        return false;
+    };
+    let comps: Vec<&[u8]> = exact_path
+        .split(|&c| c == b'/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(Some((mode, head_blob_oid))) = odb.lookup_tree_path_entry(&start_tree, &comps, false)
+    else {
+        return false;
+    };
+    if (mode & 0o170000) != 0o100000 {
+        return false;
+    }
+    if repo.dircache_stage0_oid_for_path(exact_path) != Some(head_blob_oid) {
+        return false;
+    }
+    let Some(rel_path) = crate::sys::path_from_os_bytes(exact_path) else {
+        return false;
+    };
+    let wt_file = wt_root.join(rel_path);
+    if !wt_file
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024)
+    {
+        return false;
+    }
+    let Ok(wt_bytes) = crate::sys::read_bounded_regular_file(&wt_file, 8 * 1024 * 1024) else {
+        return false;
+    };
+    if wt_bytes.contains(&b'\r') {
+        return false;
+    }
+    if attr_file_mentions_clean_conversion(&repo.common_git_dir.join("info/attributes"))
+        || attr_file_mentions_clean_conversion(&repo.git_dir.join("info/attributes"))
+        || attr_file_mentions_clean_conversion(&wt_root.join(".gitattributes"))
+    {
+        return false;
+    }
+    if comps.len() > 1 {
+        let mut cur_dir = wt_root.clone();
+        for dir_comp in &comps[..comps.len() - 1] {
+            let Some(dp) = crate::sys::path_from_os_bytes(dir_comp) else {
+                return false;
+            };
+            cur_dir.push(dp);
+            if attr_file_mentions_clean_conversion(&cur_dir.join(".gitattributes")) {
+                return false;
+            }
+        }
+    }
+    if let Some(ref af) = repo.cfg.attributes_file {
+        let resolved = if af.is_absolute() {
+            af.clone()
+        } else {
+            repo.work_base.join(af)
+        };
+        if attr_file_mentions_clean_conversion(&resolved) {
+            return false;
+        }
+    } else {
+        let user_cfg = env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| crate::sys::user_home_dir().map(|d| d.join(".config")));
+        if let Some(uc) = user_cfg
+            && attr_file_mentions_clean_conversion(&uc.join("git/attributes"))
+        {
+            return false;
+        }
+    }
+    odb::hash_blob_oid(&wt_bytes) == head_blob_oid
 }
 
 fn is_small_header_only_log(rest: &[OsString]) -> bool {

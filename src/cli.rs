@@ -1415,7 +1415,7 @@ pub struct MetaTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistorySubcmd {
     Log,
-    RevList { count_only: bool },
+    RevList { count_only: bool, left_right: bool },
     Shortlog,
 }
 
@@ -1505,7 +1505,21 @@ impl LogPlan {
     pub fn is_rev_list_count(&self) -> bool {
         matches!(
             self.subcmd_kind,
-            HistorySubcmd::RevList { count_only: true }
+            HistorySubcmd::RevList {
+                count_only: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    pub fn is_rev_list_left_right(&self) -> bool {
+        matches!(
+            self.subcmd_kind,
+            HistorySubcmd::RevList {
+                left_right: true,
+                ..
+            }
         )
     }
 
@@ -1579,29 +1593,29 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
                 MetaCmd::Invalid("usage: zgit --zgit-help")
             });
         }
-        b"--doctor" => {
+        b"--doctor" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(if argv.len() == 1 {
                 MetaCmd::Doctor(Box::default())
             } else {
                 MetaCmd::Invalid("usage: zgit [-C <repo>] --doctor")
             });
         }
-        b"--rebuild-index" => {
+        b"--rebuild-index" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(if argv.len() == 1 {
                 MetaCmd::RebuildIndex(Box::default())
             } else {
                 MetaCmd::Invalid("usage: zgit [-C <repo>] --rebuild-index")
             });
         }
-        b"--bench" => {
+        b"--bench" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(parse_bench_meta(MetaTarget::default(), &argv[1..]));
         }
-        b"--verify" => {
+        b"--verify" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(MetaCmd::Verify {
                 git_args: argv[1..].to_vec(),
             });
         }
-        b"--audit-agents" => {
+        b"--audit-agents" if invoked_as_zgit => {
             let fix = argv
                 .get(1)
                 .is_some_and(|a| a.as_encoded_bytes() == b"--fix");
@@ -1611,7 +1625,7 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
                 MetaCmd::Invalid("usage: zgit --audit-agents [--fix]")
             });
         }
-        b"--stats" => {
+        b"--stats" if invoked_as_zgit => {
             use crate::stats::StatsAction;
             let act = match argv.get(1).map(|a| a.as_encoded_bytes()) {
                 None if argv.len() == 1 => Some(StatsAction::Show { json: false }),
@@ -1628,7 +1642,7 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
                 ),
             });
         }
-        b"--cache" => {
+        b"--cache" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(parse_cache_meta(&argv[1..]));
         }
         b"--help" | b"-h" if invoked_as_zgit && argv.len() == 1 => {
@@ -1775,7 +1789,10 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
         }
         b"rev-list" if !cli_cfg.passthrough_only => {
             match parse_history_subcommand(
-                HistorySubcmd::RevList { count_only: false },
+                HistorySubcmd::RevList {
+                    count_only: false,
+                    left_right: false,
+                },
                 global_args,
                 cwd_override,
                 git_dir_override,
@@ -2763,6 +2780,7 @@ fn parse_history_subcommand(
     let mut positional_revs = Vec::new();
     let mut has_rev_generator = false;
     let mut rev_list_count = false;
+    let mut rev_list_left_right = false;
     let mut s_needle: Option<Vec<u8>> = None;
     let mut g_needle: Option<Vec<u8>> = None;
     let mut pickaxe_regex = false;
@@ -2876,6 +2894,7 @@ fn parse_history_subcommand(
             && matches!(
                 b,
                 b"--count"
+                    | b"--left-right"
                     | b"--header"
                     | b"--timestamp"
                     | b"--commit-header"
@@ -2883,6 +2902,7 @@ fn parse_history_subcommand(
             )
         {
             rev_list_count |= b == b"--count";
+            rev_list_left_right |= b == b"--left-right";
             out.push(Route::Render, arg);
             i += 1;
             continue;
@@ -3215,11 +3235,14 @@ fn parse_history_subcommand(
     }
 
     if is_rev_list {
-        if positional_revs.is_empty() && !has_rev_generator {
+        if (positional_revs.is_empty() && !has_rev_generator)
+            || (rev_list_left_right && !rev_list_count)
+        {
             return None;
         }
         subcmd_kind = HistorySubcmd::RevList {
             count_only: rev_list_count,
+            left_right: rev_list_left_right,
         };
     } else if is_shortlog
         && positional_revs.is_empty()

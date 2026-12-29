@@ -767,12 +767,16 @@ impl GitOdb {
 
         for obj_dir in &object_dirs {
             if need_commit_graphs {
-                let chain_file = obj_dir.join("info/commit-graphs/commit-graph-chain");
+                // Match stock Git (`commit-graph.c`) precedence (`info/commit-graph` over
+                // `info/commit-graphs/commit-graph-chain`), and fail closed (`?`) if an existing
+                // commit-graph is corrupt so `zgit` never builds or trusts an index over a poisoned
+                // graph (falling back cleanly to stock `git` until deleted or repaired).
                 let cg_single = obj_dir.join("info/commit-graph");
-                if chain_file.is_file() {
-                    commit_graphs.push(CommitGraph::open_chain(obj_dir, verify_sha1)?);
-                } else if cg_single.is_file() {
+                let chain_file = obj_dir.join("info/commit-graphs/commit-graph-chain");
+                if cg_single.is_file() {
                     commit_graphs.push(CommitGraph::open_single(&cg_single, verify_sha1)?);
+                } else if chain_file.is_file() {
+                    commit_graphs.push(CommitGraph::open_chain(obj_dir, verify_sha1)?);
                 }
             }
             let pack_dir = obj_dir.join("pack");
@@ -1179,7 +1183,7 @@ impl GitOdb {
                 ObjKind::Commit => return Some(parse_commit_header(&buf)?.tree),
                 ObjKind::Tree => return Some(cur),
                 ObjKind::Tag => {
-                    if tag_hops >= 8 {
+                    if tag_hops >= 64 {
                         return None;
                     }
                     tag_hops += 1;
@@ -1194,10 +1198,11 @@ impl GitOdb {
         }
     }
 
-    /// Peels annotated tag objects (packed or loose) up to depth 8.
+    /// Peels annotated tag objects (packed or loose) with a 64-hop exact cycle guard.
     pub fn peel_any_tag(&self, start_oid: &Oid20) -> Option<Oid20> {
         let mut cur = *start_oid;
-        for _ in 0..8 {
+        let mut seen: Vec<Oid20> = Vec::with_capacity(8);
+        for _ in 0..64usize {
             for cg in &self.commit_graphs {
                 if cg.lookup_full(&cur).is_some() {
                     return Some(cur);
@@ -1207,6 +1212,10 @@ impl GitOdb {
             if kind != ObjKind::Tag {
                 return Some(cur);
             }
+            if seen.contains(&cur) {
+                return None;
+            }
+            seen.push(cur);
             let rest = buf.strip_prefix(b"object ")?;
             if rest.len() < 41 || rest[40] != b'\n' {
                 return None;
@@ -1252,48 +1261,65 @@ impl GitOdb {
             Ok(())
         };
 
-        let scan_v2_table =
-            |idx: &[u8], oidf_off: usize, oidl_off: usize, total: usize| -> Result<(), ()> {
-                let b_lo = if bucket == 0 {
-                    0usize
-                } else {
-                    let s = oidf_off + (bucket - 1) * 4;
-                    u32::from_be_bytes(idx.get(s..s + 4).ok_or(())?.try_into().map_err(|_| ())?)
-                        as usize
-                };
-                let s_hi = oidf_off + bucket * 4;
-                let b_hi = u32::from_be_bytes(
-                    idx.get(s_hi..s_hi + 4)
-                        .ok_or(())?
-                        .try_into()
-                        .map_err(|_| ())?,
-                ) as usize;
-                if b_hi > total || b_lo > b_hi {
-                    return Err(());
-                }
-                let (mut l, mut r) = (b_lo, b_hi);
-                while l < r {
-                    let m = l + (r - l) / 2;
-                    let off = oidl_off + m * 20;
-                    if idx[off..off + 20] < lo_oid[..] {
-                        l = m + 1;
-                    } else {
-                        r = m;
-                    }
-                }
-                for k in l..b_hi {
-                    let off = oidl_off + k * 20;
-                    let cand: Oid20 = idx[off..off + 20].try_into().unwrap();
-                    if cand > hi_oid {
-                        break;
-                    }
-                    record(cand)?;
-                }
-                Ok(())
+        let scan_v2_table = |idx: &[u8],
+                             oidf_off: usize,
+                             oidl_off: usize,
+                             total: usize,
+                             midx_ref: Option<&MultiPackIdx>|
+         -> Result<(), ()> {
+            let b_lo = if bucket == 0 {
+                0usize
+            } else {
+                let s = oidf_off + (bucket - 1) * 4;
+                u32::from_be_bytes(idx.get(s..s + 4).ok_or(())?.try_into().map_err(|_| ())?)
+                    as usize
             };
+            let s_hi = oidf_off + bucket * 4;
+            let b_hi = u32::from_be_bytes(
+                idx.get(s_hi..s_hi + 4)
+                    .ok_or(())?
+                    .try_into()
+                    .map_err(|_| ())?,
+            ) as usize;
+            if b_hi > total || b_lo > b_hi {
+                return Err(());
+            }
+            let (mut l, mut r) = (b_lo, b_hi);
+            while l < r {
+                let m = l + (r - l) / 2;
+                let off = oidl_off + m * 20;
+                if idx[off..off + 20] < lo_oid[..] {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            for k in l..b_hi {
+                let off = oidl_off + k * 20;
+                let cand: Oid20 = idx[off..off + 20].try_into().unwrap();
+                if cand > hi_oid {
+                    break;
+                }
+                if let Some(m) = midx_ref {
+                    let ooff = m.ooff_off + k * 8;
+                    let midx_pid = u32::from_be_bytes(
+                        m.mmap
+                            .get(ooff..ooff + 4)
+                            .ok_or(())?
+                            .try_into()
+                            .map_err(|_| ())?,
+                    ) as usize;
+                    if !m.pack_map.get(midx_pid).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                }
+                record(cand)?;
+            }
+            Ok(())
+        };
 
         for m in &self.midxes {
-            scan_v2_table(&m.mmap, m.oidf_off, m.oidl_off, m.num_objects)?;
+            scan_v2_table(&m.mmap, m.oidf_off, m.oidl_off, m.num_objects, Some(m))?;
             if hex_prefix.len() == 40 && found.get().is_some() {
                 return Ok(found.get());
             }
@@ -1339,7 +1365,7 @@ impl GitOdb {
                     record(cand)?;
                 }
             } else {
-                scan_v2_table(idx, 8, 1032, n)?;
+                scan_v2_table(idx, 8, 1032, n, None)?;
             }
             if hex_prefix.len() == 40 && found.get().is_some() {
                 return Ok(found.get());
@@ -1757,6 +1783,7 @@ impl GitOdb {
                             return None;
                         }
                         let before_in = tc.decomp.total_in();
+                        let before_out = tc.decomp.total_out();
                         let st = if let Some((_, exp_len, ref mut bvec)) = body {
                             bvec.reserve(4096.min(exp_len.saturating_sub(bvec.len()) + 16));
                             tc.decomp
@@ -1831,9 +1858,76 @@ impl GitOdb {
                                 reached_end = true;
                             }
                             flate2::Status::Ok | flate2::Status::BufError => {
-                                if consumed == 0 {
+                                if consumed == 0 && tc.decomp.total_out() == before_out {
                                     break;
                                 }
+                            }
+                        }
+                    }
+                }
+                while !reached_end {
+                    let before_out = tc.decomp.total_out();
+                    let st = if let Some((_, exp_len, ref mut bvec)) = body {
+                        bvec.reserve(4096.min(exp_len.saturating_sub(bvec.len()) + 16));
+                        tc.decomp
+                            .decompress_vec(&[], bvec, flate2::FlushDecompress::Finish)
+                            .ok()?
+                    } else {
+                        raw_hdr.reserve(128);
+                        tc.decomp
+                            .decompress_vec(&[], &mut raw_hdr, flate2::FlushDecompress::Finish)
+                            .ok()?
+                    };
+                    if body.is_none()
+                        && let Some(nul) = raw_hdr.iter().position(|&b| b == 0)
+                    {
+                        if nul >= 32 {
+                            return None;
+                        }
+                        let hdr = &raw_hdr[..nul];
+                        let sp = hdr.iter().position(|&b| b == b' ')?;
+                        let sz_b = &hdr[sp + 1..];
+                        if sz_b.is_empty()
+                            || (sz_b.len() > 1 && sz_b[0] == b'0')
+                            || !sz_b.iter().all(u8::is_ascii_digit)
+                        {
+                            return None;
+                        }
+                        let kind = match &hdr[..sp] {
+                            b"commit" => ObjKind::Commit,
+                            b"tree" => ObjKind::Tree,
+                            b"blob" => ObjKind::Blob,
+                            b"tag" => ObjKind::Tag,
+                            _ => return None,
+                        };
+                        let expected: u64 = std::str::from_utf8(sz_b).ok()?.parse().ok()?;
+                        let lim = if kind == ObjKind::Blob {
+                            max_blob_bytes.min(MAX_OBJECT_BYTES) as u64
+                        } else {
+                            MAX_OBJECT_BYTES as u64
+                        };
+                        if expected > lim {
+                            return Some(Err(()));
+                        }
+                        let exp_usize = expected as usize;
+                        let tail = &raw_hdr[nul + 1..];
+                        if tail.len() > exp_usize {
+                            return None;
+                        }
+                        let mut bvec = Vec::with_capacity(exp_usize.min(65_536));
+                        bvec.extend_from_slice(tail);
+                        body = Some((kind, exp_usize, bvec));
+                    }
+                    if let Some((_, exp_len, ref bvec)) = body
+                        && bvec.len() > exp_len
+                    {
+                        return None;
+                    }
+                    match st {
+                        flate2::Status::StreamEnd => reached_end = true,
+                        flate2::Status::Ok | flate2::Status::BufError => {
+                            if tc.decomp.total_out() == before_out {
+                                break;
                             }
                         }
                     }
@@ -2349,7 +2443,7 @@ fn parse_chunk_table(
     }
     let mut out = Vec::with_capacity(num_chunks);
     for i in 0..num_chunks {
-        if raw[i].1 > raw[i + 1].1 {
+        if raw[i].1 < end_table || raw[i].1 > raw[i + 1].1 {
             return None;
         }
         out.push((raw[i].0, raw[i].1, raw[i + 1].1));
@@ -2517,7 +2611,7 @@ type MidxLayout = (
 fn validate_midx_bytes(mmap: &[u8], verify_sha1: bool, allow_base: bool) -> Option<MidxLayout> {
     if mmap.len() < 32
         || &mmap[0..4] != b"MIDX"
-        || !matches!(mmap[4], 1 | 2)
+        || !(mmap[4] == 1 || mmap[4] == 2)
         || mmap[5] != 1
         || (!allow_base && mmap[7] != 0)
     {
@@ -2721,9 +2815,13 @@ fn compute_odb_meta_fingerprint_inner(
         saw_any = true;
     }
     for obj_dir in object_dirs {
-        let chain_p = obj_dir.join("info/commit-graphs/commit-graph-chain");
         let cg_p = obj_dir.join("info/commit-graph");
-        if chain_p.is_file() {
+        let chain_p = obj_dir.join("info/commit-graphs/commit-graph-chain");
+        if cg_p.is_file() {
+            let w = probe_header_and_tail(&cg_p, b"CGPH", false, false)?;
+            h = h.rotate_left(7) ^ w ^ 0x9e37_79b9;
+            saw_any = true;
+        } else if chain_p.is_file() {
             let txt = fs::read_to_string(&chain_p).ok()?;
             let mut n = 0usize;
             for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -2739,10 +2837,6 @@ fn compute_odb_meta_fingerprint_inner(
             if n == 0 {
                 return None;
             }
-        } else if cg_p.is_file() {
-            let w = probe_header_and_tail(&cg_p, b"CGPH", false, false)?;
-            h = h.rotate_left(7) ^ w ^ 0x9e37_79b9;
-            saw_any = true;
         }
         let midx_p = obj_dir.join("pack/multi-pack-index");
         if midx_p.is_file() {
@@ -2785,6 +2879,12 @@ fn compute_odb_meta_fingerprint_inner(
 fn chunk_range(chunks: &[(u32, usize, usize)], tag: &[u8; 4]) -> Option<(usize, usize)> {
     let id = u32::from_be_bytes(*tag);
     chunks.iter().find(|c| c.0 == id).map(|&(_, s, e)| (s, e))
+}
+
+#[inline]
+pub fn hash_blob_oid(data: &[u8]) -> Oid20 {
+    let hdr = format!("blob {}\0", data.len());
+    sha1_digest_2(hdr.as_bytes(), data)
 }
 
 #[inline]
@@ -3034,7 +3134,7 @@ impl MultiPackIdx {
                 .map_err(|_| ())?;
         if mmap.len() >= 64
             && &mmap[0..4] == b"MIDX"
-            && matches!(mmap[4], 1 | 2)
+            && (mmap[4] == 1 || mmap[4] == 2)
             && mmap[5] == 1
             && mmap[7] != 0
             && pack_dir.join("multi-pack-index.d").is_dir()
@@ -3058,7 +3158,12 @@ impl MultiPackIdx {
                 covered.truncate(orig_len);
                 return Err(());
             };
-            if name_s.contains('/') || name_s.contains('\\') || name_s.contains("..") {
+            if name_s.contains('/')
+                || name_s.contains('\\')
+                || name_s.contains("..")
+                || name_s.contains(':')
+                || name_s.contains('\0')
+            {
                 packs.truncate(orig_len);
                 covered.truncate(orig_len);
                 return Err(());
@@ -3179,7 +3284,7 @@ impl PackEntry {
                     return None;
                 }
                 let ver = u32::from_be_bytes([mm[4], mm[5], mm[6], mm[7]]);
-                if !matches!(ver, 2 | 3) {
+                if !(ver == 2 || ver == 3) {
                     return None;
                 }
                 let pack_trailer = &mm[mm.len() - 20..];
@@ -3285,6 +3390,7 @@ fn inflate_exact(odb_id: u64, input: &[u8], expected_size: usize) -> Option<Vec<
                 out.reserve(expected_size.saturating_sub(out.len()).max(4096));
             }
             let before = tc.decomp.total_in();
+            let before_out = tc.decomp.total_out();
             let status = tc
                 .decomp
                 .decompress_vec(&input[cur..], &mut out, flate2::FlushDecompress::None)
@@ -3294,7 +3400,10 @@ fn inflate_exact(odb_id: u64, input: &[u8], expected_size: usize) -> Option<Vec<
             match status {
                 flate2::Status::StreamEnd => return (out.len() == expected_size).then_some(out),
                 flate2::Status::Ok | flate2::Status::BufError => {
-                    if consumed == 0 || cur >= input.len() || out.len() > expected_size {
+                    if (consumed == 0 && tc.decomp.total_out() == before_out)
+                        || cur >= input.len()
+                        || out.len() > expected_size
+                    {
                         return None;
                     }
                 }

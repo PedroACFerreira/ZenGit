@@ -425,10 +425,15 @@ impl MappedIndex {
 
     pub fn has_current_walk(&self, repo: &RepoContext, head_oid: &Oid20) -> bool {
         if self.head_oid == *head_oid && self.head_walk_len > 0 {
-            true
-        } else {
-            self.read_worktree_walk(repo, head_oid).is_some()
+            return true;
         }
+        if let Some(hcid) = self.lookup_oid(head_oid)
+            && (self.repo_flags & super::REPO_FLAG_CLOCK_SKEW) == 0
+            && self.graph_gen_at(hcid).3 > 0
+        {
+            return true;
+        }
+        self.read_worktree_walk(repo, head_oid).is_some()
     }
 
     pub fn total_words(&self) -> usize {
@@ -569,11 +574,11 @@ impl MappedIndex {
                     }
                     return Some(prefix_cids);
                 }
-                return None;
+                break;
             }
             let (p0, p1, ts) = self.graph_at(cur_cid);
             if p1 != NONE_CID || (p0 & PARENT_UNINDEXED_BIT) != 0 {
-                return None;
+                break;
             }
             prefix_cids.push(cur_cid);
             min_prefix_ts = min_prefix_ts.min(ts);
@@ -585,6 +590,45 @@ impl MappedIndex {
                 return None;
             }
             cur_cid = next_cid;
+        }
+        // Fast Path C: Non-linear indexed `HEAD` (e.g. `git bisect` detach or merge tip on a
+        // merge-containing `main` without clock skew). `(ts DESC, seq ASC)` matches Git's
+        // `commit_list_insert_by_date` with zero `.zgwalk` sidecars or `git log` spawns!
+        if (self.repo_flags & super::REPO_FLAG_CLOCK_SKEW) == 0 {
+            let mut seen = vec![0u64; self.num_commits.div_ceil(64)];
+            let mut pq: std::collections::BinaryHeap<(u64, std::cmp::Reverse<u64>, usize)> =
+                std::collections::BinaryHeap::new();
+            let mut seq = 0u64;
+            seen[head_cid >> 6] |= 1u64 << (head_cid & 63);
+            let (_, _, head_ts) = self.graph_at(head_cid);
+            pq.push((head_ts, std::cmp::Reverse(seq), head_cid));
+            let mut out = Vec::with_capacity(self.head_walk_len.min(self.num_commits));
+            while let Some((_, _, cid)) = pq.pop() {
+                out.push(cid);
+                let (p0, p1, _) = self.graph_at(cid);
+                if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 {
+                    return None;
+                }
+                for p in [p0, p1] {
+                    if p != NONE_CID {
+                        let pc = p as usize;
+                        if pc >= self.num_commits {
+                            return None;
+                        }
+                        let w = pc >> 6;
+                        let m = 1u64 << (pc & 63);
+                        if (seen[w] & m) == 0 {
+                            seen[w] |= m;
+                            seq += 1;
+                            let (_, _, pts) = self.graph_at(pc);
+                            pq.push((pts, std::cmp::Reverse(seq), pc));
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return Some(out);
+            }
         }
         None
     }
@@ -691,12 +735,12 @@ impl MappedIndex {
 
     #[inline]
     pub fn oid_at(&self, idx: usize) -> Oid20 {
-        if !self.ensure_core_verified() {
+        if idx >= self.num_commits || !self.ensure_core_verified() {
             return ZERO_OID;
         }
         self.mmap[self.oids_off + idx * 20..self.oids_off + idx * 20 + 20]
             .try_into()
-            .unwrap()
+            .unwrap_or(ZERO_OID)
     }
 
     #[inline]
@@ -711,7 +755,7 @@ impl MappedIndex {
 
     #[inline]
     pub(super) fn meta_at(&self, idx: usize) -> (usize, usize, u16) {
-        if !self.ensure_core_verified() {
+        if idx >= self.num_commits || !self.ensure_core_verified() {
             return (0, 0, COMMIT_FLAG_SATURATED);
         }
         let s = self.meta_off + idx * 8;
@@ -725,11 +769,12 @@ impl MappedIndex {
     }
 
     #[inline]
-    pub(super) fn graph_at(&self, idx: usize) -> (u32, u32, u64) {
-        if !self.ensure_core_verified() {
+    pub(super) fn graph_gen_at(&self, idx: usize) -> (u32, u32, u64, u32) {
+        if idx >= self.num_commits || !self.ensure_core_verified() {
             return (
                 PARENT_UNINDEXED_BIT | NONE_CID,
                 PARENT_UNINDEXED_BIT | NONE_CID,
+                0,
                 0,
             );
         }
@@ -739,9 +784,22 @@ impl MappedIndex {
                 PARENT_UNINDEXED_BIT | NONE_CID,
                 PARENT_UNINDEXED_BIT | NONE_CID,
                 0,
+                0,
             );
         };
-        (le_u32(bytes, 0), le_u32(bytes, 4), le_u64(bytes, 8))
+        let raw_ts_gen = le_u64(bytes, 8);
+        (
+            le_u32(bytes, 0),
+            le_u32(bytes, 4),
+            raw_ts_gen & super::TS34_MASK,
+            (raw_ts_gen >> 34) as u32,
+        )
+    }
+
+    #[inline]
+    pub(super) fn graph_at(&self, idx: usize) -> (u32, u32, u64) {
+        let (p0, p1, ts, _) = self.graph_gen_at(idx);
+        (p0, p1, ts)
     }
 
     #[inline]
@@ -793,11 +851,26 @@ impl MappedIndex {
             return true;
         };
         let nw = n_words as u64;
+        let single_blk = (w_off >> super::WORDS_BLOCK_SHIFT)
+            == ((w_off + n_words - 1) >> super::WORDS_BLOCK_SHIFT);
+        if single_blk && !self.ensure_word_verified(w_off) {
+            return true;
+        }
+        let last_blk = std::cell::Cell::new(if single_blk {
+            w_off >> super::WORDS_BLOCK_SHIFT
+        } else {
+            usize::MAX
+        });
         let has_all4 = |qgs: &[QueryGram; 4]| -> bool {
             qgs.iter().all(|qg| {
                 let idx = ((qg.h32 * nw) >> 32) as usize;
-                if !self.ensure_word_verified(w_off + idx) {
-                    return true;
+                let w_abs = w_off + idx;
+                let blk = w_abs >> super::WORDS_BLOCK_SHIFT;
+                if blk != last_blk.get() {
+                    if !self.ensure_word_verified(w_abs) {
+                        return true;
+                    }
+                    last_blk.set(blk);
                 }
                 (u64::from_le(slice[idx]) & qg.mask) == qg.mask
             })
@@ -827,11 +900,34 @@ impl MappedIndex {
             return true;
         };
         let nw = n_words as u64;
+        let single_blk = (w_off >> super::WORDS_BLOCK_SHIFT)
+            == ((w_off + n_words - 1) >> super::WORDS_BLOCK_SHIFT);
+        if single_blk {
+            if !self.ensure_word_verified(w_off) {
+                return true;
+            }
+            'fast_branch: for br in branches {
+                for qg in br {
+                    let idx = ((qg.h32 * nw) >> 32) as usize;
+                    if (u64::from_le(slice[idx]) & qg.mask) != qg.mask {
+                        continue 'fast_branch;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+        let mut last_blk = usize::MAX;
         'branch: for br in branches {
             for qg in br {
                 let idx = ((qg.h32 * nw) >> 32) as usize;
-                if !self.ensure_word_verified(w_off + idx) {
-                    return true;
+                let w_abs = w_off + idx;
+                let blk = w_abs >> super::WORDS_BLOCK_SHIFT;
+                if blk != last_blk {
+                    if !self.ensure_word_verified(w_abs) {
+                        return true;
+                    }
+                    last_blk = blk;
                 }
                 if (u64::from_le(slice[idx]) & qg.mask) != qg.mask {
                     continue 'branch;

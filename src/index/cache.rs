@@ -2,9 +2,7 @@
 //! orphan/temp sweeping, and detached `ionice`/`nice` background autowarm spawning.
 
 use std::{
-    env,
-    ffi::OsString,
-    fs,
+    env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -134,10 +132,7 @@ pub(super) fn read_repo_meta_sidecar(cache_path: &Path) -> Option<PathBuf> {
     let mut stack = [0u8; 512];
     let (heap, payload_end) = read_repo_meta_bytes(cache_path, &mut stack)?;
     let src: &[u8] = if heap.is_empty() { &stack } else { &heap };
-    path_from_os_bytes(&src[40..payload_end]).or_else(|| {
-        let os = unsafe { OsString::from_encoded_bytes_unchecked(src[40..payload_end].to_vec()) };
-        Some(PathBuf::from(os))
-    })
+    path_from_os_bytes(&src[40..payload_end])
 }
 
 pub(super) fn write_worktree_walk_sidecar(

@@ -535,9 +535,89 @@ fn is_gitattributes_path(path: &[u8]) -> bool {
 }
 
 #[inline]
-fn gitattributes_has_negative_pattern(buf: &[u8]) -> bool {
-    buf.split(|&b| b == b'\n')
-        .any(|raw| raw.trim_ascii().starts_with(b"!"))
+fn is_valid_git_attr_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name[0] != b'-'
+        && !name.starts_with(b"builtin_")
+        && name
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+#[inline]
+pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool {
+    let body = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf);
+    body.split(|&b| b == b'\n').any(|raw| {
+        if raw.len() >= 2040 {
+            return true;
+        }
+        let t = raw.trim_ascii();
+        if t.is_empty() || t.starts_with(b"#") {
+            return false;
+        }
+        if t.starts_with(b"!") || t.starts_with(b"\"!") {
+            return true;
+        }
+        if let Some(rest) = t.strip_prefix(b"[attr]") {
+            if is_nested {
+                return true;
+            }
+            let mut toks = rest
+                .split(u8::is_ascii_whitespace)
+                .filter(|s| !s.is_empty());
+            let Some(macro_tok) = toks.next() else {
+                return true;
+            };
+            if !is_valid_git_attr_name(macro_tok) {
+                return true;
+            }
+            return toks.any(|attr| {
+                let core = attr
+                    .strip_prefix(b"-")
+                    .or_else(|| attr.strip_prefix(b"!"))
+                    .unwrap_or(attr);
+                let name = core.split(|&c| c == b'=').next().unwrap_or(b"");
+                !is_valid_git_attr_name(name)
+            });
+        }
+        // Skip leading pattern token (handling quoted patterns `"..."`) and validate attr tokens:
+        let attrs_rest = if let Some(after_q) = t.strip_prefix(b"\"") {
+            let mut i = 0usize;
+            let mut end_q = None;
+            while i < after_q.len() {
+                if after_q[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if after_q[i] == b'"' {
+                    end_q = Some(i + 1);
+                    break;
+                }
+                i += 1;
+            }
+            match end_q {
+                Some(pos) => &after_q[pos..],
+                None => return true,
+            }
+        } else {
+            let pat_len = t
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(t.len());
+            &t[pat_len..]
+        };
+        attrs_rest
+            .split(u8::is_ascii_whitespace)
+            .filter(|s| !s.is_empty())
+            .any(|attr| {
+                let core = attr
+                    .strip_prefix(b"-")
+                    .or_else(|| attr.strip_prefix(b"!"))
+                    .unwrap_or(attr);
+                let name = core.split(|&c| c == b'=').next().unwrap_or(b"");
+                !is_valid_git_attr_name(name)
+            })
+    })
 }
 
 #[inline]
@@ -745,7 +825,8 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                 if is_gitattributes_path(&pc.path) {
                     match read_change_bytes(odb, mode, &new_oid) {
                         ChangeBytes::Bytes(b) => {
-                            warn_gitattr |= gitattributes_has_negative_pattern(&b);
+                            warn_gitattr |=
+                                gitattributes_has_warn_syntax(&b, pc.path != b".gitattributes");
                             if gitattributes_mentions_astextplain_or_macro(&b) {
                                 repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
                             }
@@ -791,7 +872,8 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                 if is_gitattributes_path(&pc.path) {
                     match read_change_bytes(odb, new_mode, &new_oid) {
                         ChangeBytes::Bytes(b) => {
-                            warn_gitattr |= gitattributes_has_negative_pattern(&b);
+                            warn_gitattr |=
+                                gitattributes_has_warn_syntax(&b, pc.path != b".gitattributes");
                             if gitattributes_mentions_astextplain_or_macro(&b) {
                                 repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
                             }

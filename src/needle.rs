@@ -908,6 +908,9 @@ pub fn compile_single_meta_pattern_ext(
     }
     match mode {
         MetaPatternMode::Fixed => {
+            if raw.windows(2).any(|w| w == b"\\E") {
+                return (NeedlePlan::Unindexed, false);
+            }
             let gs = meta_trigrams_strided(raw);
             if gs.is_empty() {
                 (NeedlePlan::Unindexed, false)
@@ -992,6 +995,9 @@ pub fn compile_snapshot_grep_pattern(
     }
     match mode {
         3 => {
+            if raw.windows(2).any(|w| w == b"\\E") {
+                return (NeedlePlan::Unindexed, false);
+            }
             let gs = grams_of_slice_dom(raw, false);
             if gs.is_empty() {
                 (NeedlePlan::Unindexed, false)

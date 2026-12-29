@@ -73,13 +73,40 @@ impl MappedIndex {
         Some(((hits * 1000) / sample.len()) as u32)
     }
 
-    fn filter_cids_with_stats<I: Iterator<Item = Option<usize>>>(
+    #[inline]
+    fn prefetch_words_for_cid(&self, words: &[u64], cid: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if cid < self.num_commits {
+            let (w_off, nw, _) = self.meta_at(cid);
+            if nw > 0
+                && let Some(first_word) = words.get(w_off)
+            {
+                // SAFETY: `_mm_prefetch` is a non-faulting CPU cache hint; `first_word` is a
+                // bounds-checked reference inside `self.mmap`.
+                unsafe {
+                    core::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(first_word).cast::<i8>(),
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (words, cid);
+    }
+
+    fn filter_cids_with_stats<I, P>(
         &self,
         cids: I,
+        peek_ahead: P,
         plan: &NeedlePlan,
         include_merges: bool,
         icase_regex: bool,
-    ) -> Option<FilteredHeadWalk> {
+    ) -> Option<FilteredHeadWalk>
+    where
+        I: Iterator<Item = Option<usize>>,
+        P: Fn(usize) -> Option<usize>,
+    {
         if self.has_corrupt_block() || !self.ensure_core_verified() {
             return None;
         }
@@ -93,8 +120,11 @@ impl MappedIndex {
         let mut any_real_rename_heavy = false;
         let mut cand_words = 0usize;
         let mut tracker = CheapProbeTracker::default();
-        for cid_opt in cids {
+        for (step, cid_opt) in cids.enumerate() {
             let cid = cid_opt?;
+            if let Some(fcid) = peek_ahead(step + 8) {
+                self.prefetch_words_for_cid(words, fcid);
+            }
             if let Some(min_ts) = monotonic_min_ts
                 && self.graph_at(cid).2 < min_ts
             {
@@ -138,6 +168,11 @@ impl MappedIndex {
     ) -> Option<FilteredHeadWalk> {
         self.filter_cids_with_stats(
             (0..self.head_walk_len).map(|pos| self.walk_cid_at(pos)),
+            |fpos| {
+                (fpos < self.head_walk_len)
+                    .then(|| self.walk_cid_at(fpos))
+                    .flatten()
+            },
             plan,
             include_merges,
             icase_regex,
@@ -194,7 +229,8 @@ impl MappedIndex {
         }
         let cids = self.cached_walk_cids(repo, head_oid)?;
         self.filter_cids_with_stats(
-            cids.into_iter().map(Some),
+            cids.iter().copied().map(Some),
+            |fpos| cids.get(fpos).copied(),
             plan,
             include_merges,
             icase_regex,
@@ -315,7 +351,6 @@ impl MappedIndex {
             if b.is_empty()
                 || b.starts_with(b"-")
                 || b.starts_with(b":")
-                || b.windows(3).any(|w| w == b"...")
                 || b.windows(2)
                     .any(|w| w == b"^!" || w == b"^-" || w == b"@{" || w == b"^{")
             {
@@ -325,7 +360,22 @@ impl MappedIndex {
                 return None;
             }
             let s = std::str::from_utf8(b).ok()?;
-            if let Some((lhs, rhs)) = s.split_once("..") {
+            if let Some((lhs, rhs)) = s.split_once("...") {
+                if not_mode || lhs.ends_with('.') || rhs.starts_with('.') || rhs.contains("..") {
+                    return None;
+                }
+                let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
+                let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
+                let l_cid = self.resolve_rev_cid(repo, l_spec)?;
+                let r_cid = self.resolve_rev_cid(repo, r_spec)?;
+                let (_, _, bases) = self.symdiff_and_bases_cids(l_cid, r_cid)?;
+                pos_cids.push(l_cid);
+                pos_cids.push(r_cid);
+                neg_cids.extend(bases);
+            } else if let Some((lhs, rhs)) = s.split_once("..") {
+                if lhs.ends_with('.') || rhs.starts_with('.') || rhs.contains("..") {
+                    return None;
+                }
                 let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
                 let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
                 let l_cid = self.resolve_rev_cid(repo, l_spec)?;
@@ -450,6 +500,7 @@ impl MappedIndex {
         let words_n = self.num_commits.div_ceil(64);
         let mut unint = Vec::new();
         let mut walk_cids: Vec<usize> = Vec::new();
+        let mut saw_ts_tie = false;
         if first_parent && neg_cids.is_empty() {
             let mut cur = tip_cid;
             for _ in 0..=self.num_commits {
@@ -513,7 +564,7 @@ impl MappedIndex {
                 }
                 while let Some((ts, cid)) = heap.pop() {
                     if heap.peek().is_some_and(|&(next_ts, _)| next_ts == ts) {
-                        return None;
+                        saw_ts_tie = true;
                     }
                     walk_cids.push(cid);
                     let (p0, p1, cts) = self.graph_at(cid);
@@ -561,6 +612,26 @@ impl MappedIndex {
 
         if let Some(ps) = path_set {
             if first_parent {
+                if !neg_cids.is_empty() {
+                    for &cid in &walk_cids {
+                        if (self.meta_at(cid).2 & COMMIT_FLAG_MERGE) != 0 {
+                            let (p0, _, _) = self.graph_at(cid);
+                            if (p0 & PARENT_UNINDEXED_BIT) != 0 {
+                                return None;
+                            }
+                            if p0 != NONE_CID {
+                                let p0c = p0 as usize;
+                                if p0c >= self.num_commits {
+                                    return None;
+                                }
+                                let p0_unint = (unint[p0c >> 6] & (1u64 << (p0c & 63))) != 0;
+                                if p0_unint && !neg_cids.contains(&p0c) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
                 if reverse {
                     walk_cids.reverse();
                 }
@@ -629,14 +700,20 @@ impl MappedIndex {
             if self.has_corrupt_block() {
                 return None;
             }
-            if eff_include_merges && merge_path_hits > 0 {
+            let can_treesame_walk =
+                pos_cids.len() == 1 && !full_history && !self.only_merges && ps.exact;
+            if !can_treesame_walk && eff_include_merges && merge_path_hits > 0 {
                 return None;
             }
             let full_history_linear_only = full_history
                 && (follow
                     || no_merges
                     || (!eff_include_merges && !self.only_merges && probe.is_some()));
-            if cand_cids.is_empty() && (!full_history || full_history_linear_only || !any_merge) {
+            if cand_cids.is_empty()
+                && (!eff_include_merges
+                    || (merge_path_hits == 0 && (neg_cids.is_empty() || !any_merge)))
+                && (!full_history || full_history_linear_only || !any_merge)
+            {
                 let fb_probe = self.cheapest_non_matching_from_cids(
                     walk_cids
                         .iter()
@@ -651,6 +728,9 @@ impl MappedIndex {
                 return Some((Vec::new(), 0, fb_probe, had_commits));
             }
             if !any_merge || full_history_linear_only {
+                if cand_cids.len() > 1 && saw_ts_tie {
+                    return None;
+                }
                 if reverse {
                     cand_cids.reverse();
                 }
@@ -663,45 +743,121 @@ impl MappedIndex {
                 }
                 return Some((out, cand_words, None, had_commits));
             }
-            if pos_cids.len() == 1
-                && !full_history
-                && !self.only_merges
-                && ps.exact
-                && merge_path_hits == 0
-                && neg_cids.is_empty()
-            {
+            if can_treesame_walk {
                 let mut cand_bits = vec![0u64; words_n];
                 for &c in &cand_cids {
                     cand_bits[c >> 6] |= 1u64 << (c & 63);
                 }
+                let mut odb_lazy: Option<GitOdb> = None;
+                let mut path_memo: PathEntryMemo = HashMap::new();
                 let mut p0_oids = Vec::with_capacity(cand_cids.len());
                 let mut p0_words = 0usize;
                 let mut cur = tip_cid;
+                let mut terminated = false;
                 for _ in 0..=self.num_commits {
                     if !unint.is_empty() && (unint[cur >> 6] & (1u64 << (cur & 63))) != 0 {
+                        terminated = true;
                         break;
                     }
-                    if (cand_bits[cur >> 6] & (1u64 << (cur & 63))) != 0 {
-                        let (_, nw, fl) = self.meta_at(cur);
-                        p0_words = p0_words.saturating_add(weighted_cand_words(nw, fl));
-                        p0_oids.push(self.oid_at(cur));
+                    let (p0, p1_raw, cts) = self.graph_at(cur);
+                    let (_, nw, fl) = self.meta_at(cur);
+                    let is_m = (fl & COMMIT_FLAG_MERGE) != 0;
+                    if !is_m {
+                        if (cand_bits[cur >> 6] & (1u64 << (cur & 63))) != 0 {
+                            p0_words = p0_words.saturating_add(weighted_cand_words(nw, fl));
+                            p0_oids.push(self.oid_at(cur));
+                        }
+                        if (p0 & PARENT_UNINDEXED_BIT) != 0 {
+                            return None;
+                        }
+                        if p0 == NONE_CID {
+                            terminated = true;
+                            break;
+                        }
+                        let pc = p0 as usize;
+                        if pc >= self.num_commits {
+                            return None;
+                        }
+                        let (_, _, pts) = self.graph_at(pc);
+                        if pts > cts {
+                            return None;
+                        }
+                        cur = pc;
+                    } else {
+                        if (p0 & PARENT_UNINDEXED_BIT) != 0
+                            || (p1_raw & PARENT_UNINDEXED_BIT) != 0
+                            || p0 == NONE_CID
+                            || p1_raw == NONE_CID
+                        {
+                            return None;
+                        }
+                        let (p0c, p1c) = (p0 as usize, p1_raw as usize);
+                        if p0c >= self.num_commits || p1c >= self.num_commits {
+                            return None;
+                        }
+                        let p0_unint =
+                            !unint.is_empty() && (unint[p0c >> 6] & (1u64 << (p0c & 63))) != 0;
+                        let p1_unint =
+                            !unint.is_empty() && (unint[p1c >> 6] & (1u64 << (p1c & 63))) != 0;
+                        // Match Git's `relevant_commit(p)` (`(flags & (UNINTERESTING | BOTTOM)) != UNINTERESTING`):
+                        // a direct negative range bottom (`neg_cids`) counts as relevant!
+                        let rel0 = !p0_unint || neg_cids.contains(&p0c);
+                        let rel1 = !p1_unint || neg_cids.contains(&p1c);
+                        let same0 = if !self.commit_matches_path_set(cur, words, ps) {
+                            true
+                        } else {
+                            let odb = match &odb_lazy {
+                                Some(o) => o,
+                                None => odb_lazy.insert(GitOdb::open_with_verified_fp(
+                                    &repo.common_git_dir,
+                                    Some(self.cg_fp),
+                                )?),
+                            };
+                            let m_tree = odb.read_tree_oid_fast(&self.oid_at(cur))?;
+                            let p0_tree = odb.read_tree_oid_fast(&self.oid_at(p0c))?;
+                            trees_same_on_path_set_memo(odb, &m_tree, &p0_tree, ps, &mut path_memo)?
+                        };
+                        if rel0 && same0 {
+                            let (_, _, pts) = self.graph_at(p0c);
+                            if pts > cts {
+                                return None;
+                            }
+                            cur = p0c;
+                            continue;
+                        }
+                        let odb = match &odb_lazy {
+                            Some(o) => o,
+                            None => odb_lazy.insert(GitOdb::open_with_verified_fp(
+                                &repo.common_git_dir,
+                                Some(self.cg_fp),
+                            )?),
+                        };
+                        let m_tree = odb.read_tree_oid_fast(&self.oid_at(cur))?;
+                        let p1_tree = odb.read_tree_oid_fast(&self.oid_at(p1c))?;
+                        let same1 = trees_same_on_path_set_memo(
+                            odb,
+                            &m_tree,
+                            &p1_tree,
+                            ps,
+                            &mut path_memo,
+                        )?;
+                        let next = if rel1 && same1 {
+                            p1c
+                        } else if !rel0 && !rel1 && same0 && same1 {
+                            terminated = true;
+                            break;
+                        } else {
+                            return None;
+                        };
+                        let (_, _, pts) = self.graph_at(next);
+                        if pts > cts {
+                            return None;
+                        }
+                        cur = next;
                     }
-                    let (p0, _, cts) = self.graph_at(cur);
-                    if (p0 & PARENT_UNINDEXED_BIT) != 0 {
-                        return None;
-                    }
-                    if p0 == NONE_CID {
-                        break;
-                    }
-                    let pc = p0 as usize;
-                    if pc >= self.num_commits {
-                        return None;
-                    }
-                    let (_, _, pts) = self.graph_at(pc);
-                    if pts > cts {
-                        return None;
-                    }
-                    cur = pc;
+                }
+                if !terminated {
+                    return None;
                 }
                 if reverse {
                     p0_oids.reverse();
@@ -722,6 +878,9 @@ impl MappedIndex {
             return None;
         }
 
+        if saw_ts_tie {
+            return None;
+        }
         if reverse {
             walk_cids.reverse();
         }
@@ -837,7 +996,10 @@ impl MappedIndex {
                 && let Some(oid40) =
                     parse_hex_oid(name.as_bytes()).filter(|o| self.lookup_oid(o).is_some())
             {
-                hit_oid = Some(oid40);
+                let odb = GitOdb::open_fast(&repo.common_git_dir)?;
+                if odb.object_exists_fast(&oid40) {
+                    hit_oid = Some(oid40);
+                }
             } else if (4..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 let odb = GitOdb::open_fast(&repo.common_git_dir)?;
@@ -1222,7 +1384,15 @@ impl MappedIndex {
                 None
             };
 
-            let mut pruned = vec![0u64; self.num_commits * wpn];
+            const MAX_PRUNED_WORDS: usize = (32 * 1024 * 1024) / std::mem::size_of::<u64>();
+            let Some(pruned_words) = self
+                .num_commits
+                .checked_mul(wpn)
+                .filter(|&n| n <= MAX_PRUNED_WORDS)
+            else {
+                return PathWalkResult::FallbackStage1;
+            };
+            let mut pruned = vec![0u64; pruned_words];
             let mut dfs_state = vec![0u8; self.num_commits];
             let mut stack: Vec<(usize, bool)> = Vec::with_capacity(1024);
             let mut has_cand_inversion = false;
@@ -1587,21 +1757,25 @@ impl MappedIndex {
             let mut out_oids = Vec::with_capacity(linear_oids.len());
             let mut out_words = 0usize;
 
-            let mut push_parent =
-                |p_cid: usize,
-                 seen: &mut [u64],
-                 pq: &mut BinaryHeap<(u64, Reverse<u64>, usize)>| {
-                    if (anc_bits[p_cid >> 6] & (1u64 << (p_cid & 63))) == 0 {
-                        return;
-                    }
-                    let mask = 1u64 << (p_cid & 63);
-                    if (seen[p_cid >> 6] & mask) == 0 {
-                        seen[p_cid >> 6] |= mask;
-                        seq += 1;
-                        let (_, _, ts) = self.graph_at(p_cid);
-                        pq.push((ts, Reverse(seq), p_cid));
-                    }
-                };
+            let mut push_parent = |p_cid: usize,
+                                   seen: &mut [u64],
+                                   pq: &mut BinaryHeap<(u64, Reverse<u64>, usize)>|
+             -> bool {
+                if p_cid >= self.num_commits {
+                    return false;
+                }
+                if (anc_bits[p_cid >> 6] & (1u64 << (p_cid & 63))) == 0 {
+                    return true;
+                }
+                let mask = 1u64 << (p_cid & 63);
+                if (seen[p_cid >> 6] & mask) == 0 {
+                    seen[p_cid >> 6] |= mask;
+                    seq += 1;
+                    let (_, _, ts) = self.graph_at(p_cid);
+                    pq.push((ts, Reverse(seq), p_cid));
+                }
+                true
+            };
 
             while let Some((_, _, cid)) = pq.pop() {
                 let (p0_raw, p1_raw, _) = self.graph_at(cid);
@@ -1615,15 +1789,17 @@ impl MappedIndex {
                         out_words = out_words.saturating_add(weighted_cand_words(nw, fl));
                         out_oids.push(self.oid_at(cid));
                     }
-                    if p0 != NONE_CID {
-                        push_parent(p0 as usize, &mut seen, &mut pq);
+                    if p0 != NONE_CID && !push_parent(p0 as usize, &mut seen, &mut pq) {
+                        return None;
                     }
                     continue;
                 }
                 let p0_cid = p0 as usize;
 
                 if !self.commit_matches_path_set(cid, words, path_set) {
-                    push_parent(p0_cid, &mut seen, &mut pq);
+                    if !push_parent(p0_cid, &mut seen, &mut pq) {
+                        return None;
+                    }
                     continue;
                 }
 
@@ -1638,7 +1814,9 @@ impl MappedIndex {
                         path_set,
                         &mut path_entry_memo,
                     )? {
-                        push_parent(only_cid, &mut seen, &mut pq);
+                        if !push_parent(only_cid, &mut seen, &mut pq) {
+                            return None;
+                        }
                     } else {
                         if (cand_bits[cid >> 6] & (1u64 << (cid & 63))) != 0 {
                             let (_, nw, fl) = self.meta_at(cid);
@@ -1646,7 +1824,9 @@ impl MappedIndex {
                             out_oids.push(self.oid_at(cid));
                         }
                         for &(_, p_cid) in pairs {
-                            push_parent(p_cid, &mut seen, &mut pq);
+                            if !push_parent(p_cid, &mut seen, &mut pq) {
+                                return None;
+                            }
                         }
                     }
                     continue;
@@ -1661,15 +1841,20 @@ impl MappedIndex {
                     path_set,
                     &mut path_entry_memo,
                 )? {
-                    push_parent(only_cid, &mut seen, &mut pq);
+                    if !push_parent(only_cid, &mut seen, &mut pq) {
+                        return None;
+                    }
                 } else {
                     if (cand_bits[cid >> 6] & (1u64 << (cid & 63))) != 0 {
                         let (_, nw, fl) = self.meta_at(cid);
                         out_words = out_words.saturating_add(weighted_cand_words(nw, fl));
                         out_oids.push(self.oid_at(cid));
                     }
-                    push_parent(p0_cid, &mut seen, &mut pq);
-                    push_parent(p1_cid, &mut seen, &mut pq);
+                    if !push_parent(p0_cid, &mut seen, &mut pq)
+                        || !push_parent(p1_cid, &mut seen, &mut pq)
+                    {
+                        return None;
+                    }
                 }
             }
 
@@ -1721,12 +1906,124 @@ impl MappedIndex {
         (out, cand_words)
     }
 
+    #[inline]
+    fn count_cids_filtered(&self, cids: &[usize], no_merges: bool) -> usize {
+        cids.iter()
+            .filter(|&&c| {
+                let is_m = (self.meta_at(c).2 & COMMIT_FLAG_MERGE) != 0;
+                (!no_merges || !is_m)
+                    && (!self.only_merges || is_m)
+                    && self.commit_within_ts_bounds(c)
+            })
+            .count()
+    }
+
+    fn try_single_symdiff_cids(
+        &self,
+        repo: &RepoContext,
+        walk_args: &[OsString],
+        had_dashdash: bool,
+    ) -> Option<(Vec<usize>, Vec<usize>, bool)> {
+        if (self.repo_flags & REPO_FLAG_CLOCK_SKEW) != 0 {
+            return None;
+        }
+        let mut parsed_no_merges = false;
+        let mut sym_pair: Option<(usize, usize)> = None;
+        for arg in walk_args {
+            let b = arg.as_encoded_bytes();
+            if b == b"--no-merges" {
+                parsed_no_merges = true;
+                continue;
+            }
+            if b == b"--reverse" {
+                continue;
+            }
+            if b.is_empty()
+                || b.starts_with(b"-")
+                || b.starts_with(b":")
+                || b.starts_with(b"^")
+                || b.windows(2)
+                    .any(|w| w == b"^!" || w == b"^-" || w == b"@{" || w == b"^{")
+            {
+                return None;
+            }
+            if !had_dashdash && repo.work_base.join(arg).symlink_metadata().is_ok() {
+                return None;
+            }
+            let s = std::str::from_utf8(b).ok()?;
+            let (lhs, rhs) = s.split_once("...")?;
+            if sym_pair.is_some()
+                || lhs.ends_with('.')
+                || rhs.starts_with('.')
+                || rhs.contains("..")
+            {
+                return None;
+            }
+            let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
+            let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
+            let l_cid = self.resolve_rev_cid(repo, l_spec)?;
+            let r_cid = self.resolve_rev_cid(repo, r_spec)?;
+            sym_pair = Some((l_cid, r_cid));
+        }
+        let (l_cid, r_cid) = sym_pair?;
+        let (left_only, right_only, _) = self.symdiff_and_bases_cids(l_cid, r_cid)?;
+        Some((
+            left_only,
+            right_only,
+            self.exclude_merges || parsed_no_merges,
+        ))
+    }
+
+    pub fn count_left_right_graph_walk(
+        &self,
+        repo: &RepoContext,
+        walk_args: &[OsString],
+        had_dashdash: bool,
+    ) -> Option<(usize, usize)> {
+        if (self.repo_flags & REPO_FLAG_CLOCK_SKEW) != 0 {
+            return None;
+        }
+        if walk_args
+            .iter()
+            .any(|a| a.as_encoded_bytes() == b"--first-parent")
+        {
+            return None;
+        }
+        let sym_count = walk_args
+            .iter()
+            .filter(|a| {
+                let b = a.as_encoded_bytes();
+                !b.starts_with(b"-") && b.windows(3).any(|w| w == b"...")
+            })
+            .count();
+        if sym_count > 1 {
+            return None;
+        }
+        if sym_count == 1 {
+            let (left_only, right_only, no_merges) =
+                self.try_single_symdiff_cids(repo, walk_args, had_dashdash)?;
+            return Some((
+                self.count_cids_filtered(&left_only, no_merges),
+                self.count_cids_filtered(&right_only, no_merges),
+            ));
+        }
+        Some((0, self.count_graph_walk(repo, walk_args, had_dashdash)?))
+    }
+
     pub fn count_graph_walk(
         &self,
         repo: &RepoContext,
         walk_args: &[OsString],
         had_dashdash: bool,
     ) -> Option<usize> {
+        if let Some((left_only, right_only, no_merges)) =
+            self.try_single_symdiff_cids(repo, walk_args, had_dashdash)
+        {
+            return Some(
+                self.count_cids_filtered(&left_only, no_merges)
+                    + self.count_cids_filtered(&right_only, no_merges),
+            );
+        }
         let ParsedGraphWalkRevs {
             mut pos_cids,
             neg_cids,
@@ -1752,6 +2049,13 @@ impl MappedIndex {
         pos_cids.dedup();
         if first_parent && pos_cids.len() != 1 {
             return None;
+        }
+        if !first_parent
+            && pos_cids.len() == 1
+            && neg_cids.len() == 1
+            && let Some((_, right_only, _)) = self.symdiff_and_bases_cids(neg_cids[0], pos_cids[0])
+        {
+            return Some(self.count_cids_filtered(&right_only, no_merges));
         }
         let words_n = self.num_commits.div_ceil(64);
         let unint = self.mark_uninteresting_ancestors(&neg_cids)?;

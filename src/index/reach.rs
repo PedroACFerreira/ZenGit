@@ -2,7 +2,10 @@
 //! untouched `p0`-chain jumping (`blame`, `last-modified`), symmetric-difference pickaxe
 //! pruning (`git diff -S/-G`), and memoized historical snapshot pruning (`git grep <rev>`).
 
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+};
 
 use crate::{
     needle::{DIFF_META_PATH_ADD, NeedlePlan, diff_meta_path_grams4},
@@ -137,7 +140,9 @@ impl MappedIndex {
         let words = self.words_slice();
         let mut cur = start_cid;
         let mut hit_stop = false;
-        loop {
+        let mut steps = 0usize;
+        while steps <= self.num_commits {
+            steps += 1;
             let (_, _, fl) = self.meta_at(cur);
             if (fl & COMMIT_FLAG_SATURATED) != 0 {
                 break;
@@ -165,7 +170,7 @@ impl MappedIndex {
             }
             cur = next;
         }
-        if self.has_corrupt_block() {
+        if steps > self.num_commits || self.has_corrupt_block() {
             return None;
         }
         Some((cur, hit_stop))
@@ -178,18 +183,25 @@ impl MappedIndex {
         if anc_cid == desc_cid {
             return Some(true);
         }
+        let (_, _, anc_ts, anc_gen) = self.graph_gen_at(anc_cid);
+        let (_, _, _, desc_gen) = self.graph_gen_at(desc_cid);
+        if anc_gen > 0 && desc_gen > 0 && desc_gen <= anc_gen {
+            return Some(false);
+        }
         let monotonic = (self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0;
-        let (_, _, anc_ts) = self.graph_at(anc_cid);
-        let mut seen = vec![0u64; self.num_commits.div_ceil(64)];
+        let mut seen: HashSet<u32> = HashSet::with_capacity(64);
         let mut stack = vec![desc_cid];
-        seen[desc_cid >> 6] |= 1u64 << (desc_cid & 63);
+        seen.insert(desc_cid as u32);
         while let Some(u) = stack.pop() {
             if u == anc_cid {
                 return Some(true);
             }
-            let (p0, p1, u_ts) = self.graph_at(u);
+            let (p0, p1, u_ts, u_gen) = self.graph_gen_at(u);
             if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 {
                 return None;
+            }
+            if anc_gen > 0 && u_gen > 0 && u_gen <= anc_gen {
+                continue;
             }
             if monotonic && u_ts < anc_ts {
                 continue;
@@ -203,10 +215,11 @@ impl MappedIndex {
                     if pc == anc_cid {
                         return Some(true);
                     }
-                    let w = pc >> 6;
-                    let m = 1u64 << (pc & 63);
-                    if (seen[w] & m) == 0 {
-                        seen[w] |= m;
+                    let (_, _, _, pc_gen) = self.graph_gen_at(pc);
+                    if anc_gen > 0 && pc_gen > 0 && pc_gen <= anc_gen {
+                        continue;
+                    }
+                    if seen.insert(pc as u32) {
                         stack.push(pc);
                     }
                 }
@@ -245,24 +258,54 @@ impl MappedIndex {
         Some(seen)
     }
 
-    pub fn merge_bases(&self, c1: usize, c2: usize, want_all: bool) -> Option<Vec<Oid20>> {
+    /// Computes `(left_only, right_only, minimal_common_bases)` for `(c1, c2)`.
+    ///
+    /// Fast path (`O(k log k)` in divergence size `k`): when 30-bit topological generation
+    /// numbers are available (`gen > 0`), strict `gen(parent) < gen(child)` makes max-`gen`
+    /// priority-queue order an exact topological order over the reachable subgraph, halting as
+    /// soon as zero non-`STALE` frontier commits remain. Falls back to bitset intersection when
+    /// any encountered commit has `gen == 0`.
+    pub(super) fn symdiff_and_bases_cids(
+        &self,
+        c1: usize,
+        c2: usize,
+    ) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
         if c1 >= self.num_commits || c2 >= self.num_commits {
             return None;
         }
         if c1 == c2 {
-            return Some(vec![self.oid_at(c1)]);
+            return Some((Vec::new(), Vec::new(), vec![c1]));
+        }
+        if let Some(fast) = self.paint_symdiff_and_bases_gen(c1, c2) {
+            return Some(fast);
         }
         let a1 = self.collect_ancestors_bitset(c1)?;
         let a2 = self.collect_ancestors_bitset(c2)?;
         let nwords = a1.len();
+        let mut left_only = Vec::new();
+        let mut right_only = Vec::new();
         let mut common = vec![0u64; nwords];
         let mut any_common = false;
         for i in 0..nwords {
-            common[i] = a1[i] & a2[i];
+            let w1 = a1[i];
+            let w2 = a2[i];
+            let mut l = w1 & !w2;
+            while l != 0 {
+                let b = l.trailing_zeros() as usize;
+                l &= l - 1;
+                left_only.push((i << 6) | b);
+            }
+            let mut r = w2 & !w1;
+            while r != 0 {
+                let b = r.trailing_zeros() as usize;
+                r &= r - 1;
+                right_only.push((i << 6) | b);
+            }
+            common[i] = w1 & w2;
             any_common |= common[i] != 0;
         }
         if !any_common {
-            return Some(Vec::new());
+            return Some((left_only, right_only, Vec::new()));
         }
         let mut dominated = vec![0u64; nwords];
         let mut stack = Vec::new();
@@ -276,6 +319,9 @@ impl MappedIndex {
                 for p in [p0, p1] {
                     if p != NONE_CID {
                         let pc = p as usize;
+                        if pc >= self.num_commits {
+                            return None;
+                        }
                         let pw = pc >> 6;
                         let pm = 1u64 << (pc & 63);
                         if (dominated[pw] & pm) == 0 {
@@ -291,6 +337,9 @@ impl MappedIndex {
             for p in [p0, p1] {
                 if p != NONE_CID {
                     let pc = p as usize;
+                    if pc >= self.num_commits {
+                        return None;
+                    }
                     let pw = pc >> 6;
                     let pm = 1u64 << (pc & 63);
                     if (dominated[pw] & pm) == 0 {
@@ -300,23 +349,128 @@ impl MappedIndex {
                 }
             }
         }
-        let mut bases: Vec<(u64, usize)> = Vec::new();
+        let mut bases = Vec::new();
         for wi in 0..nwords {
             let mut maximal = common[wi] & !dominated[wi];
             while maximal != 0 {
                 let b = maximal.trailing_zeros() as usize;
                 maximal &= maximal - 1;
-                let cid = (wi << 6) | b;
-                let (_, _, ts) = self.graph_at(cid);
-                bases.push((ts, cid));
+                bases.push((wi << 6) | b);
             }
         }
-        if bases.len() <= 1 {
-            return Some(bases.into_iter().map(|(_, c)| self.oid_at(c)).collect());
+        Some((left_only, right_only, bases))
+    }
+
+    fn paint_symdiff_and_bases_gen(
+        &self,
+        c1: usize,
+        c2: usize,
+    ) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        const LEFT: u8 = 1;
+        const RIGHT: u8 = 2;
+        const STALE: u8 = 4;
+        const POPPED: u8 = 8;
+
+        if c1 == c2 {
+            return Some((Vec::new(), Vec::new(), vec![c1]));
+        }
+        let (_, _, _, g1) = self.graph_gen_at(c1);
+        let (_, _, _, g2) = self.graph_gen_at(c2);
+        if g1 == 0 || g2 == 0 {
+            return None;
+        }
+        let mut paint: HashMap<usize, u8> = HashMap::with_capacity(64);
+        let mut pq: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(64);
+        paint.insert(c1, LEFT);
+        pq.push((g1, c1));
+        paint.insert(c2, RIGHT);
+        pq.push((g2, c2));
+        let mut non_stale_in_pq = 2usize;
+
+        let mut left_only = Vec::new();
+        let mut right_only = Vec::new();
+        let mut bases = Vec::new();
+
+        while non_stale_in_pq > 0 {
+            let Some((_, u)) = pq.pop() else {
+                break;
+            };
+            let flags = *paint.get(&u)?;
+            if (flags & POPPED) != 0 {
+                continue;
+            }
+            paint.insert(u, flags | POPPED);
+            if (flags & STALE) == 0 {
+                non_stale_in_pq = non_stale_in_pq.saturating_sub(1);
+            }
+            let (p0, p1, _, u_gen) = self.graph_gen_at(u);
+            if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 || u_gen == 0 {
+                return None;
+            }
+            let prop = if (flags & STALE) != 0 {
+                LEFT | RIGHT | STALE
+            } else if (flags & (LEFT | RIGHT)) == (LEFT | RIGHT) {
+                bases.push(u);
+                LEFT | RIGHT | STALE
+            } else if (flags & LEFT) != 0 {
+                left_only.push(u);
+                LEFT
+            } else {
+                right_only.push(u);
+                RIGHT
+            };
+            if non_stale_in_pq == 0 && (prop & STALE) != 0 {
+                break;
+            }
+            for p in [p0, p1] {
+                if p == NONE_CID {
+                    continue;
+                }
+                let pc = p as usize;
+                if pc >= self.num_commits {
+                    return None;
+                }
+                let (_, _, _, pc_gen) = self.graph_gen_at(pc);
+                if pc_gen == 0 || pc_gen >= u_gen {
+                    return None;
+                }
+                let old = *paint.get(&pc).unwrap_or(&0);
+                if (old & POPPED) != 0 {
+                    return None;
+                }
+                let new = old | prop;
+                if old == 0 {
+                    paint.insert(pc, new);
+                    if (new & STALE) == 0 {
+                        non_stale_in_pq += 1;
+                    }
+                    pq.push((pc_gen, pc));
+                } else if new != old {
+                    if (old & STALE) == 0 && (new & STALE) != 0 {
+                        non_stale_in_pq = non_stale_in_pq.saturating_sub(1);
+                    }
+                    paint.insert(pc, new);
+                }
+            }
+        }
+        Some((left_only, right_only, bases))
+    }
+
+    pub fn merge_bases(&self, c1: usize, c2: usize, want_all: bool) -> Option<Vec<Oid20>> {
+        let (_, _, base_cids) = self.symdiff_and_bases_cids(c1, c2)?;
+        if base_cids.len() <= 1 {
+            return Some(base_cids.into_iter().map(|c| self.oid_at(c)).collect());
         }
         if !want_all {
             return None;
         }
+        let mut bases: Vec<(u64, usize)> = base_cids
+            .into_iter()
+            .map(|cid| {
+                let (_, _, ts) = self.graph_at(cid);
+                (ts, cid)
+            })
+            .collect();
         bases.sort_by_key(|a| Reverse(a.0));
         if bases.windows(2).any(|w| w[0].0 == w[1].0) {
             return None;
@@ -329,12 +483,84 @@ impl MappedIndex {
         target_cid: usize,
         tip_cids: &[usize],
     ) -> Option<Vec<bool>> {
-        let anc = self.collect_ancestors_bitset(target_cid)?;
-        let mut out = Vec::with_capacity(tip_cids.len());
+        if target_cid >= self.num_commits {
+            return None;
+        }
         for &tip in tip_cids {
             if tip >= self.num_commits {
                 return None;
             }
+        }
+        let (_, _, _, target_gen) = self.graph_gen_at(target_cid);
+        if target_gen > 0 {
+            let mut min_gen = u32::MAX;
+            let mut all_have_gen = true;
+            for &tip in tip_cids {
+                if tip == target_cid {
+                    continue;
+                }
+                let (_, _, _, tg) = self.graph_gen_at(tip);
+                if tg == 0 {
+                    all_have_gen = false;
+                    break;
+                }
+                if tg <= target_gen && tg < min_gen {
+                    min_gen = tg;
+                }
+            }
+            if all_have_gen {
+                if min_gen == u32::MAX {
+                    return Some(tip_cids.iter().map(|&t| t == target_cid).collect());
+                }
+                let mut seen: HashSet<u32> = HashSet::with_capacity(64);
+                let mut stack = vec![target_cid];
+                seen.insert(target_cid as u32);
+                let mut aborted = false;
+                while let Some(u) = stack.pop() {
+                    let (p0, p1, _, u_gen) = self.graph_gen_at(u);
+                    if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 {
+                        return None;
+                    }
+                    if u_gen == 0 {
+                        aborted = true;
+                        break;
+                    }
+                    if u_gen <= min_gen {
+                        continue;
+                    }
+                    for p in [p0, p1] {
+                        if p != NONE_CID {
+                            let pc = p as usize;
+                            if pc >= self.num_commits {
+                                return None;
+                            }
+                            let (_, _, _, pc_gen) = self.graph_gen_at(pc);
+                            if pc_gen == 0 {
+                                aborted = true;
+                                break;
+                            }
+                            if pc_gen >= min_gen && seen.insert(pc as u32) {
+                                stack.push(pc);
+                            }
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                }
+                if !aborted {
+                    return Some(
+                        tip_cids
+                            .iter()
+                            .map(|&t| seen.contains(&(t as u32)))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let anc = self.collect_ancestors_bitset(target_cid)?;
+        let mut out = Vec::with_capacity(tip_cids.len());
+        for &tip in tip_cids {
             out.push((anc[tip >> 6] & (1u64 << (tip & 63))) != 0);
         }
         Some(out)
@@ -349,6 +575,9 @@ impl MappedIndex {
         copies_or_rewrites: bool,
         is_grep_g: bool,
     ) -> Option<bool> {
+        if c1 >= self.num_commits || c2 >= self.num_commits {
+            return None;
+        }
         if c1 == c2 {
             return Some(false);
         }
@@ -366,27 +595,20 @@ impl MappedIndex {
             }
             return Some(true);
         }
-        let a1 = self.collect_ancestors_bitset(c1)?;
-        let a2 = self.collect_ancestors_bitset(c2)?;
+        let (left_only, right_only, _) = self.symdiff_and_bases_cids(c1, c2)?;
         let words = self.words_slice();
-        for (wi, (&w1, &w2)) in a1.iter().zip(a2.iter()).enumerate() {
-            let mut diff = w1 ^ w2;
-            while diff != 0 {
-                let b = diff.trailing_zeros() as usize;
-                diff &= diff - 1;
-                let cid = (wi << 6) | b;
-                let (_, _, fl) = self.meta_at(cid);
-                if (fl & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_MERGE | self.rename_warn_mask)) != 0 {
-                    return Some(!snapshot_proves_absent(None));
-                }
-                if let Some(ps) = path_set
-                    && !self.commit_matches_path_set(cid, words, ps)
-                {
-                    continue;
-                }
-                if self.commit_matches(cid, words, Some(&probe), false, icase_regex) {
-                    return Some(!snapshot_proves_absent(None));
-                }
+        for cid in left_only.into_iter().chain(right_only) {
+            let (_, _, fl) = self.meta_at(cid);
+            if (fl & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_MERGE | self.rename_warn_mask)) != 0 {
+                return Some(!snapshot_proves_absent(None));
+            }
+            if let Some(ps) = path_set
+                && !self.commit_matches_path_set(cid, words, ps)
+            {
+                continue;
+            }
+            if self.commit_matches(cid, words, Some(&probe), false, icase_regex) {
+                return Some(!snapshot_proves_absent(None));
             }
         }
         if self.has_corrupt_block() {
@@ -402,6 +624,9 @@ impl MappedIndex {
         c2: usize,
         copies_or_rewrites: bool,
     ) -> bool {
+        if c1 >= self.num_commits || c2 >= self.num_commits {
+            return false;
+        }
         if c1 == c2 {
             return true;
         }
@@ -413,29 +638,18 @@ impl MappedIndex {
         } else {
             COMMIT_FLAG_SATURATED | COMMIT_FLAG_MERGE | COMMIT_FLAG_RENAME_HEAVY
         };
-        if let Some(a1) = self.collect_ancestors_bitset(c1)
-            && let Some(a2) = self.collect_ancestors_bitset(c2)
-        {
+        if let Some((left_only, right_only, _)) = self.symdiff_and_bases_cids(c1, c2) {
             let mut n_commits = 0usize;
             let mut sum_words = 0usize;
             let mut heavy = false;
-            for (wi, (&w1, &w2)) in a1.iter().zip(a2.iter()).enumerate() {
-                let mut diff = w1 ^ w2;
-                while diff != 0 {
-                    let b = diff.trailing_zeros() as usize;
-                    diff &= diff - 1;
-                    let cid = (wi << 6) | b;
-                    let (_, nw, fl) = self.meta_at(cid);
-                    if (fl & heavy_mask) != 0 {
-                        heavy = true;
-                        break;
-                    }
-                    n_commits += 1;
-                    sum_words = sum_words.saturating_add(nw);
-                }
-                if heavy {
+            for cid in left_only.into_iter().chain(right_only) {
+                let (_, nw, fl) = self.meta_at(cid);
+                if (fl & heavy_mask) != 0 {
+                    heavy = true;
                     break;
                 }
+                n_commits += 1;
+                sum_words = sum_words.saturating_add(nw);
             }
             if !heavy
                 && ((!copies_or_rewrites && n_commits <= 1) || sum_words <= 64)
@@ -493,7 +707,7 @@ impl MappedIndex {
             return None;
         }
         let monotonic = (self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0;
-        let (_, _, target_ts) = self.graph_at(target_cid);
+        let (_, _, target_ts, target_gen) = self.graph_gen_at(target_cid);
         let mut state = vec![0u8; self.num_commits];
         state[target_cid] = 2;
         let mut call_stack: Vec<(usize, bool)> = Vec::new();
@@ -508,11 +722,13 @@ impl MappedIndex {
                     if state[u] != 0 {
                         continue;
                     }
-                    let (p0, p1, u_ts) = self.graph_at(u);
+                    let (p0, p1, u_ts, u_gen) = self.graph_gen_at(u);
                     if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 {
                         return None;
                     }
-                    if monotonic && u_ts < target_ts {
+                    if (target_gen > 0 && u_gen > 0 && u_gen <= target_gen)
+                        || (monotonic && u_ts < target_ts)
+                    {
                         state[u] = 1;
                         continue;
                     }

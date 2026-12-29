@@ -247,6 +247,13 @@ pub(crate) fn execute_accelerated_log(
     let df_exact_paths = (!plan.has_full_diff)
         .then(|| compiled_ps.as_ref().and_then(|ps| ps.exact_repo_paths()))
         .flatten();
+    let follow_whole_dag_plan = if plan.follow {
+        let unnarrowed_df =
+            compile_diff_filter_plan(plan.diff_filter_mask, plan.has_reverse_diff, None);
+        conjunct_needle_plans(needle_plan.clone(), unnarrowed_df)
+    } else {
+        NeedlePlan::Unindexed
+    };
     let diff_filter_plan = compile_diff_filter_plan(
         plan.diff_filter_mask,
         plan.has_reverse_diff,
@@ -292,9 +299,11 @@ pub(crate) fn execute_accelerated_log(
         && plan.render_args.iter().all(|a| {
             matches!(
                 a.as_encoded_bytes(),
-                b"--count" | b"--no-merges" | b"--merges" | b"--first-parent"
+                b"--count" | b"--left-right" | b"--no-merges" | b"--merges" | b"--first-parent"
             )
         })
+        && (!plan.is_rev_list_left_right()
+            || (plan.skip_count.is_none() && plan.max_count.is_none() && !has_first_parent))
         && matches!(needle_plan, NeedlePlan::Unindexed)
         && !plan.has_meta_patterns()
         && !plan.has_active_diff_filter()
@@ -304,64 +313,85 @@ pub(crate) fn execute_accelerated_log(
         && !has_dash_c
         && !repo.has_ambiguous_head_ref()
     {
-        let (used_pending, extra_tips, count_mapped) = if plan.is_plain_head_walk {
+        let (pending_base, extra_tips, count_mapped) = if plan.is_plain_head_walk {
             match repo.open_warm_index() {
-                Some(m) => (false, 0usize, Some(m)),
+                Some(m) => (None, 0usize, Some(m)),
                 None => match open_pending_head_window(&repo, &head_oid) {
-                    Some((tips, m)) => {
-                        (true, if plan.only_merges { 0 } else { tips.len() }, Some(m))
-                    }
-                    None => (false, 0, None),
+                    Some((tips, base_oid, m)) => (
+                        Some(base_oid),
+                        if plan.only_merges { 0 } else { tips.len() },
+                        Some(m),
+                    ),
+                    None => (None, 0, None),
                 },
             }
         } else {
-            (false, 0usize, repo.open_any_valid_index(git_bin))
+            (None, 0usize, repo.open_any_valid_index(git_bin))
         };
         if let Some(m) = count_mapped {
-            let base_head = m.head_oid;
             let count_policy = QueryPolicy {
                 exclude_merges: plan.no_merges,
                 only_merges: plan.only_merges,
                 ..QueryPolicy::default()
             };
             let m = m.with_query_policy(count_policy);
-            if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) == 0 {
-                let counted = if plan.is_plain_head_walk {
-                    let target_hd = if used_pending { base_head } else { head_oid };
-                    m.count_cached_head_walk(&repo, &target_hd)
-                        .map(|n| n.saturating_add(extra_tips))
+            if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) == 0
+                && !repo.has_warn_worktree_gitattributes()
+            {
+                if plan.is_rev_list_left_right() {
+                    let lr = if plan.is_plain_head_walk {
+                        let target_hd = pending_base.unwrap_or(head_oid);
+                        m.count_cached_head_walk(&repo, &target_hd)
+                            .map(|n| (0usize, n.saturating_add(extra_tips)))
+                    } else {
+                        let gw = strip_meta_walk_args(&plan.walk_args, true);
+                        m.count_left_right_graph_walk(&repo, &gw, plan.had_dashdash)
+                    };
+                    if let Some((lc, rc)) = lr {
+                        let out_line = format!("{lc}\t{rc}\n");
+                        if let Some(code) = emit_accel_raw_or_fallback(out_line.as_bytes()) {
+                            std::mem::forget(m);
+                            return code;
+                        }
+                    }
                 } else {
-                    let gw = strip_meta_walk_args(&plan.walk_args, true);
-                    m.count_graph_walk(&repo, &gw, plan.had_dashdash)
-                        .or_else(|| {
-                            if gw.len() == 2
-                                && gw[0].as_encoded_bytes() == b"--first-parent"
-                                && gw[1].as_encoded_bytes() == b"HEAD"
-                                && let Some((tips, base_m)) =
-                                    open_pending_head_window(&repo, &head_oid)
-                            {
-                                let bh_hex = hex_oid(&base_m.head_oid);
-                                let base_m = base_m.with_query_policy(count_policy);
-                                let base_gw = vec![
-                                    OsString::from("--first-parent"),
-                                    OsString::from(bh_hex.as_str()),
-                                ];
-                                let extra = if plan.only_merges { 0 } else { tips.len() };
-                                base_m
-                                    .count_graph_walk(&repo, &base_gw, plan.had_dashdash)
-                                    .map(|n| n.saturating_add(extra))
-                            } else {
-                                None
-                            }
-                        })
-                };
-                if let Some(raw_cnt) = counted {
-                    let after_skip = raw_cnt.saturating_sub(plan.skip_count.unwrap_or(0));
-                    let final_cnt = plan.max_count.map_or(after_skip, |n| after_skip.min(n));
-                    let out_line = format!("{final_cnt}\n");
-                    if let Some(code) = emit_accel_raw_or_fallback(out_line.as_bytes()) {
-                        std::mem::forget(m);
-                        return code;
+                    let counted = if plan.is_plain_head_walk {
+                        let target_hd = pending_base.unwrap_or(head_oid);
+                        m.count_cached_head_walk(&repo, &target_hd)
+                            .map(|n| n.saturating_add(extra_tips))
+                    } else {
+                        let gw = strip_meta_walk_args(&plan.walk_args, true);
+                        m.count_graph_walk(&repo, &gw, plan.had_dashdash)
+                            .or_else(|| {
+                                if gw.len() == 2
+                                    && gw[0].as_encoded_bytes() == b"--first-parent"
+                                    && gw[1].as_encoded_bytes() == b"HEAD"
+                                    && let Some((tips, base_oid, base_m)) =
+                                        open_pending_head_window(&repo, &head_oid)
+                                {
+                                    let bh_hex = hex_oid(&base_oid);
+                                    let base_m = base_m.with_query_policy(count_policy);
+                                    let base_gw = vec![
+                                        OsString::from("--first-parent"),
+                                        OsString::from(bh_hex.as_str()),
+                                    ];
+                                    let extra = if plan.only_merges { 0 } else { tips.len() };
+                                    base_m
+                                        .count_graph_walk(&repo, &base_gw, plan.had_dashdash)
+                                        .map(|n| n.saturating_add(extra))
+                                } else {
+                                    None
+                                }
+                            })
+                    };
+                    if let Some(raw_cnt) = counted {
+                        let after_skip = raw_cnt.saturating_sub(plan.skip_count.unwrap_or(0));
+                        let final_cnt = plan.max_count.map_or(after_skip, |n| after_skip.min(n));
+                        let out_line = format!("{final_cnt}\n");
+                        if let Some(code) = emit_accel_raw_or_fallback(out_line.as_bytes()) {
+                            std::mem::forget(m);
+                            return code;
+                        }
                     }
                 }
             }
@@ -420,8 +450,90 @@ pub(crate) fn execute_accelerated_log(
             && !any_git_trace_enabled()
     };
 
+    if plan.is_rev_list_left_right() {
+        if can_direct_exec_passthrough(tiny_bounded_out) {
+            report_executed_route("guarded-passthrough");
+            guard::direct_exec_git(git_bin, raw_args, None);
+        }
+        report_executed_route("guarded-passthrough");
+        return run_git_supervised(git_bin, raw_args, None);
+    }
+
     if !use_index {
-        if index_allowed && repo_has_bdat {
+        if index_allowed
+            && plan.is_log()
+            && plan.has_pickaxe
+            && matches!(needle_plan, NeedlePlan::Unindexed)
+            && plan.is_plain_head_walk
+            && !plan.reverse
+            && !plan.follow
+            && plan.pathspecs.is_empty()
+            && plan.max_count.is_none()
+            && plan.in_memory_skip() == 0
+            && plan.skip_count.is_none()
+            && !plan.has_active_diff_filter()
+            && !has_dash_c
+            && !repo.has_ambiguous_head_ref()
+            && !any_git_trace_enabled()
+            && !std::io::stdout().is_terminal()
+            && matches!(
+                plan.cli_rename_limit.or(repo.cfg.rename_limit),
+                None | Some(Ok(..=0)) | Some(Ok(400..))
+            )
+            && let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+            && cpus >= 2
+            && let Some(m) = repo.open_warm_index()
+            && m.num_commits() >= 1_500
+            && (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) == 0
+            && !repo.has_warn_worktree_gitattributes()
+            && !((m.repo_flags & index::REPO_FLAG_HAS_GITLINKS) != 0
+                && repo.has_missing_dircache_gitattributes())
+            && !(repo.cfg.has_astextplain_textconv
+                && !plan.explicit_no_textconv
+                && (m.repo_flags & index::REPO_FLAG_MAY_NEED_ASTEXTPLAIN) != 0)
+            && (!plan.has_since_bound || (m.repo_flags & index::REPO_FLAG_CLOCK_SKEW) == 0)
+        {
+            let copy_det =
+                plan.cli_copy_count > 0 || (!plan.explicit_no_renames && repo.cfg.renames_copies);
+            let m = m.with_query_policy(QueryPolicy {
+                explicit_no_renames: plan.explicit_no_renames,
+                custom_rename_limit: false,
+                copy_detection: copy_det,
+                meta_plan: Some(&meta_plan),
+                meta_icase,
+                exclude_merges: plan.no_merges,
+                only_merges: plan.only_merges,
+                min_commit_ts: plan.min_commit_ts,
+                max_commit_ts: plan.max_commit_ts,
+            });
+            let is_fifo = stdout_is_fifo();
+            if let Some(fw) = m.filter_cached_head_walk(
+                &repo,
+                &head_oid,
+                &NeedlePlan::Unindexed,
+                include_merges,
+                icase_regex,
+            ) && fw.candidates.len() >= 1_024
+                && let workers = (fw.candidates.len() / 256).clamp(2, cpus.min(8))
+                && let Ok(fmt_mode) =
+                    parallel_render_separator(&plan, &repo, fw.candidates.len(), false, is_fifo)
+                && let Some(code) = stream_render(
+                    git_bin,
+                    &plan,
+                    &fw.candidates,
+                    fmt_mode,
+                    workers,
+                    false,
+                    is_fifo,
+                )
+            {
+                report_executed_route("accelerated-log (parallel-render)");
+                return code;
+            }
+        }
+        if index_allowed && (repo_has_bdat || plan.has_pickaxe) {
             index::maybe_spawn_background_autowarm(git_bin, &repo);
         }
         report_executed_route(if repo_has_bdat {
@@ -505,7 +617,7 @@ pub(crate) fn execute_accelerated_log(
     let early_pending = (raw_warm.is_none() && use_index && can_use_pending_window)
         .then(|| open_pending_head_window(&repo, &head_oid))
         .flatten();
-    if let Some((ref tips, _)) = early_pending
+    if let Some((ref tips, _, _)) = early_pending
         && tips.len() >= 4
     {
         index::maybe_spawn_background_autowarm(git_bin, &repo);
@@ -606,8 +718,8 @@ pub(crate) fn execute_accelerated_log(
     let (mapped_opt, pending_window) = match warm_pre {
         Some(m) => (Some(m), None),
         None if use_index => {
-            if let Some((tips, bm)) = early_pending {
-                (None, Some((tips, apply_query_policy(bm))))
+            if let Some((tips, base_oid, bm)) = early_pending {
+                (None, Some((tips, base_oid, apply_query_policy(bm))))
             } else {
                 (
                     load_or_update_index(git_bin, &repo, &plan.global_args, false)
@@ -628,7 +740,7 @@ pub(crate) fn execute_accelerated_log(
         let idx_flags = mapped_opt
             .as_ref()
             .map(|m| m.repo_flags)
-            .or_else(|| pending_window.as_ref().map(|(_, bm)| bm.repo_flags));
+            .or_else(|| pending_window.as_ref().map(|(_, _, bm)| bm.repo_flags));
         if idx_flags.is_none_or(|fl| (fl & index::REPO_FLAG_MAY_NEED_ASTEXTPLAIN) != 0)
             || pending_window.is_some()
         {
@@ -650,6 +762,7 @@ pub(crate) fn execute_accelerated_log(
         && m.num_commits() <= 512
         && !plan.reverse
         && path_set.is_none()
+        && range_path_set.is_none()
         && all_predicates_indexed
         && m.estimate_head_hit_permille(&repo, &head_oid, &needle_plan, include_merges, icase_regex)
             .is_some_and(|pm| pm >= 250)
@@ -664,8 +777,7 @@ pub(crate) fn execute_accelerated_log(
     let strip_skip_in_graph = in_mem_skip > 0 || plan.skip_count == Some(0);
 
     let mut verified_graph_revs = false;
-    let wo = if let Some((mut tip_oids, base_mapped)) = pending_window {
-        let base_head = base_mapped.head_oid;
+    let wo = if let Some((mut tip_oids, base_head, base_mapped)) = pending_window {
         if since_skew_safe(&base_mapped)
             && let Some(fw) = base_mapped.filter_cached_head_walk(
                 &repo,
@@ -791,10 +903,11 @@ pub(crate) fn execute_accelerated_log(
                             if !has_dash_c
                                 && !repo.has_ambiguous_head_ref()
                                 && since_skew_safe(&mapped)
+                                && !matches!(follow_whole_dag_plan, NeedlePlan::Unindexed)
                                 && let Some(fw) = mapped.filter_cached_head_walk(
                                     &repo,
                                     &head_oid,
-                                    &needle_plan,
+                                    &follow_whole_dag_plan,
                                     include_merges,
                                     icase_regex,
                                 )
@@ -922,6 +1035,7 @@ pub(crate) fn execute_accelerated_log(
     if (repo_flags & index::REPO_FLAG_WARN_GITATTR) != 0
         || missing_wt_gitattr_with_gitlinks
         || (plan.follow && stage1_walk_ran)
+        || repo.has_warn_worktree_gitattributes()
     {
         report_executed_route("guarded-passthrough");
         return run_git_supervised(git_bin, raw_args, None);
@@ -1458,6 +1572,11 @@ fn append_setup_key_prefix(
     ] {
         push_stamp(raw_key, &p);
     }
+    repo.for_each_nested_gitattributes_bounded(|nested_p| {
+        raw_key.extend_from_slice(nested_p.as_os_str().as_encoded_bytes());
+        raw_key.push(0);
+        push_stamp(raw_key, nested_p);
+    });
     if let Some(ref af) = repo.cfg.attributes_file {
         let resolved_af = if af.is_absolute() {
             af.clone()
@@ -1836,6 +1955,9 @@ fn can_skip_zero_hit_git_probe(
             .chain(plan.committer_patterns.iter())
         {
             if pat.contains(&0) {
+                return false;
+            }
+            if is_fixed && pat.windows(2).any(|w| w == b"\\E") {
                 return false;
             }
             if !is_fixed && !pat.is_empty() {

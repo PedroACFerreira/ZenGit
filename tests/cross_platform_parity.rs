@@ -745,9 +745,12 @@ fn cross_platform_poteto_worktrees_live_index_replace_and_plumbing() {
     repo.assert_parity(&["show-ref", "--verify", "refs/heads/missing-obj"]);
     let _ = fs::remove_file(&bad_ref);
 
-    // `-C ""` and `-C <file>` + ABBA `--bench --json`
+    // `-C ""` and `-C <file>` + v0.1.3 symmetric-diff / diff-names / implicit-HEAD blame + ABBA `--bench --json`
     repo.assert_parity(&["-C", "", "rev-parse", "HEAD"]);
     repo.assert_parity(&["-C", "src/m_0.rs", "rev-parse", "HEAD"]);
+    repo.assert_parity(&["rev-list", "--left-right", "--count", "HEAD~2...HEAD"]);
+    repo.assert_parity(&["diff", "--name-status", "HEAD~2..HEAD"]);
+    repo.assert_parity(&["blame", "-L", "1,1", "src/m_0.rs"]);
     let bench = repo.zgit(&["--bench", "--json", "--min-speedup", "0.01"]);
     assert!(bench.status.success());
     assert!(String::from_utf8_lossy(&bench.stdout).contains("\"protocol\":\"ABBAx3\""));
