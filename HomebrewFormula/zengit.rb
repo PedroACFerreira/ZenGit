@@ -1,7 +1,7 @@
 class Zengit < Formula
   desc "Drop-in read-only Git accelerator for git log -S/-G and coding agents"
   homepage "https://github.com/PedroACFerreira/ZenGit"
-  version "0.1.3"
+  version "0.1.4"
   license any_of: ["MIT", "Unlicense"]
 
   depends_on "git"
@@ -9,22 +9,22 @@ class Zengit < Formula
   on_macos do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "18c14e62fa8cae7a01f9d6c0e0d76efc2e18f7d1b8b318fed43b50f20af85df1"
+      sha256 "baa08d6f4b4e90bd7c26df4e83300397d6e07993407855e7982b23ba00603726"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "286d85cd691dbd813e90a8a8ad795c5b2b69252d46dd3d6aa7e1f054aba3d9f4"
+      sha256 "9bf1ccde8c3e115800327748d7018e4b49cd3e2620678590c59aa50c5e783676"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "bb9f6312559ccefe8fb7dc84795f2a58cbe7e5ad5ab9e6045b0b67bb795e87fb"
+      sha256 "e0a37fd5d5a82ea401e699e48c4143ed74bd87a871f22226d2ba2116f132c179"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "24fb841891713ff0424ffd2aaec2d9f79de984c80b2514c418d12ebd07add10c"
+      sha256 "fa9754c40abdc1f3651e2fa8d6ddd9d91edb1aef90f2ac6f136149fe2f0bc86b"
     end
   end
 
