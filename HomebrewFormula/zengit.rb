@@ -4,9 +4,9 @@ class Zengit < Formula
   license any_of: ["MIT", "Unlicense"]
   head "https://github.com/PedroACFerreira/ZenGit.git", branch: "main"
 
-  url "https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.2.tar.gz"
-  sha256 "3d8c8c2a027d716ae21c5bbe58d03280cfa8dc886b9f1b7a07845175390f2ffd"
-  version "0.1.2"
+  url "https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.3.tar.gz"
+  sha256 "393e31f2cf7ca28ae521e5e7118c8316395162ac48b5d5c078a7cf0f5ded45d6"
+  version "0.1.3"
 
   depends_on "rust" => :build
 
