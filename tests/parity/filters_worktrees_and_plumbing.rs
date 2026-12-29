@@ -2156,6 +2156,10 @@ fn merge_retention_and_plumbing_edge_cases() {
     wt_det.write_file("det_only.txt", b"DETACHED_ORPHAN_TOK\n");
     wt_det.commit_all("detached orphan commit");
 
+    // Ensure wall-clock second advances past the most recent commit timestamp so Git's
+    // `approxidate("a day ago")` (which evaluates to `time(NULL)`) cannot straddle a 1-second
+    // boundary between `git` and `zgit` invocations on slower CI runners.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
     assert!(r.zgit(&["--rebuild-index"]).status.success());
 
     let ours_p0 = format!("{c_ours_merge}^1");

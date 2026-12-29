@@ -986,11 +986,12 @@ fn v013_multi_model_audit_regressions_and_fastpaths() {
     r2.assert_parity(&["branch", "--contains", "main"]);
     r2.assert_parity(&["rev-list", "--left-right", "--count", "skew_br...cc_2"]);
 
-    // Dirty & staged worktree must bypass implicit-HEAD blame so `Not Committed Yet` matches stock git:
+    // Dirty & staged worktree must bypass implicit-HEAD blame so `Not Committed Yet` matches stock git
+    // (`-s` suppresses live `time(NULL)` seconds on `Not Committed Yet` lines to avoid wall-clock second rollover):
     r2.write_file("src/lib.rs", b"pub fn alpha() -> i32 {\n    999\n}\n");
-    r2.assert_parity(&["blame", "-L", "1,2", "src/lib.rs"]);
+    r2.assert_parity(&["blame", "-s", "-L", "1,2", "src/lib.rs"]);
     assert!(r2.git(&["add", "src/lib.rs"]).status.success());
-    r2.assert_parity(&["blame", "-L", "1,2", "src/lib.rs"]);
+    r2.assert_parity(&["blame", "-s", "-L", "1,2", "src/lib.rs"]);
     assert!(
         r2.git(&["checkout", "-q", "--", "src/lib.rs"])
             .status
@@ -1111,7 +1112,27 @@ fn v013_multi_model_audit_regressions_and_fastpaths() {
             .success()
     );
     assert!(r_big.zgit(&["--rebuild-index"]).status.success());
+    // Sub-group alternation `^rec_(5|750|1515)_val$` expands into 3 exact literals (`accelerated-log`),
+    // while character-class `^rec_[0-9]{4}_val$` / `^[0-9]{4}$` is unindexed and hits `parallel-render`:
     r_big.assert_parity(&["log", "--oneline", "-G", "^rec_(5|750|1515)_val$"]);
+    let v_alt = String::from_utf8_lossy(
+        &r_big
+            .zgit(&[
+                "--verify",
+                "log",
+                "--oneline",
+                "-G",
+                "^rec_(5|750|1515)_val$",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        v_alt.contains("accelerated-log"),
+        "expected accelerated-log on alternation -G, got:\n{v_alt}"
+    );
+    r_big.assert_parity(&["log", "--oneline", "-G", "^rec_151[0-9]_val$"]);
+    r_big.assert_parity(&["log", "--oneline", "-G", "[0-9]{4}"]);
     if std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -1119,13 +1140,7 @@ fn v013_multi_model_audit_regressions_and_fastpaths() {
     {
         let v_par = String::from_utf8_lossy(
             &r_big
-                .zgit(&[
-                    "--verify",
-                    "log",
-                    "--oneline",
-                    "-G",
-                    "^rec_(5|750|1515)_val$",
-                ])
+                .zgit(&["--verify", "log", "--oneline", "-G", "[0-9]{4}"])
                 .stdout,
         )
         .into_owned();
@@ -1327,7 +1342,7 @@ fn v013_pass2_multi_model_audit_regressions() {
     rc.commit_all("lf_commit");
     assert!(rc.zgit(&["--rebuild-index"]).status.success());
     fs::write(rc.root.join("line.txt"), b"alpha\r\nbeta\r\n").unwrap();
-    rc.assert_parity(&["blame", "line.txt"]);
+    rc.assert_parity(&["blame", "-s", "line.txt"]);
 
     // 4. Opus M3 (`diff --name-status` with trailing-slash gitlink pathspec `-- submod/`):
     let sub = TempRepo::new("v013_pass2_sub_child");
