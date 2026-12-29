@@ -318,7 +318,7 @@ fn macos_task_info(pid: u32) -> Option<MacProcTaskInfo> {
     }
     let (mut ti, need) =
         (MacProcTaskInfo::default(), std::mem::size_of::<MacProcTaskInfo>() as i32);
-    (unsafe { proc_pidinfo(pid as i32, 4, 0, (&mut ti as *mut _).cast(), need) } >= need)
+    (unsafe { proc_pidinfo(pid as i32, 4, 0, std::ptr::from_mut(&mut ti).cast(), need) } >= need)
         .then_some(ti)
 }
 

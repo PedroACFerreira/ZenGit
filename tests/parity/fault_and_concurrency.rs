@@ -196,15 +196,15 @@ fn algebraic_bloom_halving_gitlink_transitions_and_cli_plumbing_parity() {
         [&["-C", "rev-parse", "--verify", "-q", "main"][..], &["-C", "tag", "--verify", "v1"]]
     {
         let g = r.git(weird);
-        let z = Command::new(&git_shim)
-            .args(weird)
-            .current_dir(&r.root)
-            .env("ZGIT_GIT_BIN", stock_git())
-            .env("ZGIT_CACHE_DIR", &r.cache)
-            .env("LC_ALL", utf8_locale())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let z = super::harness::exec_output(
+            Command::new(&git_shim)
+                .args(weird)
+                .current_dir(&r.root)
+                .env("ZGIT_GIT_BIN", stock_git())
+                .env("ZGIT_CACHE_DIR", &r.cache)
+                .env("LC_ALL", utf8_locale())
+                .stdin(Stdio::null()),
+        );
         assert_eq!(
             (g.status.code(), &g.stdout, &g.stderr),
             (z.status.code(), &z.stdout, &z.stderr)

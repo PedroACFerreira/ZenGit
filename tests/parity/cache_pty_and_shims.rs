@@ -170,14 +170,14 @@ fn corrupt_cache_recovery_and_worktree_sidecars() {
     fs::write(&wrap_git, format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", zgit_bin().display())).unwrap();
     fs::set_permissions(&wrap_git, fs::Permissions::from_mode(0o755)).unwrap();
     r.git_ok(&["config", "alias.findmid", "log --oneline -S mid_section"]);
-    let alias_out = Command::new(&wrap_git)
-        .arg("findmid")
-        .current_dir(&r.root)
-        .env("PATH", format!("{}:/usr/bin:/bin", wrap_dir.display()))
-        .env("ZGIT_CACHE_DIR", &r.cache)
-        .env_remove("ZGIT_GIT_BIN")
-        .output()
-        .unwrap();
+    let alias_out = super::harness::exec_output(
+        Command::new(&wrap_git)
+            .arg("findmid")
+            .current_dir(&r.root)
+            .env("PATH", format!("{}:/usr/bin:/bin", wrap_dir.display()))
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .env_remove("ZGIT_GIT_BIN"),
+    );
     assert!(alias_out.status.success());
     assert_eq!(alias_out.stdout, r.git(&["log", "--oneline", "-S", "mid_section"]).stdout);
 

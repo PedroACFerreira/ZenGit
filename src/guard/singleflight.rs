@@ -305,7 +305,7 @@ fn boot_session_nonce() -> u64 {
             }
             let (mut tv, mut tv_len) =
                 (std::mem::zeroed::<libc::timeval>(), size_of::<libc::timeval>());
-            if sysctl(c"kern.boottime", (&mut tv as *mut _).cast(), &mut tv_len) {
+            if sysctl(c"kern.boottime", std::ptr::from_mut(&mut tv).cast(), &mut tv_len) {
                 let mut raw = [0u8; 16];
                 raw[..8].copy_from_slice(&(tv.tv_sec as i64).to_le_bytes());
                 raw[8..].copy_from_slice(&(tv.tv_usec as i64).to_le_bytes());

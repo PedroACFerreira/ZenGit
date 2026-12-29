@@ -1342,13 +1342,13 @@ fn sigchld_ign_autowarm_cloexec_split_graph_and_shim_backup() {
             fs::copy(&zgit, &z_cand).unwrap();
             fs::set_permissions(&z_cand, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                Command::new(&z_cand)
-                    .env("ZGIT_GIT_BIN", stock_git())
-                    .env("ZGIT_INSTALL_DIR", &fake_bin)
-                    .args(["--audit-agents", "--fix"])
-                    .status()
-                    .unwrap()
-                    .success()
+                super::harness::exec_status(
+                    Command::new(&z_cand)
+                        .env("ZGIT_GIT_BIN", stock_git())
+                        .env("ZGIT_INSTALL_DIR", &fake_bin)
+                        .args(["--audit-agents", "--fix"])
+                )
+                .success()
             );
         }
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

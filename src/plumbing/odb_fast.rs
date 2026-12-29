@@ -415,10 +415,8 @@ pub(super) fn try_accel_commit_show_or_log1(
                 i += 2;
                 continue;
             }
-            _ if let Some(v) =
-                b.strip_prefix(b"--format=").or_else(|| b.strip_prefix(b"--pretty=")) =>
-            {
-                fmt_raw = Some(v)
+            _ if b.starts_with(b"--format=") || b.starts_with(b"--pretty=") => {
+                fmt_raw = b.strip_prefix(b"--format=").or_else(|| b.strip_prefix(b"--pretty="));
             }
             _ if b.starts_with(b"-") || rev_arg.is_some() => return None,
             _ => rev_arg = Some(&sp.rest[i]),

@@ -60,7 +60,8 @@ fn macos_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
     }
     let mut bsi = ProcBsdShortInfo::default();
     let need = std::mem::size_of::<ProcBsdShortInfo>() as c_int;
-    if unsafe { proc_pidinfo(pid as c_int, 13, 0, (&mut bsi as *mut _).cast(), need) } < need
+    if unsafe { proc_pidinfo(pid as c_int, 13, 0, std::ptr::from_mut(&mut bsi).cast(), need) }
+        < need
         || bsi.pbsi_ppid <= 1
     {
         return None;

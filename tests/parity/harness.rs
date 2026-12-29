@@ -385,3 +385,29 @@ impl Drop for TempRepo {
         }
     }
 }
+
+pub(crate) fn exec_status(cmd: &mut Command) -> std::process::ExitStatus {
+    for _ in 0..50 {
+        match cmd.status() {
+            Ok(s) => return s,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => panic!("spawn failed: {e:?}"),
+        }
+    }
+    cmd.status().unwrap()
+}
+
+pub(crate) fn exec_output(cmd: &mut Command) -> std::process::Output {
+    for _ in 0..50 {
+        match cmd.output() {
+            Ok(o) => return o,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => panic!("spawn failed: {e:?}"),
+        }
+    }
+    cmd.output().unwrap()
+}
