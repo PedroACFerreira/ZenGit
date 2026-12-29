@@ -10,15 +10,16 @@ use crate::{
 };
 
 use super::{
-    COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE,
-    COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, MappedIndex, NONE_CID,
-    PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, RepoContext,
+    COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_RENAME_HEAVY,
+    COMMIT_FLAG_SATURATED, MappedIndex, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW,
+    RepoContext,
     probe::{PathSet, compile_probe, compile_query_gram},
 };
 
 impl MappedIndex {
     pub(super) fn any_cid_may_follow_rename(
         &self,
+        repo: &RepoContext,
         cids: &[usize],
         path_set: &PathSet,
         first_parent_merges: bool,
@@ -33,11 +34,19 @@ impl MappedIndex {
             diff_meta_path_grams4(DIFF_META_PATH_ADD, &exact[0].0).map(compile_query_gram);
 
         let words = self.words_slice();
+        let mut merge_cids: Vec<(usize, u16)> = Vec::new();
         for &cid in cids {
             let (w_off, n_words, fl) = self.meta_at(cid);
             if (fl & COMMIT_FLAG_MERGE) != 0 {
-                if first_parent_merges && self.commit_matches_path_set(cid, words, path_set) {
-                    return true;
+                if first_parent_merges {
+                    if self.commit_matches_path_set(cid, words, path_set) {
+                        return true;
+                    }
+                } else {
+                    if merge_cids.len() >= 64 {
+                        return true;
+                    }
+                    merge_cids.push((cid, fl));
                 }
                 continue;
             }
@@ -68,7 +77,10 @@ impl MappedIndex {
                 return true;
             }
         }
-        self.has_corrupt_block()
+        if self.has_corrupt_block() {
+            return true;
+        }
+        !self.follow_merges_cannot_rename(repo, &merge_cids, &exact[0].0)
     }
 
     pub fn jump_untouched_p0_chain(
@@ -342,7 +354,7 @@ impl MappedIndex {
         }
         let probe = compile_probe(needle)?;
         let snapshot_proves_absent = |snap_ps: Option<&PathSet>| -> bool {
-            !probe.uses_short
+            (!probe.uses_short || probe.long_only_branches.is_some())
                 && self
                     .filter_revs_matching_snapshot(&[c1, c2], needle, snap_ps, icase_regex)
                     .is_some_and(|keep| !keep.iter().any(|&k| k))
@@ -559,15 +571,12 @@ impl MappedIndex {
             {
                 return false;
             }
-            if (flags & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_CONTENT_SAT)) != 0
+            if (flags & COMMIT_FLAG_SATURATED) != 0
                 || (icase_regex && (flags & COMMIT_FLAG_ICASE_FOLD) != 0)
             {
                 return true;
             }
-            if probe.uses_short && (flags & COMMIT_FLAG_SHORT_SKIP) != 0 {
-                return true;
-            }
-            self.slice_matches_probe(w_off, n_words, words, &probe)
+            self.probe_matches_commit_content(w_off, n_words, flags, words, &probe)
         };
 
         let mut precomputed_hits: Option<Vec<u64>> = None;

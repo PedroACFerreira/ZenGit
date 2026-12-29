@@ -112,6 +112,7 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
         b"cat-file" => odb_fast::try_accel_blob_show(git_bin, &sp, true),
         b"rev-parse" => odb_fast::try_accel_rev_parse(git_bin, &sp),
         b"symbolic-ref" => odb_fast::try_accel_symbolic_ref(git_bin, &sp),
+        b"show-ref" => odb_fast::try_accel_show_ref(git_bin, &sp),
         b"ls-tree" => odb_fast::try_accel_ls_tree(git_bin, &sp),
         b"merge-base" => pruned::try_accel_merge_base(git_bin, &sp),
         b"tag" => pruned::try_accel_ref_filter(git_bin, args, pruned::RefSubcmd::Tag, &sp),
@@ -191,6 +192,24 @@ pub(super) fn default_paginate_on_tty(global_args: &[OsString]) -> bool {
         }
     }
     !no_pager
+}
+
+pub(super) fn global_args_safe_for_odb_fast(global_args: &[OsString]) -> bool {
+    let mut i = 0usize;
+    while i < global_args.len() {
+        let b = global_args[i].as_encoded_bytes();
+        if matches!(b, b"-P" | b"--no-pager" | b"--no-optional-locks") {
+            i += 1;
+        } else if matches!(b, b"-C" | b"-c") {
+            if i + 1 >= global_args.len() {
+                return false;
+            }
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn global_args_safe_for_quiet_setup(global_args: &[OsString]) -> bool {

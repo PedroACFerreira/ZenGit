@@ -5,18 +5,53 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ZenGit (zgit) | A drop-in git that remembers your repo's history</title>
   <meta name="description" content="A drop-in git that remembers your repo's history. Millisecond git log -S and -G (up to 177x faster) with output identical to stock git, zero writes inside .git/, and headless coding-agent supervision.">
+  <link rel="canonical" href="https://pedroacferreira.github.io/ZenGit/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="ZenGit (zgit) | A drop-in git that remembers your repo's history">
   <meta property="og:description" content="7.8 ms vs 642.6 ms searching 25,131 commits with git log -S. Zero writes inside .git/, identical output byte for byte.">
   <meta property="og:url" content="https://pedroacferreira.github.io/ZenGit/">
-  <meta property="og:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/assets/brand/social-card-dark.png">
+  <meta property="og:image" content="https://pedroacferreira.github.io/ZenGit/social-card-dark.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="ZenGit benchmark comparison against stock git across 25,131 commits: 7.8 ms vs 642.6 ms on git log -S.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ZenGit (zgit) | Drop-in git that remembers your history">
   <meta name="twitter:description" content="7.8 ms vs 642.6 ms searching 25,131 commits with git log -S. Zero writes inside .git/, identical output byte for byte.">
-  <meta name="twitter:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/assets/brand/social-card-dark.png">
+  <meta name="twitter:image" content="https://pedroacferreira.github.io/ZenGit/social-card-dark.png">
+  <meta name="twitter:image:alt" content="ZenGit benchmark comparison against stock git across 25,131 commits.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23141615'/%3E%3Cpath fill='%23F5F4EE' d='M5 6H27V10L12.5 22H27V26H5V22L19.5 10H5Z'/%3E%3Ccircle cx='24.5' cy='16' r='2.8' fill='%23B8F23A'/%3E%3C/svg%3E">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ZenGit",
+    "alternateName": "zgit",
+    "softwareVersion": "0.1.1",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "description": "A drop-in read-only git accelerator and headless coding-agent supervisor with an external Bloom and DAG commit index.",
+    "url": "https://pedroacferreira.github.io/ZenGit/",
+    "downloadUrl": "https://github.com/PedroACFerreira/ZenGit/releases",
+    "license": "https://opensource.org/licenses/MIT"
+  }
+  </script>
+  <script>
+    (function () {
+      var t = "light";
+      try {
+        var s = localStorage.getItem("zengit-theme");
+        if (s === "dark" || s === "light") {
+          t = s;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          t = "dark";
+        }
+      } catch (_) {}
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
   <style>
     :root, [data-theme="light"] {
+      color-scheme: light;
       --bg: #F5F4EE;
       --surface: #ECEAE1;
       --panel: #FAF9F5;
@@ -32,6 +67,7 @@
       --warn-bg: #EFECE2;
     }
     [data-theme="dark"] {
+      color-scheme: dark;
       --bg: #111214;
       --surface: #171A1E;
       --panel: #1D2127;
@@ -47,7 +83,7 @@
       --warn-bg: #16191D;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+    html { font-size: 100%; -webkit-text-size-adjust: 100%; }
     body {
       background: var(--bg);
       color: var(--ink);
@@ -61,6 +97,10 @@
     }
     a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
     a:hover { color: var(--accent); }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
 
     .wrap {
       max-width: 1220px;
@@ -80,8 +120,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 60px;
-      gap: 16px;
+      min-height: 60px;
+      gap: 12px;
     }
     .brand {
       display: inline-flex;
@@ -91,6 +131,7 @@
       font-weight: 700;
       font-size: 1.15rem;
       letter-spacing: -0.02em;
+      min-height: 44px;
     }
     .brand svg { width: 28px; height: 28px; flex-shrink: 0; }
     .brand-tag {
@@ -107,20 +148,31 @@
       gap: 18px;
       font-size: 0.9rem;
     }
-    .nav-links a { text-decoration: none; color: var(--muted); font-weight: 500; }
+    .nav-links a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      text-decoration: none;
+      color: var(--muted);
+      font-weight: 500;
+    }
     .nav-links a:hover { color: var(--ink); }
     .theme-btn {
-      min-height: 36px;
+      min-height: 38px;
       padding: 0 12px;
       border: 1px solid var(--rule);
       background: var(--panel);
       color: var(--ink);
       border-radius: 6px;
-      font-size: 0.82rem;
+      font-size: 0.84rem;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
     .theme-btn:hover { border-color: var(--accent); }
+    .mobile-sec-nav {
+      display: none;
+    }
 
     /* Hero */
     .hero {
@@ -147,11 +199,12 @@
     .eyebrow-dot {
       width: 8px;
       height: 8px;
+      flex-shrink: 0;
       border-radius: 50%;
       background: var(--accent);
     }
     h1 {
-      font-size: clamp(2.15rem, 4vw, 3.25rem);
+      font-size: clamp(2.05rem, 4vw, 3.25rem);
       line-height: 1.08;
       letter-spacing: -0.03em;
       font-weight: 750;
@@ -181,9 +234,9 @@
       margin-bottom: 10px;
     }
     .tab-btn {
-      min-height: 32px;
-      padding: 4px 10px;
-      font-size: 0.78rem;
+      min-height: 34px;
+      padding: 5px 11px;
+      font-size: 0.8rem;
       font-weight: 600;
       border: 1px solid var(--rule);
       background: var(--panel);
@@ -212,20 +265,22 @@
     }
     .cmd-text {
       font-size: 0.82rem;
-      overflow-x: auto;
-      white-space: nowrap;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
       color: var(--ink);
       min-width: 0;
       flex: 1;
     }
     .copy-btn {
-      min-height: 32px;
+      min-height: 34px;
+      min-width: 68px;
       padding: 0 11px;
       border: 1px solid var(--rule);
       background: var(--surface);
       color: var(--ink);
       border-radius: 5px;
-      font-size: 0.76rem;
+      font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
       flex-shrink: 0;
@@ -233,8 +288,9 @@
     .copy-btn:hover { border-color: var(--accent); }
     .install-note {
       margin-top: 8px;
-      font-size: 0.78rem;
+      font-size: 0.84rem;
       color: var(--muted);
+      overflow-wrap: anywhere;
     }
 
     /* Hero KPI strip */
@@ -256,12 +312,12 @@
       line-height: 1.15;
     }
     .kpi-lbl {
-      font-size: 0.84rem;
+      font-size: 0.88rem;
       font-weight: 650;
       margin-top: 3px;
     }
     .kpi-sub {
-      font-size: 0.75rem;
+      font-size: 0.76rem;
       color: var(--muted);
       margin-top: 2px;
     }
@@ -272,23 +328,25 @@
       border: 1px solid var(--rule);
       border-radius: 10px;
       padding: 16px;
+      scroll-margin-top: 76px;
     }
     .sim-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 8px;
       margin-bottom: 10px;
     }
     .sim-title {
-      font-size: 0.86rem;
+      font-size: 0.9rem;
       font-weight: 700;
       display: flex;
       align-items: center;
       gap: 8px;
     }
     .badge {
-      font-size: 0.73rem;
+      font-size: 0.76rem;
       padding: 2px 8px;
       border-radius: 4px;
       background: var(--accent-soft);
@@ -302,9 +360,9 @@
       margin-bottom: 10px;
     }
     .preset-btn {
-      min-height: 30px;
-      padding: 3px 9px;
-      font-size: 0.75rem;
+      min-height: 32px;
+      padding: 4px 9px;
+      font-size: 0.76rem;
       border: 1px solid var(--rule);
       background: var(--panel);
       color: var(--ink);
@@ -320,26 +378,29 @@
       display: flex;
       gap: 8px;
       margin-bottom: 10px;
+      min-width: 0;
     }
     .flag-select {
-      min-height: 36px;
+      min-height: 38px;
       padding: 0 8px;
       border: 1px solid var(--rule);
       background: var(--panel);
       color: var(--ink);
       border-radius: 6px;
-      font-size: 0.82rem;
+      font-size: 0.84rem;
       font-weight: 600;
+      flex-shrink: 0;
     }
     .needle-input {
       flex: 1;
-      min-height: 36px;
+      min-width: 0;
+      min-height: 38px;
       padding: 0 10px;
       border: 1px solid var(--rule);
       background: var(--panel);
       color: var(--ink);
       border-radius: 6px;
-      font-size: 0.84rem;
+      font-size: 0.86rem;
     }
     .grams-box {
       display: flex;
@@ -348,7 +409,7 @@
       gap: 5px;
       min-height: 28px;
       margin-bottom: 10px;
-      font-size: 0.75rem;
+      font-size: 0.82rem;
       color: var(--muted);
     }
     .gram-chip {
@@ -357,7 +418,7 @@
       background: var(--panel);
       border: 1px solid var(--rule);
       color: var(--ink);
-      font-size: 0.74rem;
+      font-size: 0.76rem;
     }
     .commit-grid {
       display: grid;
@@ -386,7 +447,7 @@
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
-      font-size: 0.78rem;
+      font-size: 0.82rem;
     }
     .sim-stat {
       background: var(--panel);
@@ -394,13 +455,14 @@
       border-radius: 6px;
       padding: 8px 10px;
     }
-    .sim-stat-k { color: var(--muted); font-size: 0.71rem; }
-    .sim-stat-v { font-weight: 700; margin-top: 2px; }
+    .sim-stat-k { color: var(--muted); font-size: 0.76rem; }
+    .sim-stat-v { font-weight: 700; margin-top: 2px; font-size: 0.8rem; }
 
     /* Generic sections */
     section.block {
       padding: 40px 0;
       border-bottom: 1px solid var(--rule);
+      scroll-margin-top: 76px;
     }
     .sec-head {
       display: flex;
@@ -461,7 +523,7 @@
       grid-template-columns: 58px 1fr 148px;
       align-items: center;
       gap: 10px;
-      font-size: 0.76rem;
+      font-size: 0.78rem;
       margin-top: 5px;
     }
     .b-track {
@@ -484,12 +546,13 @@
       display: flex;
       flex-direction: column;
       gap: 11px;
-      font-size: 0.86rem;
+      font-size: 0.88rem;
     }
     .honest-list li {
       padding-top: 10px;
       border-top: 1px solid var(--rule);
       color: var(--muted);
+      overflow-wrap: anywhere;
     }
     .honest-list li:first-child { border-top: none; padding-top: 0; }
     .honest-list strong { color: var(--ink); display: block; margin-bottom: 2px; }
@@ -520,7 +583,7 @@
       background: var(--panel);
     }
     .mode-kicker {
-      font-size: 0.73rem;
+      font-size: 0.76rem;
       font-weight: 700;
       color: var(--accent);
       text-transform: uppercase;
@@ -532,8 +595,9 @@
       margin: 3px 0;
     }
     .mode-desc {
-      font-size: 0.83rem;
+      font-size: 0.88rem;
       color: var(--muted);
+      overflow-wrap: anywhere;
     }
     .diagram-stage {
       background: var(--surface);
@@ -560,26 +624,27 @@
       border-color: var(--accent);
     }
     .pipe-step {
-      font-size: 0.72rem;
+      font-size: 0.76rem;
       color: var(--muted);
       font-weight: 700;
       text-transform: uppercase;
     }
     .pipe-label {
-      font-size: 0.88rem;
+      font-size: 0.9rem;
       font-weight: 700;
       margin: 4px 0;
     }
     .pipe-detail {
-      font-size: 0.78rem;
+      font-size: 0.88rem;
       color: var(--muted);
+      overflow-wrap: anywhere;
     }
     .term-box {
       background: var(--panel);
       border: 1px solid var(--rule);
       border-radius: 7px;
       padding: 12px 14px;
-      font-size: 0.79rem;
+      font-size: 0.8rem;
       line-height: 1.55;
       overflow-x: auto;
       white-space: pre;
@@ -605,18 +670,19 @@
       margin-bottom: 4px;
     }
     .arch-title {
-      font-size: 0.9rem;
+      font-size: 0.92rem;
       font-weight: 700;
       margin-bottom: 4px;
     }
     .arch-body {
-      font-size: 0.8rem;
+      font-size: 0.88rem;
       color: var(--muted);
+      overflow-wrap: anywhere;
     }
 
     footer {
       padding: 26px 0 34px;
-      font-size: 0.84rem;
+      font-size: 0.88rem;
       color: var(--muted);
     }
     .foot-row {
@@ -631,6 +697,10 @@
       flex-wrap: wrap;
       gap: 16px;
     }
+    .foot-links a {
+      display: inline-flex;
+      align-items: center;
+    }
 
     @media (max-width: 960px) {
       .hero-grid, .bench-layout, .guard-grid {
@@ -640,11 +710,70 @@
         grid-template-columns: repeat(2, 1fr);
       }
     }
+
+    /* Touch & phone ergonomics (portrait phones + landscape phones up to 920px) */
+    @media (max-width: 640px), ((pointer: coarse) and (max-width: 920px)) {
+      .theme-btn, .tab-btn, .copy-btn, .preset-btn {
+        min-height: 44px;
+        padding-left: 12px;
+        padding-right: 12px;
+        font-size: 0.875rem;
+      }
+      .eyebrow, .sim-stat-k, .kpi-lbl {
+        font-size: 0.875rem;
+      }
+      .flag-select, .needle-input {
+        min-height: 44px;
+        font-size: 1rem;
+      }
+      .foot-links {
+        gap: 8px 16px;
+      }
+      .foot-links a {
+        min-height: 44px;
+        padding: 6px 0;
+      }
+      .install-note, .honest-list, .mode-desc, .pipe-detail, .arch-body, footer {
+        font-size: 0.92rem;
+      }
+      .grams-box {
+        font-size: 0.88rem;
+      }
+    }
+
     @media (max-width: 640px) {
       .wrap { padding: 0 16px; }
+      .nav { min-height: 54px; gap: 8px; }
+      .brand { gap: 7px; font-size: 1.05rem; }
+      .brand svg { width: 24px; height: 24px; }
+      .nav-links { gap: 10px; }
       .nav-links a.hide-sm { display: none; }
+      .mobile-sec-nav {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        padding: 0 16px 8px;
+      }
+      .mobile-sec-nav a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 6px;
+        font-size: 0.875rem;
+        font-weight: 600;
+        text-decoration: none;
+        color: var(--muted);
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 6px;
+        white-space: nowrap;
+      }
+      .mobile-sec-nav a:hover { color: var(--ink); border-color: var(--accent); }
+      section.block, .sim-card { scroll-margin-top: 118px; }
+      section.block { padding: 24px 0; }
       .hero { padding: 20px 0 24px; }
-      section.block { padding: 22px 0; }
+      .lede { font-size: 1rem; }
       .sec-head { margin-bottom: 14px; gap: 10px; }
       .kpi-row, .sim-stats, .pipe-flow, .arch-grid {
         grid-template-columns: 1fr;
@@ -652,23 +781,53 @@
       .commit-grid {
         grid-template-columns: repeat(16, 1fr);
       }
+      .cmd-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .cmd-text {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .copy-btn {
+        width: 100%;
+      }
       .b-top {
         flex-direction: column;
         gap: 4px;
       }
       .b-cmd {
-        word-break: break-word;
+        overflow-wrap: anywhere;
       }
       .b-bar-line {
-        grid-template-columns: 46px 1fr 112px;
-        gap: 6px;
+        grid-template-columns: 52px 1fr;
+        gap: 4px 8px;
+      }
+      .b-metric {
+        grid-column: 1 / -1;
+        text-align: right;
       }
       .term-box {
         white-space: pre-wrap;
-        word-break: break-word;
+        overflow-wrap: anywhere;
       }
-      .tab-btn, .preset-btn, .copy-btn, .theme-btn {
-        min-height: 40px;
+    }
+
+    @media (max-width: 400px) {
+      .sim-input-row {
+        flex-direction: column;
+      }
+      .flag-select, .needle-input {
+        width: 100%;
+      }
+      .brand-tag {
+        display: none;
+      }
+      .nav-links a.gh-top {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 6px;
       }
     }
   </style>
@@ -685,16 +844,21 @@
           <circle cx="22.5" cy="19" r="3" fill="var(--accent)"/>
         </svg>
         <span>ZenGit</span>
-        <span class="brand-tag mono">v0.1.0</span>
+        <span class="brand-tag mono">v0.1.1</span>
       </a>
       <div class="nav-links">
         <a class="hide-sm" href="#benchmarks">Benchmarks</a>
         <a class="hide-sm" href="#agents">Agent Guard</a>
         <a class="hide-sm" href="#architecture">Architecture</a>
-        <a href="https://github.com/PedroACFerreira/ZenGit">GitHub</a>
-        <button class="theme-btn" id="themeToggle" type="button" aria-label="Switch color theme">Dark theme</button>
+        <a class="gh-top" href="https://github.com/PedroACFerreira/ZenGit">GitHub</a>
+        <button class="theme-btn" id="themeToggle" type="button">Dark theme</button>
       </div>
     </div>
+    <nav class="mobile-sec-nav" aria-label="Page sections">
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#agents">Agent Guard</a>
+      <a href="#architecture">Architecture</a>
+    </nav>
   </header>
 
   <main id="top">
@@ -714,13 +878,13 @@
           </p>
 
           <div class="install-card">
-            <div class="install-tabs" role="tablist" aria-label="Install method">
-              <button class="tab-btn active" type="button" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --auto" data-note="Installs zgit to ~/.local/bin and atomically links ~/.local/bin/git -> zgit (reversible with --uninstall).">Auto-wire (shells + agents)</button>
-              <button class="tab-btn" type="button" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash" data-note="Installs ~/.local/bin/zgit side-by-side without touching your system git binary.">Side-by-side</button>
-              <button class="tab-btn" type="button" data-cmd="irm https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.ps1 | iex" data-note="Installs zgit.exe on Windows (x86_64 and ARM64) into %USERPROFILE%\.local\bin and updates user PATH.">Windows (PowerShell)</button>
-              <button class="tab-btn" type="button" data-cmd="cargo install --locked --git https://github.com/PedroACFerreira/ZenGit zengit" data-note="Builds from source with Rust 1.89+ (3 direct crates, pure-Rust zlib-rs, zero C build dependencies).">Cargo</button>
-              <button class="tab-btn" type="button" data-cmd="nix profile install github:PedroACFerreira/ZenGit" data-note="Reproducible flake build for Linux and macOS.">Nix</button>
-              <button class="tab-btn" type="button" data-cmd="brew tap pedroacferreira/zengit https://github.com/PedroACFerreira/ZenGit && brew install --HEAD pedroacferreira/zengit/zengit" data-note="Builds and installs zgit via Homebrew on macOS and Linux.">Homebrew</button>
+            <div class="install-tabs" role="group" aria-label="Install method">
+              <button class="tab-btn active" type="button" aria-pressed="true" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --auto" data-note="Installs zgit to ~/.local/bin and atomically links ~/.local/bin/git -> zgit (reversible with --uninstall).">Auto-wire (shells + agents)</button>
+              <button class="tab-btn" type="button" aria-pressed="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash" data-note="Installs ~/.local/bin/zgit side-by-side without touching your system git binary.">Side-by-side</button>
+              <button class="tab-btn" type="button" aria-pressed="false" data-cmd="irm https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.ps1 | iex" data-note="Installs zgit.exe on Windows (x86_64 and ARM64) into %USERPROFILE%\.local\bin and updates user PATH.">Windows (PowerShell)</button>
+              <button class="tab-btn" type="button" aria-pressed="false" data-cmd="cargo install --locked --git https://github.com/PedroACFerreira/ZenGit zengit" data-note="Builds from source with Rust 1.89+ (3 direct crates, pure-Rust zlib-rs, zero C build dependencies).">Cargo</button>
+              <button class="tab-btn" type="button" aria-pressed="false" data-cmd="nix profile install github:PedroACFerreira/ZenGit" data-note="Reproducible flake build for Linux and macOS.">Nix</button>
+              <button class="tab-btn" type="button" aria-pressed="false" data-cmd="brew tap pedroacferreira/zengit https://github.com/PedroACFerreira/ZenGit && brew install pedroacferreira/zengit/zengit" data-note="Builds and installs the pinned ZenGit release via Homebrew on macOS and Linux.">Homebrew</button>
             </div>
             <div class="cmd-row">
               <code class="cmd-text" id="installCmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --auto</code>
@@ -748,21 +912,21 @@
           </div>
         </div>
 
-        <!-- Interactive 4-Gram Bloom Commit Filter Visualizer -->
-        <div class="sim-card" aria-label="Interactive 4-gram Bloom history filter">
+        <!-- Interactive Bloom Commit Filter Visualizer -->
+        <div class="sim-card" id="simulator" aria-label="Interactive Bloom history filter">
           <div class="sim-head">
             <div class="sim-title">
-              <span>Interactive ZGITIDX1 4-Gram Commit Filter</span>
+              <span>Interactive ZGITIDX1 Bloom Commit Filter</span>
             </div>
             <span class="badge mono" id="simRouteBadge">AcceleratedLog</span>
           </div>
 
-          <div class="preset-row">
-            <button class="preset-btn mono active" type="button" data-flag="-S" data-q="sym_0350_005">-S sym_0350_005</button>
-            <button class="preset-btn mono" type="button" data-flag="-S" data-q="zzz_missing_404">-S zzz_missing_404</button>
-            <button class="preset-btn mono" type="button" data-flag="-G" data-q="sym_035[0-3]_005">-G 'sym_035[0-3]_005'</button>
-            <button class="preset-btn mono" type="button" data-flag="-S" data-q="WalkParallel">-S WalkParallel</button>
-            <button class="preset-btn mono" type="button" data-flag="-S" data-q="x">-S x (1B fallback)</button>
+          <div class="preset-row" role="group" aria-label="Preset queries">
+            <button class="preset-btn mono active" type="button" aria-pressed="true" data-flag="-S" data-q="sym_0350_005">-S sym_0350_005</button>
+            <button class="preset-btn mono" type="button" aria-pressed="false" data-flag="-S" data-q="zzz_missing_404">-S zzz_missing_404</button>
+            <button class="preset-btn mono" type="button" aria-pressed="false" data-flag="-G" data-q="sym_035[0-3]_005">-G 'sym_035[0-3]_005'</button>
+            <button class="preset-btn mono" type="button" aria-pressed="false" data-flag="-S" data-q="WalkParallel">-S WalkParallel</button>
+            <button class="preset-btn mono" type="button" aria-pressed="false" data-flag="-S" data-q="x">-S x (1B fallback)</button>
           </div>
 
           <div class="sim-input-row">
@@ -777,7 +941,7 @@
 
           <div class="commit-grid" id="commitGrid" role="img" aria-label="128 commit blocks representing 25,131 commits"></div>
 
-          <div class="sim-stats">
+          <div class="sim-stats" aria-live="polite">
             <div class="sim-stat">
               <div class="sim-stat-k">Commits pruned</div>
               <div class="sim-stat-v mono" id="statPruned">25,130 / 25,131</div>
@@ -802,10 +966,10 @@
             <h2>Measured speed and memory across 25k-commit and production repositories</h2>
             <p class="sec-sub">AMD Ryzen 9 9950X3D, Fedora Linux x86_64, 20-run hyperfine mean against stock git 2.56.1. Every output verified byte-for-byte via <code>zgit --verify</code>.</p>
           </div>
-          <div class="install-tabs" id="benchTabs" role="tablist" aria-label="Benchmark dataset">
-            <button class="tab-btn active" type="button" data-suite="scale25k">25,131-commit repo</button>
-            <button class="tab-btn" type="button" data-suite="zengrep">ZenGrep Rust repo (2,395 commits)</button>
-            <button class="tab-btn" type="button" data-suite="patches">Parallel -p patches (6,076 commits)</button>
+          <div class="install-tabs" id="benchTabs" role="group" aria-label="Benchmark dataset">
+            <button class="tab-btn active" type="button" aria-pressed="true" data-suite="scale25k">25,131-commit repo</button>
+            <button class="tab-btn" type="button" aria-pressed="false" data-suite="zengrep">ZenGrep Rust repo (2,395 commits)</button>
+            <button class="tab-btn" type="button" aria-pressed="false" data-suite="patches">Parallel -p patches (6,076 commits)</button>
           </div>
         </div>
 
@@ -823,7 +987,7 @@
             <ul class="honest-list">
               <li>
                 <strong>1-byte needles or unconstrained regexes</strong>
-                Single-line <code>-S</code> indexes down to 2-byte and 3-byte needles; 1-byte <code>-S x</code> or unconstrained <code>-G '.*'</code> skip the index cleanly and run stock <code>git</code>.
+                Single-line <code>-S</code> indexes down to 2-byte and 3-byte needles (plus 4 to 7-byte dual-domain probes); 1-byte <code>-S x</code> or unconstrained <code>-G '.*'</code> skip the index cleanly and run stock <code>git</code>.
               </li>
               <li>
                 <strong>Ubiquitous tokens matching most commits</strong>
@@ -848,26 +1012,26 @@
         <div class="sec-head">
           <div>
             <h2>Headless supervision for autonomous coding agents</h2>
-            <p class="sec-sub">Claude Code, Codex, Cursor, Grok CLI, and OpenCode spawn thousands of background <code>git</code> processes over pipes. Click each scenario to inspect how <code>zgit</code> handles it.</p>
+            <p class="sec-sub">Claude Code, Codex, Cursor, Grok CLI, and OpenCode spawn thousands of background <code>git</code> processes over pipes. Select each scenario to inspect how <code>zgit</code> handles it.</p>
           </div>
         </div>
 
         <div class="guard-grid">
-          <div class="mode-stack" role="tablist" aria-label="Supervision scenarios">
-            <button class="mode-card active" type="button" data-mode="orphan">
+          <div class="mode-stack" role="group" aria-label="Supervision scenarios">
+            <button class="mode-card active" type="button" aria-pressed="true" data-mode="orphan">
               <div class="mode-kicker mono">01  Non-TTY Pipe Guard</div>
               <div class="mode-name">Timed-out agent leaves an orphaned git log -p</div>
-              <div class="mode-desc">Detects parent death (/proc/&lt;ppid&gt;/cmdline or PID 1 adoption) plus stalled pipe progress and reaps wedged children cleanly.</div>
+              <div class="mode-desc">Detects parent death (/proc/&lt;ppid&gt;/cmdline or PID 1 adoption) plus stalled pipe progress on Unix and reaps wedged children cleanly.</div>
             </button>
-            <button class="mode-card" type="button" data-mode="storm">
+            <button class="mode-card" type="button" aria-pressed="false" data-mode="storm">
               <div class="mode-kicker mono">02  ZGITFLT8 Singleflight</div>
               <div class="mode-name">16 concurrent empty-tree git diff --numstat calls</div>
-              <div class="mode-desc">Linearizable start-after-arrival coalescing shares one live git run across simultaneous statusline and hook invocations.</div>
+              <div class="mode-desc">Linearizable start-after-arrival coalescing shares one live git run across simultaneous headless statusline and hook pipes.</div>
             </button>
-            <button class="mode-card" type="button" data-mode="mutation">
+            <button class="mode-card" type="button" aria-pressed="false" data-mode="mutation">
               <div class="mode-kicker mono">03  Zero-Risk Write &amp; TTY Handoff</div>
               <div class="mode-name">git commit, rebase, push, or interactive less pager</div>
-              <div class="mode-desc">Mutating commands and non-indexed interactive sessions immediately execvp into stock git with zero resident wrapper process.</div>
+              <div class="mode-desc">Mutating commands and non-indexed interactive sessions hand off directly to stock git (execvp on Unix; direct child spawn on Windows).</div>
             </button>
           </div>
 
@@ -902,12 +1066,12 @@
           <div class="arch-item">
             <div class="arch-file mono">src/log_engine.rs + render.rs</div>
             <div class="arch-title">Strict exactness &amp; streaming</div>
-            <div class="arch-body">16 MiB .rodata loop marker, unified global/worktree ConfigFacts INI validator, bounded-backpressure -p streamer, and multi-locale rename-warning dedup.</div>
+            <div class="arch-body">16-byte .rodata loop marker (scanned up to 16 MiB), unified global/worktree ConfigFacts INI validator, bounded-backpressure -p streamer, and multi-locale rename-warning dedup.</div>
           </div>
           <div class="arch-item">
             <div class="arch-file mono">src/guard.rs + tools.rs</div>
             <div class="arch-title">Orphan, TTY &amp; audit tools</div>
-            <div class="arch-body">pidfd / SIGCHLD self-pipe / kqueue headless orphan reaper, direct TTY execvp, 1,024-slot ZGITFLT8 singleflight, plus built-in --doctor, --verify, --bench, and --audit-agents.</div>
+            <div class="arch-body">pidfd / SIGCHLD self-pipe / kqueue headless orphan reaper, direct TTY handoff, 1,024-slot ZGITFLT8 singleflight, plus built-in --doctor, --verify, --bench, and --audit-agents.</div>
           </div>
         </div>
       </div>
@@ -935,10 +1099,6 @@
         const dark = root.getAttribute("data-theme") === "dark";
         themeBtn.textContent = dark ? "Light theme" : "Dark theme";
       }
-      try {
-        const saved = localStorage.getItem("zengit-theme");
-        if (saved === "dark" || saved === "light") root.setAttribute("data-theme", saved);
-      } catch (_) {}
       syncThemeBtn();
       themeBtn.addEventListener("click", function () {
         const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
@@ -947,25 +1107,63 @@
         syncThemeBtn();
       });
 
+      function setGroupActive(buttons, activeBtn) {
+        buttons.forEach(function (b) {
+          const isAct = b === activeBtn;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
+      }
+
       // Install tabs & copy
       const cmdEl = document.getElementById("installCmd");
       const noteEl = document.getElementById("installNote");
       const copyBtn = document.getElementById("copyBtn");
-      document.querySelectorAll(".install-card .tab-btn").forEach(function (btn) {
+      const installBtns = Array.prototype.slice.call(document.querySelectorAll(".install-card .tab-btn"));
+      let copyTimer = null;
+      function resetCopyBtn() {
+        if (copyTimer) {
+          clearTimeout(copyTimer);
+          copyTimer = null;
+        }
+        copyBtn.textContent = "Copy";
+      }
+      installBtns.forEach(function (btn) {
         btn.addEventListener("click", function () {
-          document.querySelectorAll(".install-card .tab-btn").forEach(function (b) { b.classList.remove("active"); });
-          btn.classList.add("active");
+          setGroupActive(installBtns, btn);
           cmdEl.textContent = btn.getAttribute("data-cmd");
           noteEl.textContent = btn.getAttribute("data-note");
+          resetCopyBtn();
         });
       });
       copyBtn.addEventListener("click", function () {
         const txt = cmdEl.textContent || "";
+        function markCopied() {
+          resetCopyBtn();
+          copyBtn.textContent = "Copied";
+          copyTimer = setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
+        }
+        function fallbackSelect() {
+          try {
+            const r = document.createRange();
+            r.selectNodeContents(cmdEl);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(r);
+            if (document.execCommand && document.execCommand("copy")) {
+              sel.removeAllRanges();
+              markCopied();
+              return;
+            }
+          } catch (_) {}
+          resetCopyBtn();
+          copyBtn.textContent = "Selected";
+          copyTimer = setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
+        }
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(function () {
-            copyBtn.textContent = "Copied";
-            setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
-          });
+          navigator.clipboard.writeText(txt).then(markCopied, fallbackSelect);
+        } else {
+          fallbackSelect();
         }
       });
 
@@ -979,6 +1177,7 @@
       const survEl = document.getElementById("statSurvived");
       const timeLabelEl = document.getElementById("statTimeLabel");
       const timeEl = document.getElementById("statTime");
+      const presetBtns = Array.prototype.slice.call(document.querySelectorAll(".preset-btn"));
 
       const CELLS = 128;
       const TOTAL_COMMITS = 25131;
@@ -997,24 +1196,62 @@
         "-S:WalkParallel": { total: 2395, hits: [12, 37, 64, 83, 102, 118, 124], surv: 7, time: "62.0 ms vs 160.7 ms (ZenGrep)" }
       };
 
-      function extractGrams(flag, raw) {
-        let cleaned = raw;
-        if (flag === "-G") {
-          cleaned = raw.replace(/\[[^\]]+\]/g, "#").replace(/[.*+?^${}()|\\]/g, "#");
-        }
-        const grams = [];
-        const parts = flag === "-G" ? cleaned.split("#") : [cleaned];
-        parts.forEach(function (seg) {
+      function extractRegexBranchGrams(branch) {
+        const cleaned = branch
+          .replace(/\\[bBAZz<>wWdDsS]/g, "#")
+          .replace(/\\(.)/g, "$1")
+          .replace(/\[[^\]]+\]/g, "#")
+          .replace(/\{[0-9,]+\}/g, "#")
+          .replace(/[.*+?^$()]/g, "#");
+        const out = [];
+        cleaned.split("#").forEach(function (seg) {
           if (seg.length >= 4) {
-            for (let i = 0; i + 4 <= seg.length && grams.length < 7; i++) {
+            for (let i = 0; i + 4 <= seg.length && out.length < 7; i++) {
               const g = seg.slice(i, i + 4);
-              if (grams.indexOf(g) === -1) grams.push(g);
+              if (out.indexOf(g) === -1) out.push(g);
             }
-          } else if (flag === "-S" && (seg.length === 2 || seg.length === 3)) {
-            grams.push(seg);
           }
         });
-        return grams;
+        return out;
+      }
+
+      function extractGrams(flag, raw) {
+        if (!raw) return { mode: "none", grams: [] };
+        if (flag === "-G") {
+          const branches = raw.split("|");
+          if (branches.length > 8) return { mode: "none", grams: [] };
+          const branchSets = [];
+          for (let b = 0; b < branches.length; b++) {
+            const bg = extractRegexBranchGrams(branches[b]);
+            if (bg.length === 0) return { mode: "none", grams: [] };
+            branchSets.push(bg);
+          }
+          const merged = [];
+          branchSets.forEach(function (bg) {
+            bg.forEach(function (g) {
+              if (merged.indexOf(g) === -1 && merged.length < 7) merged.push(g);
+            });
+          });
+          return { mode: branches.length > 1 ? "dnf" : "g4", grams: merged };
+        }
+        const grams = [];
+        if (raw.length >= 4) {
+          for (let i = 0; i + 4 <= raw.length && grams.length < 6; i++) {
+            const g4 = raw.slice(i, i + 4);
+            if (grams.indexOf(g4) === -1) grams.push(g4);
+          }
+          if (raw.length <= 7) {
+            for (let j = 0; j + 3 <= raw.length && grams.length < 8; j++) {
+              const g3 = raw.slice(j, j + 3);
+              if (grams.indexOf(g3) === -1) grams.push(g3);
+            }
+          }
+          return { mode: raw.length <= 7 ? "g34" : "g4", grams: grams };
+        }
+        if (raw.length === 2 || raw.length === 3) {
+          return { mode: "short", grams: [raw] };
+        }
+        return { mode: "none", grams: [] };
       }
 
       function hashStr(s) {
@@ -1026,10 +1263,20 @@
         return h >>> 0;
       }
 
+      function syncPresetHighlight(flag, q) {
+        presetBtns.forEach(function (b) {
+          const match = b.getAttribute("data-flag") === flag && b.getAttribute("data-q") === q;
+          b.classList.toggle("active", match);
+          b.setAttribute("aria-pressed", match ? "true" : "false");
+        });
+      }
+
       function updateSimulation() {
         const flag = flagEl.value;
         const q = inputEl.value.trim();
-        const grams = extractGrams(flag, q);
+        syncPresetHighlight(flag, q);
+        const info = extractGrams(flag, q);
+        const grams = info.grams;
         gramsEl.innerHTML = "";
 
         if (grams.length === 0) {
@@ -1047,7 +1294,11 @@
 
         badgeEl.textContent = "AcceleratedLog";
         const lbl = document.createElement("span");
-        lbl.textContent = "4-gram CNF:";
+        lbl.textContent =
+          info.mode === "short" ? "2/3-gram line probe:" :
+          info.mode === "g34" ? "3/4-gram dual probe:" :
+          info.mode === "dnf" ? "4-gram DNF branches:" :
+          "4-gram CNF:";
         gramsEl.appendChild(lbl);
         grams.forEach(function (g) {
           const chip = document.createElement("code");
@@ -1073,8 +1324,8 @@
           for (let k = 0; k < survCount; k++) {
             hitCells.push((h + k * 37) % CELLS);
           }
-          timing = survCount === 0 ? "Illustrative (~3.7 ms)" : "Illustrative (~8 to 31 ms)";
-          timeLabelEl.textContent = "Illustrative simulation";
+          timing = survCount === 0 ? "Simulated (~3.7 ms)" : "Simulated (~8 to 31 ms)";
+          timeLabelEl.textContent = "Illustrative on custom input";
         }
 
         cellNodes.forEach(function (c, idx) {
@@ -1086,20 +1337,15 @@
         timeEl.textContent = timing;
       }
 
-      document.querySelectorAll(".preset-btn").forEach(function (btn) {
+      presetBtns.forEach(function (btn) {
         btn.addEventListener("click", function () {
-          document.querySelectorAll(".preset-btn").forEach(function (b) { b.classList.remove("active"); });
-          btn.classList.add("active");
           flagEl.value = btn.getAttribute("data-flag");
           inputEl.value = btn.getAttribute("data-q");
           updateSimulation();
         });
       });
       flagEl.addEventListener("change", updateSimulation);
-      inputEl.addEventListener("input", function () {
-        document.querySelectorAll(".preset-btn").forEach(function (b) { b.classList.remove("active"); });
-        updateSimulation();
-      });
+      inputEl.addEventListener("input", updateSimulation);
       updateSimulation();
 
       // Benchmark Suites
@@ -1139,6 +1385,7 @@
       const rowsContainer = document.getElementById("benchRows");
       const suiteTitleEl = document.getElementById("suiteTitle");
       const suiteColdEl = document.getElementById("suiteCold");
+      const benchBtns = Array.prototype.slice.call(document.querySelectorAll("#benchTabs .tab-btn"));
 
       function renderSuite(name) {
         const s = SUITES[name];
@@ -1167,10 +1414,9 @@
           );
         }).join("");
       }
-      document.querySelectorAll("#benchTabs .tab-btn").forEach(function (btn) {
+      benchBtns.forEach(function (btn) {
         btn.addEventListener("click", function () {
-          document.querySelectorAll("#benchTabs .tab-btn").forEach(function (b) { b.classList.remove("active"); });
-          btn.classList.add("active");
+          setGroupActive(benchBtns, btn);
           renderSuite(btn.getAttribute("data-suite"));
         });
       });
@@ -1181,35 +1427,34 @@
         orphan: {
           steps: [
             { s: "Step 1", l: "Agent parent dies", d: "Timed-out subagent exits while git log -p blocks on a full 64 KiB pipe.", hi: false },
-            { s: "Step 2", l: "Orphan & pipe probe", d: "zgit checks PID 1 / systemd --user adoption + poll(POLLOUT) pipe stall.", hi: true },
+            { s: "Step 2", l: "Orphan & pipe probe", d: "zgit checks PID 1 / systemd --user adoption + poll(POLLOUT) pipe stall on Unix.", hi: true },
             { s: "Step 3", l: "Clean process-group reap", d: "Sends SIGTERM -> SIGKILL after ZGIT_ORPHAN_STALL_SECS (20 ms if pipe closed).", hi: true }
           ],
           term:
             "$ zgit --verify log -p -S WalkParallel\n" +
             "PASS [accelerated-log] byte-identical (18424 B stdout, 0 B stderr, hash 9c4102f8b7d319e04a6c8211f0e3a92b, status (Some(0), None)) | git: 178.60 ms vs zgit: 64.90 ms (2.8x)\n\n" +
-            "# stdout and stderr stay untouched; stalled orphans are reaped silently via pidfd/kqueue/SIGCHLD."
+            "# stdout and stderr stay untouched; stalled Unix orphans are reaped silently via pidfd/kqueue/SIGCHLD."
         },
         storm: {
           steps: [
-            { s: "Step 1", l: "16x statusline storm", d: "16 prompts fire git diff --numstat 4b825dc6... at the same millisecond.", hi: false },
+            { s: "Step 1", l: "16x statusline storm", d: "16 headless pipes fire git diff --numstat 4b825dc6... at the same millisecond.", hi: false },
             { s: "Step 2", l: "ZGITFLT8 slot lock", d: "Followers verify started_mono >= arrival_mono across 1,024 SipHash-keyed slots.", hi: true },
-            { s: "Step 3", l: "1 git run -> 16 streams", d: "Leader runs stock git once via stream_and_tee; all 16 get exact output.", hi: true }
+            { s: "Step 3", l: "1 git run -> 16 pipes", d: "Leader runs stock git once via stream_and_tee; all 16 pipes read exact output.", hi: true }
           ],
           term:
-            "$ for i in $(seq 1 16); do git diff --numstat 4b825dc642cb6eb9a060e54bf8d69288fbee4904 >/dev/null & done; wait\n" +
+            "$ for i in $(seq 1 16); do (git diff --numstat 4b825dc642cb6eb9a060e54bf8d69288fbee4904 | cat >/dev/null) & done; wait\n" +
             "$ zgit --stats\n" +
-            "  singleflight_leader   : 1\n" +
-            "  singleflight_follower : 15  (replayed from authenticated ZGITFLT8 slot)"
+            "  routes  : accel=0 0-hit=0 sf-leader=1 sf-coalesced=15 passthrough=0 direct=0"
         },
         mutation: {
           steps: [
             { s: "Step 1", l: "Classify argv in 50 us", d: "Allowlist spots git commit / push / rebase or interactive TTY session.", hi: false },
-            { s: "Step 2", l: "Direct execvp handoff", d: "Writes and non-indexed TTYs call execvp('/usr/bin/git') with zero wrapper.", hi: true },
+            { s: "Step 2", l: "Direct stock-git handoff", d: "Unix calls execvp('/usr/bin/git'); Windows spawns stock git and propagates exit code.", hi: true },
             { s: "Step 3", l: "Untouched .git/ state", d: "Stock git owns every lockfile, hook, GPG prompt, editor, and less pager.", hi: true }
           ],
           term:
             "$ zgit --doctor\n" +
-            "zgit 0.1.0 doctor\n" +
+            "zgit 0.1.1 doctor\n" +
             "  stock git binary : /usr/bin/git\n" +
             "  cache directory  : ~/.cache/zgit/v1 (external; never touches .git)\n" +
             "  ZGITIDX1 index   : 25131 commits (0 saturated, 1842 merges), 2.64 MiB (warm & current (full-body checksum verified))"
@@ -1218,6 +1463,7 @@
 
       const flowEl = document.getElementById("pipeFlow");
       const termEl = document.getElementById("guardTerm");
+      const modeCards = Array.prototype.slice.call(document.querySelectorAll(".mode-card"));
       function renderMode(m) {
         const cfg = MODES[m];
         flowEl.innerHTML = cfg.steps.map(function (st) {
@@ -1231,10 +1477,9 @@
         }).join("");
         termEl.textContent = cfg.term;
       }
-      document.querySelectorAll(".mode-card").forEach(function (card) {
+      modeCards.forEach(function (card) {
         card.addEventListener("click", function () {
-          document.querySelectorAll(".mode-card").forEach(function (c) { c.classList.remove("active"); });
-          card.classList.add("active");
+          setGroupActive(modeCards, card);
           renderMode(card.getAttribute("data-mode"));
         });
       });

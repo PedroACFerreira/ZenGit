@@ -88,10 +88,18 @@ pub const fn pack_gram2(b0: u8, b1: u8) -> u32 {
 
 pub fn grams_of_slice_dom(bytes: &[u8], allow_short_line: bool) -> Vec<TaggedGram> {
     let mut out: Vec<TaggedGram> = if bytes.len() >= 4 {
-        bytes
+        let mut v: Vec<TaggedGram> = bytes
             .windows(4)
             .map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3])))
-            .collect()
+            .collect();
+        if allow_short_line && (4..=7).contains(&bytes.len()) && !bytes.contains(&b'\n') {
+            v.extend(
+                bytes
+                    .windows(3)
+                    .map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))),
+            );
+        }
+        v
     } else if allow_short_line && bytes.len() == 3 {
         vec![tag_gram(
             DOM_LINE_G3,
@@ -118,8 +126,10 @@ pub fn compile_needle(
     }
     match kind {
         PickaxeKind::LiteralS => compile_literal_s(raw, allow_line_domain),
-        PickaxeKind::RegexS if !raw.contains(&b'\n') => compile_ere(raw, false, allow_line_domain),
-        PickaxeKind::GrepG if !raw.contains(&b'\n') => compile_ere(raw, true, false),
+        PickaxeKind::RegexS if !raw.contains(&b'\n') => {
+            compile_ere(raw, true, true, allow_line_domain)
+        }
+        PickaxeKind::GrepG if !raw.contains(&b'\n') => compile_ere(raw, true, false, false),
         _ => NeedlePlan::Unindexed,
     }
 }
@@ -362,6 +372,7 @@ struct PosixRegexParser<'a> {
     pos: usize,
     ere: bool,
     allow_wildcards: bool,
+    forbid_newline_wildcards: bool,
     is_meta: bool,
     aborted: bool,
     depth: u16,
@@ -624,6 +635,11 @@ impl<'a> PosixRegexParser<'a> {
                     } else {
                         EreSummary::single_byte(esc)
                     }
+                } else if self.forbid_newline_wildcards {
+                    if !matches!(esc, b'b' | b'B' | b'<' | b'>' | b'w' | b'd') {
+                        self.aborted = true;
+                    }
+                    EreSummary::unknown()
                 } else {
                     self.aborted |= !self.allow_wildcards;
                     EreSummary::unknown()
@@ -672,6 +688,10 @@ impl<'a> PosixRegexParser<'a> {
         }
         let negated = self.src.get(self.pos) == Some(&b'^');
         if negated {
+            if self.forbid_newline_wildcards {
+                self.aborted = true;
+                return EreSummary::unknown();
+            }
             self.pos += 1;
         }
         let mut small: Option<Vec<u8>> = (!self.is_meta && !negated).then(|| Vec::with_capacity(4));
@@ -690,10 +710,31 @@ impl<'a> PosixRegexParser<'a> {
             {
                 small = None;
                 let delim = self.src[self.pos + 1];
+                let cls_start = self.pos + 2;
                 self.pos += 2;
                 let mut closed = false;
                 while self.pos + 1 < self.src.len() {
                     if self.src[self.pos] == delim && self.src[self.pos + 1] == b']' {
+                        let cls_name = &self.src[cls_start..self.pos];
+                        if self.forbid_newline_wildcards
+                            && (delim != b':'
+                                || !matches!(
+                                    cls_name,
+                                    b"alnum"
+                                        | b"alpha"
+                                        | b"blank"
+                                        | b"digit"
+                                        | b"graph"
+                                        | b"lower"
+                                        | b"print"
+                                        | b"punct"
+                                        | b"upper"
+                                        | b"xdigit"
+                                ))
+                        {
+                            self.aborted = true;
+                            return EreSummary::unknown();
+                        }
                         self.pos += 2;
                         closed = true;
                         break;
@@ -726,6 +767,15 @@ impl<'a> PosixRegexParser<'a> {
                             .collect(),
                     );
                 }
+                return EreSummary::unknown();
+            }
+            if self.forbid_newline_wildcards
+                && (c < 0x20
+                    || c == b'\\'
+                    || (self.src.get(self.pos + 1) == Some(&b'-')
+                        && self.src.get(self.pos + 2).is_some_and(|&hi| hi < 0x20)))
+            {
+                self.aborted = true;
                 return EreSummary::unknown();
             }
             if c == b'-' || c == b'\\' || c >= 0x80 || self.src.get(self.pos + 1) == Some(&b'-') {
@@ -776,20 +826,32 @@ fn summary_to_content_plan(summary: EreSummary, allow_line_domain: bool) -> Need
                 r.windows(4)
                     .map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3]))),
             );
-        } else if allow_line_domain && r.len() == 3 {
+            if allow_line_domain && (4..=7).contains(&r.len()) && !r.contains(&b'\n') {
+                gs.extend(
+                    r.windows(3)
+                        .map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))),
+                );
+            }
+        } else if allow_line_domain && r.len() == 3 && !r.contains(&b'\n') {
             gs.push(tag_gram(DOM_LINE_G3, pack_gram3(r[0], r[1], r[2])));
-        } else if allow_line_domain && r.len() == 2 {
+        } else if allow_line_domain && r.len() == 2 && !r.contains(&b'\n') {
             gs.push(tag_gram(DOM_LINE_G2, pack_gram2(r[0], r[1])));
         }
     })
 }
 
-fn compile_ere(raw: &[u8], allow_wildcards: bool, allow_line_domain: bool) -> NeedlePlan {
+fn compile_ere(
+    raw: &[u8],
+    allow_wildcards: bool,
+    forbid_newline_wildcards: bool,
+    allow_line_domain: bool,
+) -> NeedlePlan {
     let mut p = PosixRegexParser {
         src: raw,
         pos: 0,
         ere: true,
         allow_wildcards,
+        forbid_newline_wildcards,
         is_meta: false,
         aborted: false,
         depth: 0,
@@ -853,6 +915,7 @@ pub fn compile_single_meta_pattern_ext(
                 pos: 0,
                 ere: matches!(mode, MetaPatternMode::Ere),
                 allow_wildcards: true,
+                forbid_newline_wildcards: false,
                 is_meta: true,
                 aborted: false,
                 depth: 0,
@@ -931,13 +994,14 @@ pub fn compile_snapshot_grep_pattern(
             }
         }
         4 => compile_pcre_pickaxe(raw, ignore_case, false),
-        2 => (compile_ere(raw, true, false), false),
+        2 => (compile_ere(raw, true, false, false), false),
         _ => {
             let mut p = PosixRegexParser {
                 src: raw,
                 pos: 0,
                 ere: false,
                 allow_wildcards: true,
+                forbid_newline_wildcards: false,
                 is_meta: true,
                 aborted: false,
                 depth: 0,

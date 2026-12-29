@@ -16,7 +16,7 @@
         in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "zengit";
-            version = "0.1.0";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             doCheck = false; # the parity suite needs /usr/bin/git, python3 and setsid

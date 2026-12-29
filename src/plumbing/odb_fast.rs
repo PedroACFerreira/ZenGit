@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     ReadonlySplit, default_paginate_on_tty, emit_accel_raw_or_fallback, emit_oid_line,
-    explicit_paginate_on_tty, global_args_safe_for_quiet_setup, rev_may_name_a_file,
+    explicit_paginate_on_tty, global_args_safe_for_odb_fast, rev_may_name_a_file,
 };
 
 pub(super) fn try_accel_branch_show_current(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
@@ -20,7 +20,7 @@ pub(super) fn try_accel_branch_show_current(git_bin: &Path, sp: &ReadonlySplit<'
         || sp.gd_ov.is_some()
         || env::var_os("GIT_DIR").is_some()
         || env::var_os("GIT_WORK_TREE").is_some()
-        || !global_args_safe_for_quiet_setup(&sp.global_args)
+        || !global_args_safe_for_odb_fast(&sp.global_args)
         || sp.rest.len() != 1
         || sp.rest[0].as_encoded_bytes() != b"--show-current"
         || explicit_paginate_on_tty(&sp.global_args)
@@ -75,7 +75,7 @@ pub(super) fn try_accel_symbolic_ref(git_bin: &Path, sp: &ReadonlySplit<'_>) -> 
     if target_arg != Some(b"HEAD") {
         return None;
     }
-    if !want_short && !quiet && global_args_safe_for_quiet_setup(&sp.global_args) {
+    if !want_short && !quiet && global_args_safe_for_odb_fast(&sp.global_args) {
         let repo = RepoContext::resolve_worktree_only(
             git_bin,
             &sp.global_args,
@@ -124,6 +124,110 @@ pub(super) fn try_accel_symbolic_ref(git_bin: &Path, sp: &ReadonlySplit<'_>) -> 
     }
 }
 
+pub(super) fn try_accel_show_ref(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    if sp.saw_nonbenign_dash_c
+        || sp.gd_ov.is_some()
+        || env::var_os("GIT_DIR").is_some()
+        || env::var_os("GIT_WORK_TREE").is_some()
+        || !global_args_safe_for_odb_fast(&sp.global_args)
+        || explicit_paginate_on_tty(&sp.global_args)
+    {
+        return None;
+    }
+    let mut saw_verify = false;
+    let mut quiet = false;
+    let mut hash_only = false;
+    let mut target_ref: Option<&str> = None;
+    let mut saw_dd = false;
+    for a in sp.rest {
+        let b = a.as_encoded_bytes();
+        if !saw_dd {
+            if b == b"--" {
+                saw_dd = true;
+                continue;
+            }
+            if b == b"--verify" {
+                saw_verify = true;
+                continue;
+            }
+            if matches!(b, b"-q" | b"--quiet") {
+                quiet = true;
+                continue;
+            }
+            if matches!(b, b"-s" | b"--hash") {
+                hash_only = true;
+                continue;
+            }
+            if b.starts_with(b"-") {
+                return None;
+            }
+        }
+        if target_ref.is_some() {
+            return None;
+        }
+        target_ref = Some(std::str::from_utf8(b).ok()?);
+    }
+    let ref_name = target_ref.filter(|r| {
+        saw_verify
+            && (*r == "HEAD" || r.starts_with("refs/"))
+            && index::refs_is_valid_git_ref_name(r)
+    })?;
+    let repo =
+        RepoContext::resolve_refs_only(git_bin, &sp.global_args, &sp.cwd_ov, None, &sp.cli_cfg)?;
+    if !repo.is_trusted_same_owner_worktree()
+        || repo.cfg.is_reftable
+        || (repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args))
+        || repo.has_ambiguous_head_ref()
+    {
+        return None;
+    }
+    match repo.resolve_exact_ref_unpeeled(ref_name) {
+        Ok(Some(oid)) if oid != odb::ZERO_OID => {
+            if quiet {
+                tools::set_recorded_route_kind(stats::ROUTE_ACCEL_LOG);
+                report_executed_route("accelerated-log");
+                return Some(0);
+            }
+            let hex = odb::format_hex_oid(&oid);
+            if hash_only {
+                let mut out = [0u8; 41];
+                out[..40].copy_from_slice(&hex);
+                out[40] = b'\n';
+                emit_accel_raw_or_fallback(&out)
+            } else {
+                let mut out = Vec::with_capacity(42 + ref_name.len());
+                out.extend_from_slice(&hex);
+                out.push(b' ');
+                out.extend_from_slice(ref_name.as_bytes());
+                out.push(b'\n');
+                emit_accel_raw_or_fallback(&out)
+            }
+        }
+        Ok(None) if quiet => {
+            tools::set_recorded_route_kind(stats::ROUTE_ACCEL_LOG);
+            report_executed_route("accelerated-log");
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn is_pure_worktree_rev_parse_flag(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"--is-bare-repository"
+            | b"--is-inside-work-tree"
+            | b"--is-inside-git-dir"
+            | b"--is-shallow-repository"
+            | b"--show-toplevel"
+            | b"--show-prefix"
+            | b"--show-cdup"
+            | b"--git-dir"
+            | b"--git-common-dir"
+            | b"--absolute-git-dir"
+    )
+}
+
 pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     if sp.saw_nonbenign_dash_c
         || sp.gd_ov.is_some()
@@ -134,105 +238,143 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
     {
         return None;
     }
-    if sp.rest.len() == 1 {
-        match sp.rest[0].as_encoded_bytes() {
-            b"--is-bare-repository" => {
-                let repo = RepoContext::resolve_worktree_only(
-                    git_bin,
-                    &sp.global_args,
-                    &sp.cwd_ov,
-                    None,
-                    &sp.cli_cfg,
-                )?;
-                if !repo.is_trusted_same_owner_worktree()
-                    || (repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args))
-                {
-                    return None;
-                }
-                let in_git =
-                    repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir);
-                if (repo.cfg.set_mask & cli::CFG_SET_BARE) == 0
-                    && (in_git || repo.worktree_root.is_none())
-                {
-                    return None;
-                }
-                return emit_accel_raw_or_fallback(b"false\n");
-            }
-            b"--is-inside-work-tree"
-            | b"--is-inside-git-dir"
-            | b"--show-toplevel"
-            | b"--show-prefix" => {
-                let flag = sp.rest[0].as_encoded_bytes();
-                let repo = RepoContext::resolve_worktree_only(
-                    git_bin,
-                    &sp.global_args,
-                    &sp.cwd_ov,
-                    None,
-                    &sp.cli_cfg,
-                )?;
-                if !repo.is_trusted_same_owner_worktree()
-                    || (repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args))
-                {
-                    return None;
-                }
-                let in_git =
-                    repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir);
-                match flag {
-                    b"--is-inside-git-dir" => {
-                        return emit_accel_raw_or_fallback(if in_git {
-                            b"true\n"
-                        } else {
-                            b"false\n"
-                        });
-                    }
-                    b"--is-inside-work-tree" => {
-                        let in_wt = !in_git && repo.worktree_root.is_some();
-                        return emit_accel_raw_or_fallback(if in_wt {
-                            b"true\n"
-                        } else {
-                            b"false\n"
-                        });
-                    }
-                    b"--show-toplevel" => {
-                        if in_git || cfg!(windows) {
-                            return None;
-                        }
-                        let wt = repo.worktree_root.as_ref()?;
-                        let wtb = wt.as_os_str().as_encoded_bytes();
-                        if repo.cfg.effective_precompose_unicode() && !wtb.is_ascii() {
-                            return None;
-                        }
-                        let mut out = wtb.to_vec();
-                        out.push(b'\n');
-                        return emit_accel_raw_or_fallback(&out);
-                    }
-                    b"--show-prefix" => {
-                        if in_git || cfg!(windows) {
-                            return None;
-                        }
-                        let wt = repo.worktree_root.as_ref()?;
-                        let rel = repo.work_base.strip_prefix(wt).ok()?;
-                        let rb = rel.as_os_str().as_encoded_bytes();
-                        if repo.cfg.effective_precompose_unicode() && !rb.is_ascii() {
-                            return None;
-                        }
-                        let mut out = Vec::new();
-                        if !rb.is_empty() {
-                            out.extend_from_slice(rb);
-                            if !out.ends_with(b"/") {
-                                out.push(b'/');
-                            }
-                        }
-                        out.push(b'\n');
-                        return emit_accel_raw_or_fallback(&out);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            _ => {}
+    if sp.rest.len() <= 8
+        && sp
+            .rest
+            .iter()
+            .all(|a| is_pure_worktree_rev_parse_flag(a.as_encoded_bytes()))
+    {
+        let repo = RepoContext::resolve_worktree_only(
+            git_bin,
+            &sp.global_args,
+            &sp.cwd_ov,
+            None,
+            &sp.cli_cfg,
+        )?;
+        if !repo.is_trusted_same_owner_worktree()
+            || (repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args))
+        {
+            return None;
         }
+        let in_git = repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir);
+        let exact_cwd =
+            sp.cwd_ov.is_empty() && env::current_dir().ok().is_some_and(|c| c == repo.work_base);
+        let mut out = Vec::with_capacity(sp.rest.len() * 32);
+        for arg in sp.rest {
+            match arg.as_encoded_bytes() {
+                b"--is-bare-repository" => {
+                    if (repo.cfg.set_mask & cli::CFG_SET_BARE) == 0
+                        && (in_git || repo.worktree_root.is_none())
+                    {
+                        return None;
+                    }
+                    out.extend_from_slice(b"false\n");
+                }
+                b"--is-inside-git-dir" => {
+                    out.extend_from_slice(if in_git { b"true\n" } else { b"false\n" });
+                }
+                b"--is-inside-work-tree" => {
+                    let in_wt = !in_git && repo.worktree_root.is_some();
+                    out.extend_from_slice(if in_wt { b"true\n" } else { b"false\n" });
+                }
+                b"--is-shallow-repository" => {
+                    let is_sh = repo.common_git_dir.join("shallow").is_file();
+                    out.extend_from_slice(if is_sh { b"true\n" } else { b"false\n" });
+                }
+                b"--show-toplevel" => {
+                    if in_git || cfg!(windows) {
+                        return None;
+                    }
+                    let wt = repo.worktree_root.as_ref()?;
+                    let wtb = wt.as_os_str().as_encoded_bytes();
+                    if repo.cfg.effective_precompose_unicode() && !wtb.is_ascii() {
+                        return None;
+                    }
+                    out.extend_from_slice(wtb);
+                    out.push(b'\n');
+                }
+                b"--show-prefix" => {
+                    if in_git || cfg!(windows) {
+                        return None;
+                    }
+                    let wt = repo.worktree_root.as_ref()?;
+                    let rel = repo.work_base.strip_prefix(wt).ok()?;
+                    let rb = rel.as_os_str().as_encoded_bytes();
+                    if repo.cfg.effective_precompose_unicode() && !rb.is_ascii() {
+                        return None;
+                    }
+                    if !rb.is_empty() {
+                        out.extend_from_slice(rb);
+                        if !out.ends_with(b"/") {
+                            out.push(b'/');
+                        }
+                    }
+                    out.push(b'\n');
+                }
+                b"--show-cdup" => {
+                    if in_git || cfg!(windows) {
+                        return None;
+                    }
+                    let wt = repo.worktree_root.as_ref()?;
+                    let rel = repo.work_base.strip_prefix(wt).ok()?;
+                    let depth = rel.components().count();
+                    for _ in 0..depth {
+                        out.extend_from_slice(b"../");
+                    }
+                    out.push(b'\n');
+                }
+                b"--absolute-git-dir" => {
+                    if cfg!(windows) || !exact_cwd {
+                        return None;
+                    }
+                    let gdb = repo.git_dir.as_os_str().as_encoded_bytes();
+                    if repo.cfg.effective_precompose_unicode() && !gdb.is_ascii() {
+                        return None;
+                    }
+                    out.extend_from_slice(gdb);
+                    out.push(b'\n');
+                }
+                b"--git-dir" => {
+                    if cfg!(windows) || !exact_cwd || in_git {
+                        return None;
+                    }
+                    let wt = repo.worktree_root.as_ref()?;
+                    let gdb = repo.git_dir.as_os_str().as_encoded_bytes();
+                    if repo.cfg.effective_precompose_unicode() && !gdb.is_ascii() {
+                        return None;
+                    }
+                    if repo.work_base == *wt && repo.git_dir == wt.join(".git") {
+                        out.extend_from_slice(b".git\n");
+                    } else {
+                        out.extend_from_slice(gdb);
+                        out.push(b'\n');
+                    }
+                }
+                b"--git-common-dir" => {
+                    if cfg!(windows) || !exact_cwd || in_git {
+                        return None;
+                    }
+                    let wt = repo.worktree_root.as_ref()?;
+                    let cdb = repo.common_git_dir.as_os_str().as_encoded_bytes();
+                    if repo.cfg.effective_precompose_unicode() && !cdb.is_ascii() {
+                        return None;
+                    }
+                    if repo.work_base == *wt
+                        && repo.common_git_dir == repo.git_dir
+                        && repo.common_git_dir == wt.join(".git")
+                    {
+                        out.extend_from_slice(b".git\n");
+                    } else {
+                        out.extend_from_slice(cdb);
+                        out.push(b'\n');
+                    }
+                }
+                _ => return None,
+            }
+        }
+        return emit_accel_raw_or_fallback(&out);
     }
-    if sp.rest.len() == 2 && sp.rest[1].as_encoded_bytes() == b"HEAD" {
+    if sp.rest.len() == 2 && matches!(sp.rest[1].as_encoded_bytes(), b"HEAD" | b"@") {
         let mode = sp.rest[0].as_encoded_bytes();
         if matches!(mode, b"--abbrev-ref" | b"--symbolic-full-name") {
             let repo = RepoContext::resolve_refs_only(
@@ -265,6 +407,7 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
     }
 
     let mut saw_verify = false;
+    let mut short_len: Option<usize> = None;
     let mut rev_os: Option<&OsString> = None;
     for a in sp.rest {
         let b = a.as_encoded_bytes();
@@ -272,13 +415,28 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
             saw_verify = true;
         } else if matches!(b, b"-q" | b"--quiet") && rev_os.is_none() {
             // Valid alongside `--verify` before `<rev>` (`git rev-parse HEAD --verify` exits 128).
+        } else if let Some(n_raw) = b.strip_prefix(b"--short=")
+            && rev_os.is_none()
+        {
+            let n: usize = std::str::from_utf8(n_raw).ok()?.parse().ok()?;
+            if !(4..=40).contains(&n) {
+                return None;
+            }
+            short_len = Some(n);
         } else if !b.starts_with(b"-") && rev_os.is_none() {
             rev_os = Some(a);
         } else {
             return None;
         }
     }
-    if sp.rest.len() > 1 && !saw_verify {
+    if rev_os.is_none() || (sp.rest.len() > 1 && !saw_verify && short_len.is_none()) {
+        return None;
+    }
+    let has_quiet = sp
+        .rest
+        .iter()
+        .any(|a| matches!(a.as_encoded_bytes(), b"-q" | b"--quiet"));
+    if has_quiet && !saw_verify {
         return None;
     }
     let rev_arg = rev_os?;
@@ -301,7 +459,7 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
     {
         return None;
     }
-    if rev_str == "HEAD" && !repo.cfg.is_reftable {
+    if matches!(rev_str, "HEAD" | "@") && short_len.is_none() && !repo.cfg.is_reftable {
         let oid = repo.head_oid.filter(|&o| o != odb::ZERO_OID)?;
         return emit_oid_line(&oid);
     }
@@ -313,7 +471,25 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
     if !odb.object_exists_fast(&oid) {
         return None;
     }
-    let res = emit_oid_line(&oid);
+    let res = if let Some(min_n) = short_len {
+        let hex = odb::format_hex_oid(&oid);
+        let mut chosen = 40usize;
+        for len in min_n..40 {
+            match odb.lookup_unique_prefix_oid(&hex[..len]) {
+                Ok(Some(found)) if found == oid => {
+                    chosen = len;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::with_capacity(chosen + 1);
+        out.extend_from_slice(&hex[..chosen]);
+        out.push(b'\n');
+        emit_accel_raw_or_fallback(&out)
+    } else {
+        emit_oid_line(&oid)
+    };
     if res.is_some() {
         std::mem::forget(odb);
     }
@@ -326,7 +502,7 @@ pub(super) fn try_accel_commit_show_or_log1(
     is_log: bool,
 ) -> Option<i32> {
     if sp.saw_nonbenign_dash_c
-        || !global_args_safe_for_quiet_setup(&sp.global_args)
+        || !global_args_safe_for_odb_fast(&sp.global_args)
         || default_paginate_on_tty(&sp.global_args)
     {
         return None;
@@ -481,10 +657,12 @@ pub(super) fn try_accel_commit_show_or_log1(
         || (!repo.cfg.has_mailmap_cfg
             && !repo.cfg.is_bare
             && !repo.cfg.has_custom_worktree
-            && repo
-                .worktree_root
-                .as_ref()
-                .is_some_and(|wt| wt.join(".mailmap").symlink_metadata().is_err()));
+            && repo.worktree_root.as_ref().is_some_and(|wt| {
+                matches!(
+                    wt.join(".mailmap").symlink_metadata(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            }));
     let rendered = odb::format_raw_commit_pretty(
         &commit_oid,
         &raw_bytes,
@@ -503,7 +681,7 @@ pub(super) fn try_accel_commit_show_or_log1(
 pub(super) fn try_accel_ls_tree(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     if sp.saw_nonbenign_dash_c
         || env::var_os("GIT_WORK_TREE").is_some()
-        || !global_args_safe_for_quiet_setup(&sp.global_args)
+        || !global_args_safe_for_odb_fast(&sp.global_args)
         || default_paginate_on_tty(&sp.global_args)
     {
         return None;

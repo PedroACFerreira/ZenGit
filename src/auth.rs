@@ -357,6 +357,7 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
                 return KeyReadState::TransientErr;
             };
             if !m.is_file()
+                || m.len() != 32
                 || m.uid() != crate::sys::euid()
                 || (m.permissions().mode() & 0o077) != 0
             {
@@ -364,7 +365,7 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
             }
         }
         #[cfg(not(unix))]
-        if !f.metadata().is_ok_and(|m| m.is_file()) {
+        if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == 32) {
             return KeyReadState::Invalid;
         }
         let mut k = [0u8; 32];
@@ -380,9 +381,6 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
         KeyReadState::TransientErr => return None,
         state @ (KeyReadState::Missing | KeyReadState::Invalid) => {
             create_private_dir_all(dir).ok()?;
-            if matches!(state, KeyReadState::Invalid) {
-                let _ = fs::remove_file(&key_path);
-            }
             let mut fresh = [0u8; 32];
             if !fill_os_csprng(&mut fresh) {
                 return None;
@@ -394,18 +392,25 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
                 return None;
             }
             drop(f);
-            match fs::hard_link(&tmp, &key_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&tmp);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(&tmp);
-                }
-                Err(_) => {
-                    if !key_path.exists() {
-                        let _ = fs::rename(&tmp, &key_path);
+            if matches!(state, KeyReadState::Invalid) {
+                // Atomic overwrite avoids a window where `zgit.key` is absent or deleting a peer's
+                // freshly minted key via a pre-delete race.
+                let _ = fs::rename(&tmp, &key_path);
+                let _ = fs::remove_file(&tmp);
+            } else {
+                match fs::hard_link(&tmp, &key_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&tmp);
                     }
-                    let _ = fs::remove_file(&tmp);
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    Err(_) => {
+                        if !key_path.exists() {
+                            let _ = fs::rename(&tmp, &key_path);
+                        }
+                        let _ = fs::remove_file(&tmp);
+                    }
                 }
             }
             match read_existing(&key_path) {

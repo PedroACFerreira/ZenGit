@@ -2,6 +2,28 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## v0.1.1 (2026-12-29)
+
+Speedup, parity, security, mobile UX, and packaging release following a 4-lane adversarial audit of `ZenGit v0.1.0`.
+
+### Engine Speedups & Expanded Zero-Spawn Fast Paths (`ZGITIDX1 v36`)
+
+- **29x–84x sharper short-needle Bloom filtering (`4..=7`-byte `-S` & `--pickaxe-regex -S`):** Single-line `4..=7`-byte literal `-S` and `--pickaxe-regex -S` needles now conjoin `DOM_LINE_G3` 3-grams alongside `DOM_JUNCTION_G4` 4-grams (automatically relaxing to 4-gram-only branches on `COMMIT_FLAG_SHORT_SKIP | COMMIT_FLAG_MERGE` commits), cutting Bloom false candidates by `29x` on 4-byte symbols (`83.8x` faster than stock `git` on 20,000 commits) and `84x` on 5-byte symbols with zero index size increase.
+- **10.4x faster `--pickaxe-regex -S` across wildcards & character classes:** `--pickaxe-regex -S` now extracts literal runs across newline-free regex wildcards, character classes, and escapes (`--pickaxe-regex -S 'symbol_[0-9]+'` drops from `1,339 ms` unindexed passthrough to `129 ms`).
+- **Decoupled metadata saturation (`COMMIT_FLAG_META_SAT`, `ZGITIDX1 v36`):** Commits carrying legacy non-UTF-8 `encoding` headers (`ISO-8859-1`, etc.) saturate only `DOM_META_G3` instead of content domains, preserving full `-S`/`-G` acceleration (`1.6 ms` vs `11.4 ms`).
+- **Expanded zero-spawn `odb_fast` plumbing:** In-process `git rev-parse` now handles multi-flag batches (`1..=8` queries in one invocation) including `--git-dir`, `--git-common-dir`, `--absolute-git-dir`, `--show-cdup`, `--is-shallow-repository`, `@` / `@~N` revisions, and `--short=<N>`, alongside in-process `git show-ref --verify [-q] [-s]` and benign global `-c` flags (`color.ui=false`, `core.quotepath=false`, `gc.auto=0`).
+
+### Parity, Concurrency, & Security Hardening
+
+- **`git log --follow` merge rename parity & 0-hit whole-DAG pruning:** Memoized tree-entry checks across merge parents verify that `cur_path` was not added/deleted across merges (keeping normal, `-s ours`, and conflicted merges accelerated in `<1 ms` while deferring rename merges and `-R --follow` cleanly to stock `git`), with whole-DAG content pruning for 0-hit `git log --follow -S/-G` queries.
+- **Config, `.mailmap`, submodule, & concurrent ref-packing resilience:** Bare-repo `HEAD:.mailmap` detection via `GitOdb`, submodule `.git`-file ownership verification, wildcard-free `[includeIf "gitdir:..."]` / `[includeIf "gitdir/i:..."]` evaluation, race-free ref resolution during concurrent `git pack-refs --all --prune`, 8-hop packed annotated-tag peeling, and hardened `blame --abbrev`, `branch -a/-r`, `config`, and `symbolic-ref --` argument parsing (48 automated parity, cross-platform, and adversarial test suites).
+- **ODB, singleflight, & installer hardening:** Validated `.pack` headers/trailers, `.idx` LOFF bounds, `MIDX` v1/v2 `PNAM`/chunk alignment, bounded `256 KiB` loose-object preallocation with leading-zero rejection, strict `TreeIter` mode parsing, exact 32-byte `zgit.key` enforcement, packed atomic `(ts32, seq30)` `SharedStats` event slots, deadlock-free `> 4 KiB` singleflight follower stderr draining, tar/zip symlink & device-node rejection + timeouts in `scripts/install.sh`, and read-only `-DryRun` registry inspection + timestamped backup recovery in `scripts/install.ps1`.
+
+### Website, Mobile UX, & Packaging
+
+- **7-viewport mobile + desktop documentation site (`site/index.html`):** Zero-FOUC `prefers-color-scheme` theme initialization, `>= 44x44 px` touch targets across portrait and landscape phones (`320 px` to `844 px`), zero horizontal scroll, OpenGraph/Twitter social card + JSON-LD metadata, and accurate `\b` / alternation / short-gram Bloom visualizer.
+- **Stable Homebrew formula & release archives:** Pinned release tarball URL and SHA-256 in `HomebrewFormula/zengit.rb` (`brew install pedroacferreira/zengit/zengit` without `--HEAD`), automatic `Cargo.toml` version sync in `flake.nix`, least-privilege `pages.yml` permissions, and `SECURITY.md` bundled in all 8 release archives.
+
 ## v0.1.0 (2026-12-28)
 
 Initial public release of **ZenGit (`zgit`)**, the `~1.7 MiB` read-only drop-in `git` accelerator and headless coding-agent guard (sibling to [ZenGrep](https://github.com/PedroACFerreira/ZenGrep) and [ZenFind](https://github.com/PedroACFerreira/ZenFind)).

@@ -18,6 +18,7 @@ pub(crate) use self::{
     cache::{enforce_cache_budget, inspect_zgidx_entry, maybe_spawn_background_autowarm},
     mapped::{MappedIndex, QueryPolicy},
     probe::PathSet,
+    refs::is_valid_git_ref_name as refs_is_valid_git_ref_name,
     repo::{RepoContext, history_overridden_loose},
     walk::PathWalkResult,
 };
@@ -44,6 +45,7 @@ pub const COMMIT_FLAG_HAS_RENAMES: u16 = 1 << 5;
 pub const COMMIT_FLAG_CONTENT_SAT: u16 = 1 << 6;
 pub const COMMIT_FLAG_COPY_HEAVY: u16 = 1 << 7;
 pub const COMMIT_FLAG_HAS_COPIES: u16 = 1 << 8;
+pub const COMMIT_FLAG_META_SAT: u16 = 1 << 9;
 
 pub const REPO_FLAG_WARN_GITATTR: u32 = 1 << 2;
 pub const REPO_FLAG_CLOCK_SKEW: u32 = 1 << 3;

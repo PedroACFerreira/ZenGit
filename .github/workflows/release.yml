@@ -115,7 +115,7 @@ jobs:
           fi
           STAGE="zengit-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE/docs" "$STAGE/skills/zengit"
-          cp README.md COPYING LICENSE-MIT UNLICENSE CHANGELOG.md AI_POLICY.md "$STAGE/"
+          cp README.md COPYING LICENSE-MIT UNLICENSE CHANGELOG.md SECURITY.md AI_POLICY.md "$STAGE/"
           cp docs/BENCHMARKS.md docs/ARCHITECTURE.md "$STAGE/docs/"
           cp skills/zengit/SKILL.md "$STAGE/skills/zengit/"
           cp scripts/install.sh "$STAGE/install.sh"

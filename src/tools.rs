@@ -77,10 +77,16 @@ ZGIT COMMANDS:
   zgit --bench [REPO_DIR]            Benchmark cold index build + warm `-S`/`-G` speedups
   zgit --doctor                      Inspect repo index, commit-graph Bloom status, & agent setup
   zgit --rebuild-index               Force-rebuild the external `ZGITIDX1` cache for this repo
-  zgit --cache [--gc|--warm [DIR]]   Inspect, prune, or batch-warm `ZGITIDX1` repository indexes
+  zgit --cache [--status|--gc|--warm [DIR]|--json]
+                                     Inspect, prune, or batch-warm `ZGITIDX1` repository indexes
   zgit --audit-agents [--fix]        Check whether `~/.local/bin/git` routes agents through `zgit`
-  zgit --stats [--enable|--reset]    Inspect or enable local-only usage metrics (off by default)
-  zgit --zgit-version                Print `zgit` and wrapped stock `git` versions"
+  zgit --stats [--enable|--disable|--reset|--json]
+                                     Inspect or toggle local-only usage metrics (off by default)
+  zgit --zgit-version                Print `zgit` and wrapped stock `git` versions
+
+ENVIRONMENT:
+  ZGIT_BYPASS=1                      Bypass acceleration & supervision (`exec` stock `git` directly)
+  ZGIT_CACHE_MAX_MB=<MiB>            Cap per-user index cache budget (default: `512`)"
             );
             0
         }
@@ -715,7 +721,32 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
         if fs::create_dir_all(&local_bin).is_err() {
             return 1;
         }
-        let staged = local_bin.join(format!(".git.zgit-stage.{}", std::process::id()));
+        let Ok(bin_meta) = fs::symlink_metadata(&local_bin) else {
+            return 1;
+        };
+        if bin_meta.file_type().is_symlink() {
+            eprintln!(
+                "zgit: refusing to write shim into symlinked directory {}",
+                local_bin.display()
+            );
+            return 1;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if bin_meta.uid() != crate::sys::euid() {
+                eprintln!(
+                    "zgit: refusing to write shim into directory owned by another user: {}",
+                    local_bin.display()
+                );
+                return 1;
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staged = local_bin.join(format!(".git.zgit-stage.{}.{nonce:x}", std::process::id()));
         let _ = fs::remove_file(&staged);
         let shim_kind = match link_or_copy_shim(&self_exe, &staged) {
             Ok(k) => k,
@@ -731,16 +762,18 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
             if backup.symlink_metadata().is_ok() {
                 let _ = fs::rename(
                     &backup,
-                    local_bin.join(format!("{git_name}.bak-pre-zgit.{}", std::process::id())),
+                    local_bin.join(format!(
+                        "{git_name}.bak-pre-zgit.{}.{nonce:x}",
+                        std::process::id()
+                    )),
                 );
             }
-            // Copy/recreate backup without unlinking `git_shim` first so `rename(staged, git_shim)`
-            // below swaps `<bin>/git` in a single crash-atomic POSIX rename!
+            // Copy bytes to backup (never hard-link, so in-place edits cannot mutate the backup)
+            // without unlinking `git_shim` first so `rename(staged, git_shim)` swaps atomically!
             let backed = if meta.file_type().is_symlink() {
                 fs::read_link(&git_shim).and_then(|tgt| create_file_symlink(&tgt, &backup))
             } else {
-                fs::hard_link(&git_shim, &backup)
-                    .or_else(|_| fs::copy(&git_shim, &backup).map(|_| ()))
+                fs::copy(&git_shim, &backup).map(|_| ())
             };
             if let Err(e) = backed {
                 let _ = fs::remove_file(&staged);
@@ -987,6 +1020,7 @@ fn run_cache_cmd(git_bin: &Path, action: CacheAction) -> i32 {
                                     }
                                 }
                             }
+                            let _ = fs::remove_file(&lock_sp);
                             drop(lf);
                         }
                     } else {
@@ -1126,14 +1160,15 @@ fn run_cache_cmd(git_bin: &Path, action: CacheAction) -> i32 {
             deep_repos.sort();
             deep_repos.dedup();
             let mut repos = shallow_repos;
-            for r in deep_repos {
-                if repos.len() >= 256 {
-                    break;
+            if repos.len() < 256 && !deep_repos.is_empty() {
+                for r in deep_repos {
+                    if repos.binary_search(&r).is_err() {
+                        repos.push(r);
+                    }
                 }
-                if repos.binary_search(&r).is_err() {
-                    repos.push(r);
-                    repos.sort();
-                }
+                repos.sort();
+                repos.dedup();
+                repos.truncate(256);
             }
             if repos.is_empty() {
                 println!(

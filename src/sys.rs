@@ -574,6 +574,30 @@ pub fn cache_root_dir() -> Option<PathBuf> {
         if is_elevated_setid() {
             return None;
         }
+        #[cfg(unix)]
+        let check_dir_owner = |p: &Path| -> Option<PathBuf> {
+            use std::os::unix::fs::MetadataExt;
+            let cur_euid = euid();
+            let mut cur = p.to_path_buf();
+            for _ in 0..3 {
+                if let Ok(dm) = fs::symlink_metadata(&cur) {
+                    if dm.file_type().is_symlink() {
+                        return None;
+                    }
+                    if dm.uid() != cur_euid {
+                        return None;
+                    }
+                    break;
+                }
+                if !cur.pop() {
+                    break;
+                }
+            }
+            Some(p.to_path_buf())
+        };
+        #[cfg(not(unix))]
+        let check_dir_owner = |p: &Path| -> Option<PathBuf> { Some(p.to_path_buf()) };
+
         if let Some(custom) = env::var_os("ZGIT_CACHE_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -599,7 +623,7 @@ pub fn cache_root_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| is_safe_cache_path(p))
         {
-            return Some(xdg.join("zgit/v1"));
+            return check_dir_owner(&xdg.join("zgit/v1"));
         }
         #[cfg(windows)]
         if let Some(la) = env::var_os("LOCALAPPDATA")
@@ -610,7 +634,7 @@ pub fn cache_root_dir() -> Option<PathBuf> {
             return Some(la.join("zgit/v1"));
         }
         let home = user_home_dir().filter(|p| is_safe_cache_path(p))?;
-        Some(home.join(".cache/zgit/v1"))
+        check_dir_owner(&home.join(".cache/zgit/v1"))
     })
     .clone()
 }

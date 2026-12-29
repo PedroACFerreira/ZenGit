@@ -191,10 +191,11 @@ impl RepoContext {
         let mut need_git_cfg =
             cfg!(windows) || cli_cfg.saw_include || env::var_os("GIT_CONFIG_PARAMETERS").is_some();
         for p in candidate_config_paths(git_bin, &common_canon) {
-            need_git_cfg |= scan_git_config_file(&p, &mut cfg, 0);
+            need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, 0);
         }
         if cfg.worktree_config {
-            need_git_cfg |= scan_git_config_file(&git_canon.join("config.worktree"), &mut cfg, 0);
+            need_git_cfg |=
+                scan_git_config_file(&git_canon.join("config.worktree"), &git_canon, &mut cfg, 0);
         }
         if let Some(cnt_os) = env::var_os("GIT_CONFIG_COUNT") {
             match cnt_os
@@ -643,7 +644,11 @@ impl RepoContext {
             return false;
         }
         let is_dot_git = self.git_dir.file_name().is_some_and(|n| n == ".git")
-            || self.common_git_dir.file_name().is_some_and(|n| n == ".git");
+            || self.common_git_dir.file_name().is_some_and(|n| n == ".git")
+            || self
+                .worktree_root
+                .as_ref()
+                .is_some_and(|wt| wt.join(".git").is_file());
         #[cfg(unix)]
         if is_dot_git {
             use std::os::unix::fs::MetadataExt;
@@ -697,8 +702,30 @@ impl RepoContext {
     }
 
     pub fn has_mailmap_file(&self) -> bool {
+        if self.cfg.is_bare || self.worktree_root.is_none() {
+            // In bare repos, stock Git defaults `mailmap.blob` to `HEAD:.mailmap`.
+            let Some(hd) = self.head_oid.filter(|&o| o != crate::odb::ZERO_OID) else {
+                return false;
+            };
+            let Some(odb) = crate::odb::GitOdb::open_fast(&self.common_git_dir) else {
+                return true;
+            };
+            let Some(root_tree) = odb.read_tree_oid_fast(&hd) else {
+                return true;
+            };
+            return !matches!(
+                odb.lookup_tree_path_entry(&root_tree, &[b".mailmap"], false),
+                Some(None)
+            );
+        }
+        let check_absent = |p: &Path| {
+            matches!(
+                p.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        };
         let wt = self.worktree_root.as_deref().unwrap_or(&self.work_base);
-        wt.join(".mailmap").is_file() || self.work_base.join(".mailmap").is_file()
+        !check_absent(&wt.join(".mailmap")) || !check_absent(&self.work_base.join(".mailmap"))
     }
 }
 
@@ -982,7 +1009,74 @@ fn resolve_included_config_path(base_file: &Path, val_clean: &[u8]) -> Option<Pa
     })
 }
 
-fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
+fn eval_simple_include_if_gitdir(
+    base_file: &Path,
+    git_dir_canon: &Path,
+    cond: &[u8],
+) -> Option<bool> {
+    if cfg!(windows) {
+        return None;
+    }
+    let (icase, raw_pat) = if let Some(p) = cond.strip_prefix(b"gitdir:") {
+        (false, p)
+    } else {
+        let p = cond.strip_prefix(b"gitdir/i:")?;
+        (true, p)
+    };
+    if raw_pat.is_empty()
+        || raw_pat
+            .iter()
+            .any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\' | 0))
+    {
+        return None;
+    }
+    let pat_str = std::str::from_utf8(raw_pat).ok()?;
+    if !pat_str.ends_with('/') {
+        return None;
+    }
+    let expanded_dir = if let Some(rest) = pat_str.strip_prefix("~/") {
+        user_home_dir()?.join(rest)
+    } else if let Some(rest) = pat_str.strip_prefix("./") {
+        base_file.parent()?.join(rest)
+    } else if pat_str.starts_with('/') {
+        PathBuf::from(pat_str)
+    } else {
+        return None;
+    };
+    let mut exp_s = expanded_dir.to_str()?.to_string();
+    if !exp_s.ends_with('/') {
+        exp_s.push('/');
+    }
+    if expanded_dir.exists() {
+        let canon = fs::canonicalize(&expanded_dir).ok()?;
+        let mut cs = canon.to_str()?.to_string();
+        if !cs.ends_with('/') {
+            cs.push('/');
+        }
+        if cs != exp_s {
+            return None;
+        }
+    }
+    let gd_s = git_dir_canon.to_str()?;
+    if icase {
+        if !exp_s.is_ascii() || !gd_s.is_ascii() {
+            return None;
+        }
+        Some(
+            gd_s.len() >= exp_s.len()
+                && gd_s.as_bytes()[..exp_s.len()].eq_ignore_ascii_case(exp_s.as_bytes()),
+        )
+    } else {
+        Some(gd_s.starts_with(&exp_s))
+    }
+}
+
+fn scan_git_config_file(
+    path: &Path,
+    git_dir_canon: &Path,
+    cfg: &mut ConfigFacts,
+    depth: u8,
+) -> bool {
     if depth > 8 {
         return true;
     }
@@ -1003,12 +1097,12 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
     }
     let (mut section, mut subsec, mut need_git_cfg) =
         (Vec::<u8>::with_capacity(16), None::<Vec<u8>>, false);
+    let mut include_if_active: Option<bool> = None;
     let mut key_buf = Vec::<u8>::with_capacity(24);
     let mut logical = Vec::<u8>::new();
     let mut in_quotes = false;
     let mut in_bracket = false;
     let mut in_value = false;
-    let mut comment_allowed = true;
     let mut continued = false;
     for raw_line in bytes.split(|&b| b == b'\n') {
         let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -1029,20 +1123,26 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
                     && trimmed_cr[..i].iter().all(u8::is_ascii_whitespace)
                 {
                     in_bracket = true;
-                    comment_allowed = false;
                 } else if in_bracket && b == b']' {
                     in_bracket = false;
-                    comment_allowed = true;
                 } else if !in_bracket && !in_value && b == b'=' {
                     in_value = true;
-                    comment_allowed = true;
                 } else if !in_bracket && (b == b'#' || b == b';') {
-                    if in_value || comment_allowed {
+                    let after_sec_ws = trimmed_cr[..i]
+                        .iter()
+                        .rposition(|&c| c == b']')
+                        .is_some_and(|pos| {
+                            trimmed_cr[..pos].trim_ascii_start().starts_with(b"[")
+                                && trimmed_cr[pos + 1..i].iter().all(u8::is_ascii_whitespace)
+                        });
+                    if in_value
+                        || (logical.iter().all(u8::is_ascii_whitespace)
+                            && (trimmed_cr[..i].iter().all(u8::is_ascii_whitespace)
+                                || after_sec_ws))
+                    {
                         cut = i;
                         break;
                     }
-                } else if !b.is_ascii_whitespace() {
-                    comment_allowed = false;
                 }
             }
         }
@@ -1071,8 +1171,15 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
                     section.clear();
                     section.extend(sec_raw.iter().map(u8::to_ascii_lowercase));
                     subsec = sub;
-                    need_git_cfg |=
-                        section == b"includeif" || (section == b"include" && subsec.is_some());
+                    if section == b"includeif" {
+                        include_if_active = subsec.as_deref().and_then(|cond| {
+                            eval_simple_include_if_gitdir(path, git_dir_canon, cond)
+                        });
+                        need_git_cfg |= include_if_active.is_none();
+                    } else {
+                        include_if_active = None;
+                        need_git_cfg |= section == b"include" && subsec.is_some();
+                    }
                     line = line[close + 1..].trim_ascii();
                 } else {
                     cfg.passthrough_only = true;
@@ -1103,14 +1210,35 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
                                     if key_buf == b"path" {
                                         match resolve_included_config_path(path, &val_clean) {
                                             Some(inc_p) => {
-                                                need_git_cfg |=
-                                                    scan_git_config_file(&inc_p, cfg, depth + 1);
+                                                need_git_cfg |= scan_git_config_file(
+                                                    &inc_p,
+                                                    git_dir_canon,
+                                                    cfg,
+                                                    depth + 1,
+                                                );
                                             }
                                             None => need_git_cfg = true,
                                         }
                                     }
+                                } else if section == b"includeif" {
+                                    match include_if_active {
+                                        Some(true) if key_buf == b"path" => {
+                                            match resolve_included_config_path(path, &val_clean) {
+                                                Some(inc_p) => {
+                                                    need_git_cfg |= scan_git_config_file(
+                                                        &inc_p,
+                                                        git_dir_canon,
+                                                        cfg,
+                                                        depth + 1,
+                                                    );
+                                                }
+                                                None => need_git_cfg = true,
+                                            }
+                                        }
+                                        Some(true | false) => {}
+                                        None => need_git_cfg = true,
+                                    }
                                 } else {
-                                    need_git_cfg |= section == b"includeif";
                                     cfg.apply_entry(
                                         &section,
                                         subsec.as_deref(),
@@ -1130,8 +1258,13 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
                             if key_buf == b"path" {
                                 cfg.passthrough_only = true;
                             }
+                        } else if section == b"includeif" {
+                            if key_buf == b"path" {
+                                cfg.passthrough_only = true;
+                            } else if include_if_active.is_none() {
+                                need_git_cfg = true;
+                            }
                         } else {
-                            need_git_cfg |= section == b"includeif";
                             cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, None);
                         }
                     }
@@ -1142,7 +1275,6 @@ fn scan_git_config_file(path: &Path, cfg: &mut ConfigFacts, depth: u8) -> bool {
         in_quotes = false;
         in_bracket = false;
         in_value = false;
-        comment_allowed = true;
         continued = false;
     }
     if continued || !logical.is_empty() {

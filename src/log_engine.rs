@@ -45,6 +45,7 @@ use crate::{
     tools::{self, report_executed_route},
 };
 
+#[derive(Clone, Copy)]
 pub(crate) struct FilterSpec<'a> {
     pub(crate) needle: &'a NeedlePlan,
     pub(crate) include_merges: bool,
@@ -635,7 +636,7 @@ pub(crate) fn execute_accelerated_log(
         }
     }
 
-    if plan.follow && plan.only_merges {
+    if plan.follow && (plan.only_merges || plan.has_reverse_diff) {
         report_executed_route("guarded-passthrough (follow-rename)");
         return run_git_supervised(git_bin, raw_args, None);
     }
@@ -776,24 +777,63 @@ pub(crate) fn execute_accelerated_log(
                         return run_git_supervised(git_bin, raw_args, None);
                     }
                     PathWalkResult::FallbackStage1 => {
-                        if !has_content_filter || plan.follow {
+                        if !has_content_filter {
                             drop(mapped);
                             report_executed_route("guarded-passthrough");
                             return run_git_supervised(git_bin, raw_args, None);
                         }
-                        let valid_mapped = if !mapped.has_corrupt_block() && mapped.verify_words() {
-                            Some(mapped)
+                        if plan.follow {
+                            // Even when merges along `--follow` may switch the followed path,
+                            // a whole-history content-only probe across `HEAD`'s entire DAG
+                            // (`filter_cached_head_walk`, ignoring pathspecs) with zero hits
+                            // proves no commit under ANY path could match!
+                            if !has_dash_c
+                                && !repo.has_ambiguous_head_ref()
+                                && since_skew_safe(&mapped)
+                                && let Some(fw) = mapped.filter_cached_head_walk(
+                                    &repo,
+                                    &head_oid,
+                                    &needle_plan,
+                                    include_merges,
+                                    icase_regex,
+                                )
+                                && fw.candidates.is_empty()
+                                && fw.warn_only_oids.is_empty()
+                            {
+                                WalkOutcome {
+                                    candidates: fw.candidates,
+                                    fallback_probe_oid: fw.fallback_probe,
+                                    walk_had_commits: true,
+                                    cand_words: fw.cand_words,
+                                    total_words: mapped.total_words(),
+                                    pruned_by_index: true,
+                                    repo_flags: mapped.repo_flags,
+                                    stage1_walk_ran: false,
+                                    warn_only_oids: Vec::new(),
+                                    any_real_rename_heavy: false,
+                                }
+                            } else {
+                                drop(mapped);
+                                report_executed_route("guarded-passthrough");
+                                return run_git_supervised(git_bin, raw_args, None);
+                            }
                         } else {
-                            drop(mapped);
-                            load_or_update_index(git_bin, &repo, &plan.global_args, true)
-                                .map(apply_query_policy)
-                        };
-                        let Some(w) = walk_and_filter(git_bin, &repo, &plan, valid_mapped, &spec)
-                        else {
-                            report_executed_route("guarded-passthrough");
-                            return run_git_supervised(git_bin, raw_args, None);
-                        };
-                        w
+                            let valid_mapped =
+                                if !mapped.has_corrupt_block() && mapped.verify_words() {
+                                    Some(mapped)
+                                } else {
+                                    drop(mapped);
+                                    load_or_update_index(git_bin, &repo, &plan.global_args, true)
+                                        .map(apply_query_policy)
+                                };
+                            let Some(w) =
+                                walk_and_filter(git_bin, &repo, &plan, valid_mapped, &spec)
+                            else {
+                                report_executed_route("guarded-passthrough");
+                                return run_git_supervised(git_bin, raw_args, None);
+                            };
+                            w
+                        }
                     }
                 }
             }

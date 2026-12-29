@@ -515,6 +515,10 @@ pub fn direct_exec_git(git_bin: &Path, args: &[OsString], wrapper_seen: Option<O
 }
 
 fn configured_timeout() -> Option<Duration> {
+    #[cfg(unix)]
+    if has_any_tty() {
+        return None;
+    }
     let secs: u64 = env::var_os("ZGIT_PIPE_STALL_SECS")?
         .to_string_lossy()
         .trim()
@@ -1697,17 +1701,53 @@ fn replay_flight_output(code: i32, out_b: &[u8], err_b: &[u8]) -> i32 {
     reset_sigpipe_default();
     #[cfg(unix)]
     {
-        let mut el = std::io::stderr().lock();
-        let _ = write_all_patient(&mut el, err_b, libc::STDERR_FILENO)
-            .and_then(|()| flush_patient(&mut el, libc::STDERR_FILENO));
-        let mut ol = std::io::stdout().lock();
-        let _ = write_all_patient(&mut ol, out_b, libc::STDOUT_FILENO)
-            .and_then(|()| flush_patient(&mut ol, libc::STDOUT_FILENO));
+        let write_stream = |bytes: &[u8], is_err: bool| -> std::io::Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            if is_err {
+                let mut el = std::io::stderr().lock();
+                write_all_patient(&mut el, bytes, libc::STDERR_FILENO)
+                    .and_then(|()| flush_patient(&mut el, libc::STDERR_FILENO))
+            } else {
+                let mut ol = std::io::stdout().lock();
+                write_all_patient(&mut ol, bytes, libc::STDOUT_FILENO)
+                    .and_then(|()| flush_patient(&mut ol, libc::STDOUT_FILENO))
+            }
+        };
+        let out_res = if !err_b.is_empty() && !out_b.is_empty() && err_b.len() > 4096 {
+            // Drain stderr and stdout concurrently when stderr exceeds 4 KiB so a caller that
+            // reads stdout to EOF before draining stderr can never deadlock on a full pipe.
+            std::thread::scope(|s| {
+                let eh = s.spawn(|| write_stream(err_b, true));
+                let or = write_stream(out_b, false);
+                let _ = eh.join();
+                or
+            })
+        } else {
+            let _ = write_stream(err_b, true);
+            write_stream(out_b, false)
+        };
+        if let Err(e) = out_res
+            && e.kind() == std::io::ErrorKind::BrokenPipe
+        {
+            return 141;
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = std::io::stderr().write_all(err_b);
-        let _ = std::io::stdout().write_all(out_b);
+        if !err_b.is_empty() && !out_b.is_empty() && err_b.len() > 4096 {
+            std::thread::scope(|s| {
+                let eh = s.spawn(|| {
+                    let _ = std::io::stderr().write_all(err_b);
+                });
+                let _ = std::io::stdout().write_all(out_b);
+                let _ = eh.join();
+            });
+        } else {
+            let _ = std::io::stderr().write_all(err_b);
+            let _ = std::io::stdout().write_all(out_b);
+        }
     }
     code
 }
@@ -1761,8 +1801,11 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
         return fallback_supervised();
     }
     arm_process_orphan_guard();
+    #[cfg(unix)]
+    let _ = install_supervisor_signal_handlers(true);
 
-    let key = format!("{key_hash:032x}");
+    let pre_stamp = quick_repo_state_stamp(args);
+    let key = format!("{key_hash:032x}_{pre_stamp:016x}");
     let data_path = sf_dir.join(format!("{key}.flight"));
     let arrival = monotonic_nanos();
 
@@ -1773,6 +1816,13 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
     let custom_timeout = configured_timeout();
     let deadline = Instant::now() + custom_timeout.unwrap_or(Duration::from_secs(60));
     loop {
+        #[cfg(unix)]
+        {
+            let sig = take_forwarded_signal();
+            if sig != 0 {
+                reraise_forwarded_signal(sig);
+            }
+        }
         if lock_file.try_lock().is_ok() {
             if let Some((code, body, out_len)) =
                 read_linearizable_flight(&sf_dir, &data_path, &key, arrival)
@@ -1787,26 +1837,27 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
                 crate::tools::set_recorded_route_kind(crate::stats::ROUTE_SF_LEADER);
             }
             return execute_singleflight_leader(
-                git_bin, args, &sf_dir, &data_path, &key, lock_file,
+                git_bin, args, &sf_dir, &data_path, &key, pre_stamp, lock_file,
             );
         }
 
-        // Another storm leader currently holds `LOCK_EX` on `slot_b.lock`: block directly inside the
-        // kernel (`lock_shared`, 0% CPU) when no custom timeout is configured so ALL followers wake
-        // simultaneously the microsecond `LOCK_EX` drops and read `.flight` zero-copy!
-        if custom_timeout.is_none() {
-            if lock_file.lock_shared().is_err() {
+        // Another storm leader currently holds `LOCK_EX` on `slot_b.lock`: poll `try_lock_shared`
+        // with bounded exponential backoff (cap 8ms -> ~0.01% CPU) so followers honor `deadline`
+        // AND respond promptly to `SIGTERM`/`SIGINT` instead of hanging inside blocking `flock`.
+        let mut backoff_us = 100u64;
+        while lock_file.try_lock_shared().is_err() {
+            #[cfg(unix)]
+            {
+                let sig = take_forwarded_signal();
+                if sig != 0 {
+                    reraise_forwarded_signal(sig);
+                }
+            }
+            if Instant::now() >= deadline {
                 return fallback_supervised();
             }
-        } else {
-            let mut backoff_us = 100u64;
-            while lock_file.try_lock_shared().is_err() {
-                if Instant::now() >= deadline {
-                    return fallback_supervised();
-                }
-                std::thread::sleep(Duration::from_micros(backoff_us));
-                backoff_us = (backoff_us * 2).min(4_000);
-            }
+            std::thread::sleep(Duration::from_micros(backoff_us));
+            backoff_us = (backoff_us * 2).min(8_000);
         }
         let _ = lock_file.unlock();
         if let Some((code, body, out_len)) =
@@ -1818,6 +1869,140 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
             return fallback_supervised();
         }
     }
+}
+
+fn boot_session_nonce() -> u64 {
+    static BOOT: OnceLock<u64> = OnceLock::new();
+    *BOOT.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(b) = fs::read("/proc/sys/kernel/random/boot_id") {
+            return fnv1a_128(&b) as u64;
+        }
+        0
+    })
+}
+
+/// Lightweight repo-identity + HEAD/config/index-size stamp computed ONLY on the contended
+/// singleflight batch lane (zero syscalls on uncontended solo calls). Separates distinct bind
+/// mounts / repointed symlinks and prevents leaders from publishing torn results if a mutator
+/// (`git commit`, `git checkout`, `git add`, `git config`) modifies repo state mid-flight.
+fn quick_repo_state_stamp(args: &[OsString]) -> u64 {
+    let mut base = env::current_dir().unwrap_or_default();
+    let mut gd_override: Option<PathBuf> = env::var_os("GIT_DIR").map(PathBuf::from);
+    let mut i = 0usize;
+    while i < args.len() {
+        let b = args[i].as_encoded_bytes();
+        if !b.starts_with(b"-") || b == b"--" || b == b"-" {
+            break;
+        }
+        if b == b"-C" {
+            if let Some(d) = args.get(i + 1) {
+                let p = Path::new(d);
+                base = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base.join(p)
+                };
+            }
+            i += 2;
+        } else if b == b"--git-dir" {
+            gd_override = args.get(i + 1).map(PathBuf::from);
+            i += 2;
+        } else if let Some(rest) = b.strip_prefix(b"--git-dir=") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                gd_override = Some(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
+            }
+            #[cfg(not(unix))]
+            if let Ok(s) = std::str::from_utf8(rest) {
+                gd_override = Some(PathBuf::from(s));
+            }
+            i += 1;
+        } else if matches!(b, b"-c" | b"--work-tree" | b"--namespace" | b"--config-env") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let git_dir = if let Some(gd) = gd_override {
+        if gd.is_absolute() { gd } else { base.join(gd) }
+    } else {
+        let mut cur = base;
+        let mut found = None;
+        for _ in 0..16 {
+            let cand = cur.join(".git");
+            if let Ok(m) = fs::metadata(&cand) {
+                if m.is_dir() {
+                    found = Some(cand);
+                    break;
+                } else if m.is_file()
+                    && let Ok(raw) = fs::read(&cand)
+                    && let Some(rest) = raw.strip_prefix(b"gitdir: ")
+                {
+                    let trimmed = rest.trim_ascii_end();
+                    if let Ok(s) = std::str::from_utf8(trimmed) {
+                        let p = Path::new(s);
+                        found = Some(if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            cur.join(p)
+                        });
+                        break;
+                    }
+                }
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        let Some(gd) = found else {
+            return boot_session_nonce();
+        };
+        gd
+    };
+
+    let mut acc = Vec::with_capacity(256);
+    acc.extend_from_slice(&boot_session_nonce().to_le_bytes());
+    let canon_gd = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    acc.extend_from_slice(canon_gd.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    if let Ok(m) = fs::metadata(&canon_gd) {
+        use std::os::unix::fs::MetadataExt;
+        acc.extend_from_slice(&m.dev().to_le_bytes());
+        acc.extend_from_slice(&m.ino().to_le_bytes());
+    }
+    if let Ok(head_b) = fs::read(canon_gd.join("HEAD")) {
+        acc.extend_from_slice(&head_b);
+        if let Some(sym) = head_b.strip_prefix(b"ref:")
+            && let Ok(sym_s) = std::str::from_utf8(sym.trim_ascii())
+            && sym_s.starts_with("refs/")
+            && !sym_s.contains("..")
+            && let Ok(ref_b) = fs::read(canon_gd.join(sym_s))
+        {
+            acc.extend_from_slice(&ref_b);
+        }
+    }
+    let idx_path = env::var_os("GIT_INDEX_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| canon_gd.join("index"));
+    if let Ok(im) = fs::metadata(&idx_path) {
+        // Track index byte length (invariant across Git's opportunistic stat-cache refreshes,
+        // while changing immediately when entries are added/removed).
+        acc.extend_from_slice(&im.len().to_le_bytes());
+    }
+    for meta_rel in ["config", "packed-refs"] {
+        if let Ok(cm) = fs::metadata(canon_gd.join(meta_rel)) {
+            acc.extend_from_slice(&cm.len().to_le_bytes());
+            if let Ok(mt) = cm.modified()
+                && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
+            {
+                acc.extend_from_slice(&d.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    fnv1a_128(&acc) as u64
 }
 
 fn is_singleflight_env_key(b: &[u8]) -> bool {
@@ -1833,8 +2018,14 @@ fn is_singleflight_env_key(b: &[u8]) -> bool {
                 | b"PATH"
                 | b"TZ"
                 | b"NO_COLOR"
+                | b"FORCE_COLOR"
                 | b"CLICOLOR"
                 | b"CLICOLOR_FORCE"
+                | b"TERM"
+                | b"COLORTERM"
+                | b"TMPDIR"
+                | b"TMP"
+                | b"TEMP"
         )
 }
 
@@ -1876,13 +2067,20 @@ fn compute_singleflight_hash_and_stripe(git_bin: &Path, args: &[OsString]) -> (u
     }
     #[cfg(not(unix))]
     {
-        let mut envs: Vec<(OsString, OsString)> = env::vars_os()
-            .filter(|(k, _)| is_singleflight_env_key(k.as_encoded_bytes()))
+        let mut envs: Vec<(Vec<u8>, OsString)> = env::vars_os()
+            .filter_map(|(k, v)| {
+                let upper: Vec<u8> = k
+                    .as_encoded_bytes()
+                    .iter()
+                    .map(u8::to_ascii_uppercase)
+                    .collect();
+                is_singleflight_env_key(&upper).then_some((upper, v))
+            })
             .collect();
-        envs.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
-        for (k, v) in envs {
+        envs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k_up, v) in envs {
             buf.push(0);
-            buf.extend_from_slice(k.as_encoded_bytes());
+            buf.extend_from_slice(&k_up);
             buf.push(b'=');
             buf.extend_from_slice(v.as_encoded_bytes());
         }
@@ -2051,6 +2249,7 @@ fn execute_singleflight_leader(
     sf_dir: &Path,
     data_path: &Path,
     key: &str,
+    pre_stamp: u64,
     guard: File,
 ) -> i32 {
     reset_sigpipe_default();
@@ -2154,6 +2353,7 @@ fn execute_singleflight_leader(
             && !out_exceeded
             && !err_exceeded
             && out_b.len() + err_b.len() <= MAX_FLIGHT_BYTES
+            && quick_repo_state_stamp(args) == pre_stamp
             && let Some(secret) = flight_secret(sf_dir)
         {
             let mut hdr = [0u8; 36];

@@ -12,7 +12,9 @@ use std::{
 
 use memmap2::Mmap;
 
-use crate::odb::{GitOdb, ObjKind, Oid20, ZERO_OID, parse_hex_oid, peel_loose_tag_oid};
+use crate::odb::{
+    GitOdb, ObjKind, Oid20, ZERO_OID, parse_hex_oid, peel_loose_tag_oid, peel_tag_oid_with_odb,
+};
 
 use super::{RepoContext, repo::apply_git_context};
 
@@ -90,11 +92,47 @@ fn mmap_packed_refs_partition_point(body: &[u8], target: &[u8]) -> Option<usize>
     Some(lo)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PackedRefsStamp {
+    present: bool,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: u128,
+}
+
+fn read_packed_refs_stamp(common: &Path) -> PackedRefsStamp {
+    let Ok(m) = fs::symlink_metadata(common.join("packed-refs")) else {
+        return PackedRefsStamp::default();
+    };
+    let mtime_ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    PackedRefsStamp {
+        present: true,
+        dev,
+        ino,
+        len: m.len(),
+        mtime_ns,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PackedRefsCache {
     mmap: Option<Arc<Mmap>>,
     body_off: usize,
     entries: Vec<(Vec<u8>, Oid20, Option<Oid20>)>,
+    stamp: PackedRefsStamp,
     pub valid: bool,
     pub ambiguous_head: bool,
     pub fully_peeled: bool,
@@ -123,6 +161,7 @@ impl PackedRefsCache {
             mmap: None,
             body_off: 0,
             entries: Vec::new(),
+            stamp: PackedRefsStamp::default(),
             valid: true,
             ambiguous_head: false,
             fully_peeled: true,
@@ -130,6 +169,7 @@ impl PackedRefsCache {
     }
 
     pub(super) fn load(common: &Path) -> Self {
+        let stamp = read_packed_refs_stamp(common);
         let p = common.join("packed-refs");
         let m = match fs::symlink_metadata(&p) {
             Ok(m) => m,
@@ -140,7 +180,9 @@ impl PackedRefsCache {
             return Self::invalid();
         }
         if m.len() == 0 {
-            return Self::empty_valid();
+            let mut ev = Self::empty_valid();
+            ev.stamp = stamp;
+            return ev;
         }
         let Ok(file) = File::open(&p) else {
             return Self::invalid();
@@ -197,6 +239,7 @@ impl PackedRefsCache {
                     mmap: Some(Arc::new(mmap)),
                     body_off: pos,
                     entries: Vec::new(),
+                    stamp,
                     valid: true,
                     ambiguous_head: false,
                     fully_peeled,
@@ -259,6 +302,7 @@ impl PackedRefsCache {
             mmap: None,
             body_off: 0,
             entries,
+            stamp,
             valid: true,
             ambiguous_head,
             fully_peeled,
@@ -453,6 +497,7 @@ impl PackedRefsCache {
                 mmap: None,
                 body_off: 0,
                 entries,
+                stamp: PackedRefsStamp::default(),
                 valid: true,
                 ambiguous_head,
                 fully_peeled: true,
@@ -577,7 +622,14 @@ fn resolve_ref_at(
             return Ok(None);
         }
     }
-    let Some((oid, peeled)) = env.packed_refs.lookup(ref_name)? else {
+    let fresh_packed =
+        if !env.is_reftable && read_packed_refs_stamp(env.common) != env.packed_refs.stamp {
+            Some(PackedRefsCache::load(env.common))
+        } else {
+            None
+        };
+    let pr = fresh_packed.as_ref().unwrap_or(env.packed_refs);
+    let Some((oid, peeled)) = pr.lookup(ref_name)? else {
         return Ok(None);
     };
     if !env.peel_tags {
@@ -585,7 +637,7 @@ fn resolve_ref_at(
     }
     Ok(Some(match peeled {
         Some(p) => p,
-        None if env.packed_refs.fully_peeled || !ref_name.starts_with("refs/tags/") => oid,
+        None if pr.fully_peeled || !ref_name.starts_with("refs/tags/") => oid,
         None => peel_loose_tag_oid(env.common, &oid),
     }))
 }
@@ -785,6 +837,10 @@ impl RepoContext {
         self.list_refs_under_prefix_opts(prefix, true)
     }
 
+    pub fn resolve_exact_ref_unpeeled(&self, ref_name: &str) -> Result<Option<Oid20>, ()> {
+        resolve_ref_repo(self, ref_name, false)
+    }
+
     fn list_refs_under_prefix_opts(
         &self,
         prefix: &str,
@@ -794,26 +850,8 @@ impl RepoContext {
             return None;
         }
         let pb = prefix.as_bytes();
-        let fully_peeled = self.packed_refs.fully_peeled;
         let mut map: BTreeMap<String, Oid20> = BTreeMap::new();
-        let ok = self.packed_refs.for_each_with_prefix(pb, |k, oid, peeled| {
-            let Ok(s) = std::str::from_utf8(k) else {
-                return false;
-            };
-            if !is_valid_git_ref_name(s) {
-                return false;
-            }
-            let target = match peeled {
-                Some(p) => p,
-                None if fully_peeled || !k.starts_with(b"refs/tags/") => oid,
-                None => peel_loose_tag_oid(&self.common_git_dir, &oid),
-            };
-            map.insert(s.to_string(), target);
-            true
-        });
-        if !ok {
-            return None;
-        }
+        let mut suppressed: std::collections::HashSet<String> = std::collections::HashSet::new();
         fn walk_loose_dir(
             repo: &RepoContext,
             dir: &Path,
@@ -821,6 +859,7 @@ impl RepoContext {
             depth: usize,
             strict_symrefs: bool,
             out: &mut BTreeMap<String, Oid20>,
+            suppressed: &mut std::collections::HashSet<String>,
         ) -> Option<()> {
             if depth > 8 {
                 return None;
@@ -850,6 +889,7 @@ impl RepoContext {
                         depth + 1,
                         strict_symrefs,
                         out,
+                        suppressed,
                     )?;
                 } else if ft.is_file() {
                     if !is_valid_git_ref_name(&full_ref) {
@@ -864,7 +904,7 @@ impl RepoContext {
                                 && let Ok(txt) = fs::read_to_string(ent.path())
                                 && txt.trim_start().starts_with("ref:")
                             {
-                                out.remove(&full_ref);
+                                suppressed.insert(full_ref);
                                 continue;
                             }
                             return None;
@@ -876,8 +916,52 @@ impl RepoContext {
             }
             Some(())
         }
+        // Walk loose refs FIRST, then read `packed-refs` (reloading if `git pack-refs` updated
+        // `packed-refs` during the loose scan) so concurrent `pack-refs --all --prune` can never
+        // hide or drop a ref!
         let loose_root = self.common_git_dir.join(prefix);
-        walk_loose_dir(self, &loose_root, prefix, 0, strict_symrefs, &mut map)?;
+        walk_loose_dir(
+            self,
+            &loose_root,
+            prefix,
+            0,
+            strict_symrefs,
+            &mut map,
+            &mut suppressed,
+        )?;
+
+        let fresh_pr = if read_packed_refs_stamp(&self.common_git_dir) != self.packed_refs.stamp {
+            Some(PackedRefsCache::load(&self.common_git_dir))
+        } else {
+            None
+        };
+        let pr = fresh_pr.as_ref().unwrap_or(&self.packed_refs);
+        if !pr.valid {
+            return None;
+        }
+        let fully_peeled = pr.fully_peeled;
+        let mut odb_slot = None;
+        let ok = pr.for_each_with_prefix(pb, |k, oid, peeled| {
+            let Ok(s) = std::str::from_utf8(k) else {
+                return false;
+            };
+            if !is_valid_git_ref_name(s) {
+                return false;
+            }
+            if map.contains_key(s) || suppressed.contains(s) {
+                return true;
+            }
+            let target = match peeled {
+                Some(p) => p,
+                None if fully_peeled || !k.starts_with(b"refs/tags/") => oid,
+                None => peel_tag_oid_with_odb(&self.common_git_dir, &oid, &mut odb_slot),
+            };
+            map.insert(s.to_string(), target);
+            true
+        });
+        if !ok {
+            return None;
+        }
         Some(map.into_iter().collect())
     }
 
@@ -931,7 +1015,7 @@ impl RepoContext {
         let mut suffix = &sb[split_pos..];
 
         let mut hit_oid: Option<Oid20> = None;
-        if base == "HEAD" && !self.has_ambiguous_head_ref() {
+        if (base == "HEAD" || base == "@") && !self.has_ambiguous_head_ref() {
             hit_oid = self.head_oid;
         } else {
             if (4..=40).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_hexdigit()) {

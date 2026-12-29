@@ -514,21 +514,50 @@ pub(crate) fn is_confirmed_stock_git(p: &Path) -> bool {
         && !is_zgit_shim_binary(&canon)
 }
 
-/// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` (`memchr`-accelerated).
+/// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` via bounded streaming reads
+/// (avoiding `mmap` `SIGBUS` hazards if an external candidate binary is concurrently truncated).
 pub(crate) fn is_zgit_shim_binary(p: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(p) else {
         return false;
     };
-    if !meta.file_type().is_file() || meta.len() > 16 * 1024 * 1024 {
+    if !meta.file_type().is_file() || meta.len() < 16 || meta.len() > 16 * 1024 * 1024 {
         return false;
     }
-    let Ok(f) = fs::File::open(p) else {
+    let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
         return false;
     };
-    if let Ok(mm) = unsafe { memmap2::Mmap::map(&f) } {
-        return contains_subslice(&mm, &ZGIT_SELF_MARKER);
+    stream_contains_self_marker(&mut f, &[0u8; 0])
+}
+
+fn stream_contains_self_marker(f: &mut fs::File, seed_tail: &[u8]) -> bool {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut carry_len = seed_tail.len().min(16);
+    if carry_len > 0 {
+        chunk[..carry_len].copy_from_slice(&seed_tail[seed_tail.len() - carry_len..]);
     }
-    fs::read(p).is_ok_and(|b| contains_subslice(&b, &ZGIT_SELF_MARKER))
+    let mut total_read = 0usize;
+    loop {
+        if total_read > 16 * 1024 * 1024 {
+            return false;
+        }
+        match f.read(&mut chunk[carry_len..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                total_read += n;
+                let window = &chunk[..carry_len + n];
+                if contains_subslice(window, &ZGIT_SELF_MARKER) {
+                    return true;
+                }
+                let next_carry = window.len().min(16);
+                let mut tmp = [0u8; 16];
+                tmp[..next_carry].copy_from_slice(&window[window.len() - next_carry..]);
+                chunk[..next_carry].copy_from_slice(&tmp[..next_carry]);
+                carry_len = next_carry;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool {
@@ -560,34 +589,12 @@ pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool
     {
         return true;
     }
-    if file_len > 256 * 1024 && file_len <= 16 * 1024 * 1024 {
-        let start = filled.saturating_sub(16);
-        if let Ok(mm) = unsafe { memmap2::Mmap::map(&f) } {
-            if let Some(tail) = mm.get(start..)
-                && contains_subslice(tail, &ZGIT_SELF_MARKER)
-            {
-                return true;
-            }
-        } else if filled >= 16 {
-            let mut carry = [0u8; 16];
-            carry.copy_from_slice(&slice[filled - 16..]);
-            let mut chunk = [0u8; 64 * 1024];
-            chunk[..16].copy_from_slice(&carry);
-            loop {
-                match f.read(&mut chunk[16..]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if contains_subslice(&chunk[..16 + n], &ZGIT_SELF_MARKER) {
-                            return true;
-                        }
-                        carry.copy_from_slice(&chunk[n..16 + n]);
-                        chunk[..16].copy_from_slice(&carry);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
+    if file_len > 256 * 1024
+        && file_len <= 16 * 1024 * 1024
+        && filled >= 16
+        && stream_contains_self_marker(&mut f, &slice[filled - 16..])
+    {
+        return true;
     }
     file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit"))
 }

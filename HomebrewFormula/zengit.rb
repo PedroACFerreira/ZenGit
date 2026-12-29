@@ -4,10 +4,9 @@ class Zengit < Formula
   license any_of: ["MIT", "Unlicense"]
   head "https://github.com/PedroACFerreira/ZenGit.git", branch: "main"
 
-  # Uncomment and stamp `sha256` when publishing the v0.1.0 release tag:
-  # url "https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.0.tar.gz"
-  # sha256 "<64-hex-sha256-of-release-tarball>"
-  # version "0.1.0"
+  url "https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "07f9398a84366386f52d5ebcd6efcc20635ee070aa9d547f81488d1bb6d4e654"
+  version "0.1.0"
 
   depends_on "rust" => :build
 

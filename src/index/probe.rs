@@ -46,6 +46,7 @@ pub(super) fn compile_path_grams4(dom: u8, p4: [u32; 4]) -> [QueryGram; 4] {
 #[derive(Clone)]
 pub(super) struct CompiledProbe {
     pub branches: Vec<Vec<QueryGram>>,
+    pub long_only_branches: Option<Vec<Vec<QueryGram>>>,
     pub uses_short: bool,
 }
 
@@ -69,8 +70,32 @@ pub(super) fn compile_probe(plan: &NeedlePlan) -> Option<CompiledProbe> {
                 dom == DOM_LINE_G2 || dom == DOM_LINE_G3
             });
             let branches = brs.iter().map(|br| expand_branch_grams(br)).collect();
+            let long_only_branches = if uses_short {
+                let mut lb = Vec::with_capacity(brs.len());
+                let mut all_non_empty = true;
+                for br in brs {
+                    let long_gs: Vec<QueryGram> = br
+                        .iter()
+                        .copied()
+                        .filter(|&g| {
+                            let dom = (g >> 32) as u8;
+                            dom != DOM_LINE_G2 && dom != DOM_LINE_G3
+                        })
+                        .map(compile_query_gram)
+                        .collect();
+                    if long_gs.is_empty() {
+                        all_non_empty = false;
+                        break;
+                    }
+                    lb.push(long_gs);
+                }
+                all_non_empty.then_some(lb)
+            } else {
+                None
+            };
             Some(CompiledProbe {
                 branches,
+                long_only_branches,
                 uses_short,
             })
         }

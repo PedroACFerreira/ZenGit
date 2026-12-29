@@ -199,9 +199,15 @@ param(
                 $backup = ''
             }
         } elseif ($exists) {
-            $backup = "$dest.bak-pre-zgit"
+            if (Test-Exists "$dest.bak-pre-zgit") {
+                $backup = "$dest.bak-pre-zgit"
+            } elseif (Test-Path -LiteralPath $Prefix -PathType Container) {
+                $stamped = @([IO.Directory]::GetFiles($Prefix, "$Name.exe.bak-pre-zgit.*") |
+                    Where-Object { -not (Test-Managed $_) } | Sort-Object)
+                if ($stamped.Count -gt 0) { $backup = $stamped[-1] }
+            }
         }
-        if ($backup -and (-not (Test-Exists $backup) -or (Test-Path -LiteralPath $backup -PathType Container))) {
+        if ($backup -and (-not (Test-Exists $backup) -or (Test-Path -LiteralPath $backup -PathType Container) -or (Test-Managed $backup))) {
             $backup = ''
         }
         if ($backup) { Write-Step "restore $dest from $backup" }
@@ -233,9 +239,13 @@ param(
     }
 
     function Edit-UserPath([bool]$Add) {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        $key = if ($DryRun) {
+            [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+        } else {
+            [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        }
         try {
-            $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+            $path = if ($key) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
             if ((Test-InPath $path) -eq $Add) { return $false }
             if ($Add) {
                 Write-Step "prepend $Prefix to your user PATH"
@@ -250,7 +260,7 @@ param(
             if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
             $key.SetValue('Path', $path, $kind)
         } finally {
-            $key.Dispose()
+            if ($key) { $key.Dispose() }
         }
         [Environment]::SetEnvironmentVariable('ZGIT_INSTALL_NOTIFY', $null, 'User')
         $true
@@ -317,7 +327,7 @@ param(
 
     function Get-File([string]$Url, [string]$OutFile) {
         try {
-            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 60
         } catch {
             throw "could not download ${Url}: $($_.Exception.Message)"
         }

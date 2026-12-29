@@ -557,20 +557,53 @@ pub fn cowarm_zengrep_repos(repo_dirs: &[PathBuf]) -> Option<usize> {
 }
 
 fn find_json_key_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = json[search_from..].find(&needle) {
-        let idx = search_from + rel;
-        let prev_ok = idx == 0 || {
-            let prev = json[..idx].trim_end_matches(|c: char| c.is_ascii_whitespace());
-            prev.is_empty() || prev.ends_with('{') || prev.ends_with(',')
-        };
-        let after_key = &json[idx + needle.len()..];
-        let trimmed = after_key.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if prev_ok && let Some(rest) = trimmed.strip_prefix(':') {
-            return Some(rest.trim_start_matches(|c: char| c.is_ascii_whitespace()));
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let str_start = i + 1;
+                i += 1;
+                let mut has_esc = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        has_esc = true;
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let raw_key = &json[str_start..i];
+                i += 1;
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if depth >= 1 && j < bytes.len() && bytes[j] == b':' && !has_esc && raw_key == key {
+                    let mut v = j + 1;
+                    while v < bytes.len() && bytes[v].is_ascii_whitespace() {
+                        v += 1;
+                    }
+                    return Some(&json[v..]);
+                }
+                continue;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
         }
-        search_from = idx + needle.len();
     }
     None
 }

@@ -200,6 +200,7 @@ impl SharedStats {
         summary: &[u8],
     ) {
         let ts = now_epoch_secs();
+        let ts32 = ts as u32;
         let ticket = self
             .cursor()
             .fetch_add(1, Ordering::Relaxed)
@@ -207,21 +208,21 @@ impl SharedStats {
         let slot = (ticket as usize) & (RING_SLOTS - 1);
         let base = unsafe { self.mmap.as_mut_ptr().add(RING_OFF + slot * SLOT_BYTES) };
         let seq_atom = unsafe { &*(base as *const AtomicU64) };
-        let cur = seq_atom.load(Ordering::Relaxed);
+        let cur = seq_atom.load(Ordering::Acquire);
         if (cur & 1) != 0 {
-            let slot_ts = unsafe { &*(base.add(8) as *const AtomicU64) }.load(Ordering::Relaxed);
-            if ts.saturating_sub(slot_ts) < 5 {
+            let lock_ts32 = (cur >> 32) as u32;
+            if ts32.wrapping_sub(lock_ts32) < 5 {
                 return;
             }
         }
-        let odd = (ticket << 1) | 1;
+        let seq30 = ((ticket as u32) & 0x3fff_ffff).max(1);
+        let odd = ((ts32 as u64) << 32) | ((seq30 as u64) << 1) | 1;
         if seq_atom
             .compare_exchange(cur, odd, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
-        fence(Ordering::Release);
 
         let mut payload = [0u8; SLOT_BYTES - 8];
         let rlen = repo.len().min(32);
@@ -241,7 +242,12 @@ impl SharedStats {
             let dst = unsafe { &*(base.add(8 + w * 8) as *const AtomicU64) };
             dst.store(word, Ordering::Relaxed);
         }
-        seq_atom.store(odd.wrapping_add(1), Ordering::Release);
+        let _ = seq_atom.compare_exchange(
+            odd,
+            odd.wrapping_add(1),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 }
 

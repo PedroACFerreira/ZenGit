@@ -466,6 +466,7 @@ pub(crate) fn stream_render(
             };
             let mut worker_wrote_any = false;
             let mut write_err: Option<std::io::Error> = None;
+            let mut read_err = false;
 
             loop {
                 let next_msg = match active.rx.try_recv() {
@@ -504,7 +505,10 @@ pub(crate) fn stream_render(
                         }
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        read_err = true;
+                        break;
+                    }
                 }
             }
 
@@ -531,19 +535,27 @@ pub(crate) fn stream_render(
                 .and_then(|j| j.join().ok())
                 .unwrap_or_default();
             let status_opt = active.child.wait().ok();
-            let ok = status_opt.is_some_and(|st| st.success());
+            let ok = !read_err && status_opt.is_some_and(|st| st.success());
             if !ok {
                 let _ = bw.flush();
                 for prev_eb in &collected_stderr {
                     if !prev_eb.is_empty() {
-                        let _ = std::io::stderr().write_all(prev_eb);
+                        emit_stderr_warn(prev_eb);
                     }
                 }
                 if !err_b.is_empty() {
-                    let _ = std::io::stderr().write_all(&err_b);
+                    emit_stderr_warn(&err_b);
                 }
                 cleanup_slots(&mut slots);
-                return Some(status_opt.and_then(|st| st.code()).unwrap_or(128));
+                if read_err && !wrote_prev_worker && !worker_wrote_any {
+                    return None;
+                }
+                return Some(
+                    status_opt
+                        .and_then(|st| st.code())
+                        .filter(|&c| c != 0)
+                        .unwrap_or(128),
+                );
             }
             if worker_wrote_any {
                 wrote_prev_worker = true;

@@ -18,14 +18,14 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
-    <img alt="Searching 25,131 commits with zgit 0.1.0 vs stock git 2.56.1: string search 1 match takes 7.8 ms vs 642.6 ms (82x faster), regex line search takes 31.1 ms vs 907.0 ms (29x faster), and proving a string was never committed takes 3.7 ms vs 658.7 ms (177x faster)." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="Searching 25,131 commits with zgit vs stock git 2.56.1: string search 1 match takes 7.8 ms vs 642.6 ms (82x faster), regex line search takes 31.1 ms vs 907.0 ms (29x faster), and proving a string was never committed takes 3.7 ms vs 658.7 ms (177x faster)." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
 `zgit` sits in front of your existing `git` as a `~1.7 MiB` Rust binary. History searches (`git log -S`, `git log -G`, `-P`, `--grep`, `--author`, `--diff-filter`, `-- <path>`, `blame`, `rev-list`, `shortlog`, `merge-base`, `tag --contains`, and multi-revision `git grep`) skip commits that could not match and hand the survivors to stock `git` to format byte for byte. Every write command (`commit`, `rebase`, `merge`, `push`, `checkout`, `reset`, `gc`) `exec`s straight into your real `git` — `zgit` itself never writes inside `.git/`.
 
 - **Millisecond history search.** Finding which commit added, removed, or changed a string or regex across 25,000 commits drops from `640–910 ms` to `3.7–31 ms` (`29×` to `177×` faster), using `6.5–17 MiB` of peak memory on `-S` searches (up to `72 MiB` on `-G`) instead of `137 MiB`.
-- **Fast on the first run, silent after.** A whole-repo `-S` or `-G` search on an unindexed repo builds a compact cache in `~/.cache/zgit` inline (`~258 ms` for 25,000 commits — faster than a single unindexed `git log -S`); ordinary `git log` commands warm it in the background at idle priority.
+- **Zero wait on first run, instant after.** On an unindexed repo, `git log` returns immediately at stock `git` speed while warming a compact cache in `~/.cache/zgit` in the background at idle priority (`~258 ms` for 25,000 commits — faster than a single unindexed `git log -S`, or build inline anytime with `zgit --rebuild-index` or `zgit --cache --warm`).
 - **Built for heavy terminal and coding-agent traffic.** On Unix, when a timed-out agent abandons a `git log -p` or `git diff` blocked on a closed or full pipe, `zgit` reaps the orphan process group cleanly; when statuslines or hooks fire identical `git status`, `git ls-files`, or `git diff` bursts at once, they share one `git` run.
 
 ## Install
@@ -46,7 +46,7 @@ On Windows (`x86_64` or `ARM64`), run in PowerShell:
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.ps1 | iex
 ```
 
-It installs `zgit.exe` into `%USERPROFILE%\.local\bin` and adds that folder to your user `PATH` (pass `-Mode auto` from a clone or release archive to also link `git.exe`, or `-Uninstall` to restore everything).
+It installs `zgit.exe` into `%USERPROFILE%\.local\bin` and adds that folder to your user `PATH` (to also link `git.exe`, run `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.ps1))) -Mode auto`; if `C:\Program Files\Git\cmd` sits in Machine `PATH` ahead of User `PATH`, `zgit --doctor` shows how to place `%USERPROFILE%\.local\bin` first).
 
 Other ways to install:
 
@@ -54,7 +54,7 @@ Other ways to install:
 cargo install --locked --git https://github.com/PedroACFerreira/ZenGit zengit
 nix profile install github:PedroACFerreira/ZenGit
 brew tap pedroacferreira/zengit https://github.com/PedroACFerreira/ZenGit
-brew install --HEAD pedroacferreira/zengit/zengit
+brew install pedroacferreira/zengit/zengit
 ```
 
 Prebuilt binaries for Linux (`x86_64` and `aarch64`, both static `musl` and `gnu`), macOS 11+ (`arm64` and `x86_64`), and Windows (`x86_64` and `aarch64`) are attached to each [release](https://github.com/PedroACFerreira/ZenGit/releases).
@@ -69,16 +69,18 @@ zgit log --oneline -S WalkParallel
 zgit --verify log --oneline -S WalkParallel
 zgit -C /path/to/repo --bench
 
-# Inspect cache health or wire ~/.local/bin/git -> zgit for shells and coding agents
+# Inspect cache health, batch-warm a workspace, view local stats, or wire coding agents
 zgit --doctor
+zgit --cache --warm ~/projects
+zgit --stats
 zgit --audit-agents --fix
 ```
 
-Re-running `install.sh --uninstall` removes the `git` shim, restores any `.bak-pre-zgit` backup, and deletes `zgit`. Set `ZGIT_BYPASS=1` on any command to bypass `zgit` for a single run.
+Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --uninstall` (or `install.ps1 -Uninstall` on Windows) removes the `git` shim, restores any `.bak-pre-zgit` backup, and deletes `zgit`. Set `ZGIT_BYPASS=1` on any command to bypass `zgit` for a single run.
 
 ## Benchmarks
 
-| Query | Repo | `git` 2.56.1 | `zgit` 0.1.0 | Speedup |
+| Query | Repo | `git` 2.56.1 | `zgit` 0.1.1 | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
 | String search, 1 match (`git log --oneline -S <sym>`) | 25,131 commits | 642.6 ms | **7.8 ms** | **82×** |
 | Regex diff search (`git log --oneline -G <regex>`) | 25,131 commits | 907.0 ms | **31.1 ms** | **29×** |
@@ -87,7 +89,7 @@ Re-running `install.sh --uninstall` removes the `git` shim, restores any `.bak-p
 | Small repo, no match (`git log --oneline -S <missing>`) | ZenGrep (2,395) | 141.6 ms | **4.2 ms** | **34×** |
 | Small repo with full `-p` patches (`-p -S WalkParallel`) | ZenGrep (2,395) | 178.6 ms | **64.9 ms** | **2.8×** |
 
-AMD Ryzen 9 9950X3D on Linux, mean of 20 `hyperfine` runs on a warm index, verified byte for byte across 44 differential and randomized parity suites. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still have to diff every commit that touched a matching file. Full methodology, 50,000-commit monorepo numbers, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+AMD Ryzen 9 9950X3D on Linux, mean of 20 `hyperfine` runs on a warm index, verified byte for byte across 48 differential, cross-platform, and adversarial parity suites. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still have to diff every commit that touched a matching file. Full methodology, 50,000-commit monorepo numbers, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it works
 

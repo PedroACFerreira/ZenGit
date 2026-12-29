@@ -594,6 +594,8 @@ impl ConfigFacts {
                         PathBuf::from(s)
                     };
                     self.attributes_file = Some(expanded);
+                } else {
+                    self.passthrough_only = true;
                 }
             }
             b"color" if !has_subsec => {
@@ -1966,8 +1968,17 @@ fn detect_shareable_range_diff(args: &[OsString]) -> bool {
 
 fn detect_readonly_symbolic_ref(args: &[OsString]) -> bool {
     let mut pos = 0usize;
+    let mut saw_dd = false;
     for a in args {
         let b = a.as_encoded_bytes();
+        if saw_dd {
+            pos += 1;
+            continue;
+        }
+        if b == b"--" {
+            saw_dd = true;
+            continue;
+        }
         if b == b"--delete" {
             return false;
         }
@@ -2235,9 +2246,81 @@ fn detect_readonly_tag(args: &[OsString]) -> bool {
 }
 
 fn detect_readonly_config(args: &[OsString]) -> bool {
-    let mut has_read = false;
-    for a in args {
-        let b = a.as_encoded_bytes();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReadAct {
+        None,
+        List,
+        Get1Or2,
+        GetUrlMatch,
+    }
+    if let Some(first) = args.first().map(|a| a.as_encoded_bytes()) {
+        match first {
+            b"set" | b"unset" | b"rename-section" | b"remove-section" | b"edit" => return false,
+            b"list" => {
+                return args[1..].iter().all(|a| {
+                    let b = a.as_encoded_bytes();
+                    b.starts_with(b"-") && b != b"--"
+                });
+            }
+            b"get" => {
+                let mut pos = 0usize;
+                let mut saw_dd = false;
+                let mut i = 1usize;
+                while i < args.len() {
+                    let b = args[i].as_encoded_bytes();
+                    if saw_dd {
+                        pos += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b"--" {
+                        saw_dd = true;
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        b,
+                        b"-f"
+                            | b"--file"
+                            | b"--blob"
+                            | b"--default"
+                            | b"--type"
+                            | b"--value"
+                            | b"--url"
+                    ) {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if !b.starts_with(b"-") {
+                        pos += 1;
+                    }
+                    i += 1;
+                }
+                return pos == 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut act = ReadAct::None;
+    let mut pos = 0usize;
+    let mut saw_dd = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let b = args[i].as_encoded_bytes();
+        if saw_dd || pos > 0 {
+            pos += 1;
+            i += 1;
+            continue;
+        }
+        if b == b"--" {
+            saw_dd = true;
+            i += 1;
+            continue;
+        }
         if matches!(
             b,
             b"--unset"
@@ -2251,12 +2334,45 @@ fn detect_readonly_config(args: &[OsString]) -> bool {
         ) {
             return false;
         }
-        has_read |= matches!(
-            b,
-            b"-l" | b"--list" | b"--get" | b"--get-all" | b"--get-regexp" | b"--get-urlmatch"
-        );
+        if matches!(b, b"-f" | b"--file" | b"--blob" | b"--default" | b"--type") {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        match b {
+            b"-l" | b"--list" => {
+                if act != ReadAct::None {
+                    return false;
+                }
+                act = ReadAct::List;
+            }
+            b"--get" | b"--get-all" | b"--get-regexp" => {
+                if act != ReadAct::None {
+                    return false;
+                }
+                act = ReadAct::Get1Or2;
+            }
+            b"--get-urlmatch" => {
+                if act != ReadAct::None {
+                    return false;
+                }
+                act = ReadAct::GetUrlMatch;
+            }
+            _ if !b.starts_with(b"-") => {
+                pos += 1;
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    has_read
+    match act {
+        ReadAct::None => false,
+        ReadAct::List => pos == 0,
+        ReadAct::Get1Or2 => (1..=2).contains(&pos),
+        ReadAct::GetUrlMatch => pos == 2,
+    }
 }
 
 fn detect_bounded_status(args: &[OsString]) -> bool {

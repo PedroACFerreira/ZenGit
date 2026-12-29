@@ -185,11 +185,11 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     _FETCHED=0
     if [[ ${#_REL_TARGETS[@]} -gt 0 && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]] && command -v curl >/dev/null 2>&1; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
-      if curl -fsSL "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
+      if curl -fsSL --connect-timeout 15 --max-time 60 "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
         for _tgt in "${_REL_TARGETS[@]}"; do
           _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); if (n ~ ("^zengit-.+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
           [[ -n "$_ARCH_NAME" ]] || continue
-          if curl -fsSL "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
+          if curl -fsSL --connect-timeout 15 --max-time 180 "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
             if command -v sha256sum >/dev/null 2>&1; then _SHA_CMD=(sha256sum -c -); elif command -v shasum >/dev/null 2>&1; then _SHA_CMD=(shasum -a 256 -c -); else die1 "sha256sum or shasum required"; fi
             _SHA_LINE="$(awk -v f="$_ARCH_NAME" '{ n=$2; sub(/\r$/,"",n); if (n == f) { sub(/\r$/,""); print; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS")"
             [[ -n "$_SHA_LINE" ]] || die1 "SHA256SUMS missing entry for ${_ARCH_NAME}"
@@ -200,9 +200,12 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
               _ENTRIES="$(unzip -Z -1 "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
               "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
               unzip -q "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -d "$_EXT_DIR"
+              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 -type l 2>/dev/null)" ]] || die1 "unsafe symlink in ${_ARCH_NAME}"
             else
               _ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
               "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+              _LONG_ENTRIES="$(tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
+              "$SYS_GREP" -Eq '^[lhbcspD]' <<<"$_LONG_ENTRIES" && die1 "unsafe link or special entry in ${_ARCH_NAME}"
               tar -xzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -C "$_EXT_DIR"
             fi
             _HIT="$(find "$_EXT_DIR" -maxdepth 2 -type f \( -name zgit -o -name 'zgit.exe' \) | head -n 1 || true)"
@@ -256,8 +259,14 @@ fi
 echo "[2/3] Installing zgit to $PREFIX ..."
 [[ ! -d "$PREFIX/zgit${EXE_EXT}" ]] || die1 "destination '$PREFIX/zgit${EXE_EXT}' is a directory"
 run mkdir -p "$PREFIX"
-run install -m 0755 "$ZGIT_SRC_BIN" "$PREFIX/.zgit.new.$$"
-run mv -f "$PREFIX/.zgit.new.$$" "$PREFIX/zgit${EXE_EXT}"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  run install -m 0755 "$ZGIT_SRC_BIN" "$PREFIX/zgit${EXE_EXT}"
+else
+  _TMP_DEST="$(mktemp "$PREFIX/.zgit.new.XXXXXX")"
+  cp -f "$ZGIT_SRC_BIN" "$_TMP_DEST"
+  chmod 0755 "$_TMP_DEST"
+  mv -f "$_TMP_DEST" "$PREFIX/zgit${EXE_EXT}"
+fi
 
 if [[ "$AUTO_WIRE" -eq 1 ]]; then
   echo "[3/3] Wiring drop-in git shim in $PREFIX ..."

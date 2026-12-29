@@ -1054,7 +1054,10 @@ impl GitOdb {
                 continue;
             };
             let sz_b = &hdr[sp + 1..];
-            if sz_b.is_empty() || !sz_b.iter().all(u8::is_ascii_digit) {
+            if sz_b.is_empty()
+                || (sz_b.len() > 1 && sz_b[0] == b'0')
+                || !sz_b.iter().all(u8::is_ascii_digit)
+            {
                 continue;
             }
             let Ok(sz_s) = std::str::from_utf8(sz_b) else {
@@ -1278,12 +1281,13 @@ impl GitOdb {
                         r = m;
                     }
                 }
-                for k in l..b_hi.min(l + 2) {
+                for k in l..b_hi {
                     let off = oidl_off + k * 20;
                     let cand: Oid20 = idx[off..off + 20].try_into().unwrap();
-                    if cand <= hi_oid {
-                        record(cand)?;
+                    if cand > hi_oid {
+                        break;
                     }
+                    record(cand)?;
                 }
                 Ok(())
             };
@@ -1326,12 +1330,13 @@ impl GitOdb {
                         r = m;
                     }
                 }
-                for k in l..b_hi.min(n).min(l + 2) {
+                for k in l..b_hi.min(n) {
                     let off = 1024 + k * 24 + 4;
                     let cand: Oid20 = idx[off..off + 20].try_into().unwrap();
-                    if cand <= hi_oid {
-                        record(cand)?;
+                    if cand > hi_oid {
+                        break;
                     }
+                    record(cand)?;
                 }
             } else {
                 scan_v2_table(idx, 8, 1032, n)?;
@@ -1354,8 +1359,11 @@ impl GitOdb {
                     let fname = ent.file_name();
                     let fb = fname.as_encoded_bytes();
                     if fb.len() == 38
-                        && fb.iter().all(u8::is_ascii_hexdigit)
-                        && fb[..rest_pref.len()].eq_ignore_ascii_case(rest_pref)
+                        && fb
+                            .iter()
+                            .all(|&c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                        && fb.starts_with(rest_pref)
+                        && ent.path().is_file()
                     {
                         let mut full40 = [0u8; 40];
                         full40[0..2].copy_from_slice(&hex_lower[0..2]);
@@ -1651,6 +1659,14 @@ impl GitOdb {
             }
         };
 
+        if base_kind == ObjKind::Blob
+            && frames
+                .first()
+                .and_then(|(_, _, d)| peek_delta_dst_size(d))
+                .is_some_and(|dst_sz| dst_sz > max_blob_bytes.min(MAX_OBJECT_BYTES))
+        {
+            return ReadObjOutcome::Oversize;
+        }
         while let Some((f_pid, f_off, delta)) = frames.pop() {
             if let Some(dst_sz) = peek_delta_dst_size(&delta) {
                 let lim = if base_kind == ObjKind::Blob && frames.is_empty() {
@@ -1726,7 +1742,11 @@ impl GitOdb {
                 let mut body: Option<(ObjKind, usize, Vec<u8>)> = None;
                 let mut reached_end = false;
                 loop {
-                    let n_in = f.read(&mut in_buf).ok()?;
+                    let n_in = match f.read(&mut in_buf) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    };
                     if n_in == 0 {
                         break;
                     }
@@ -1766,7 +1786,10 @@ impl GitOdb {
                                 let hdr = &raw_hdr[..nul];
                                 let sp = hdr.iter().position(|&b| b == b' ')?;
                                 let sz_b = &hdr[sp + 1..];
-                                if sz_b.is_empty() || !sz_b.iter().all(u8::is_ascii_digit) {
+                                if sz_b.is_empty()
+                                    || (sz_b.len() > 1 && sz_b[0] == b'0')
+                                    || !sz_b.iter().all(u8::is_ascii_digit)
+                                {
                                     return None;
                                 }
                                 let expected: u64 = std::str::from_utf8(sz_b).ok()?.parse().ok()?;
@@ -1790,7 +1813,8 @@ impl GitOdb {
                                 if tail.len() > exp_usize {
                                     return None;
                                 }
-                                let mut bvec = Vec::with_capacity(exp_usize);
+                                let mut bvec =
+                                    Vec::with_capacity(exp_usize.min(256 * 1024).max(tail.len()));
                                 bvec.extend_from_slice(tail);
                                 body = Some((kind, exp_usize, bvec));
                             } else if raw_hdr.len() >= 32 {
@@ -2667,6 +2691,9 @@ fn compute_odb_meta_fingerprint_with_shallow(
 #[inline]
 fn decode_pack_obj_header(pack: &[u8], off: u64) -> Option<(u8, u64, usize)> {
     let mut pos = usize::try_from(off).ok()?;
+    if pos < 12 || pos >= pack.len().saturating_sub(20) {
+        return None;
+    }
     let mut b = *pack.get(pos)?;
     pos += 1;
     let raw_type = (b >> 4) & 0x07;
@@ -3103,7 +3130,8 @@ fn validate_pack_idx(idx: &[u8]) -> Option<(u8, u32)> {
         let min_expected = 1032usize
             .checked_add((total as usize).checked_mul(28)?)?
             .checked_add(40)?;
-        (idx.len() >= min_expected).then_some((2, total))
+        (idx.len() >= min_expected && (idx.len() - min_expected).is_multiple_of(8))
+            .then_some((2, total))
     } else {
         if idx.len() < 1064 {
             return None;
@@ -3121,9 +3149,14 @@ impl PackEntry {
     fn pack_bytes(&self) -> Option<&[u8]> {
         self.pack
             .get_or_init(|| {
-                File::open(&self.pack_path)
-                    .ok()
-                    .and_then(|f| unsafe { Mmap::map(&f) }.ok())
+                let f = File::open(&self.pack_path).ok()?;
+                let mm = unsafe { Mmap::map(&f) }.ok()?;
+                let ver = if mm.len() >= 32 && &mm[0..4] == b"PACK" {
+                    u32::from_be_bytes([mm[4], mm[5], mm[6], mm[7]])
+                } else {
+                    0
+                };
+                matches!(ver, 2 | 3).then_some(mm)
             })
             .as_deref()
     }
@@ -3251,14 +3284,39 @@ fn peek_delta_dst_size(delta: &[u8]) -> Option<usize> {
 }
 
 pub fn peel_loose_tag_oid(common_git_dir: &Path, start_oid: &Oid20) -> Oid20 {
+    peel_tag_oid_with_odb(common_git_dir, start_oid, &mut None)
+}
+
+pub fn peel_tag_oid_with_odb(
+    common_git_dir: &Path,
+    start_oid: &Oid20,
+    odb_slot: &mut Option<Option<GitOdb>>,
+) -> Oid20 {
     let mut cur = *start_oid;
     let obj_root = common_git_dir.join("objects");
-    for _ in 0..4 {
+    for _ in 0..8 {
         let Ok(mut f) = File::open(loose_obj_path(&obj_root, &cur)) else {
+            let odb_opt = odb_slot.get_or_insert_with(|| GitOdb::open_fast(common_git_dir));
+            if let Some(odb) = odb_opt.as_ref()
+                && let Some(peeled) = odb.peel_any_tag(&cur)
+            {
+                return peeled;
+            }
             break;
         };
         let mut raw = [0u8; 512];
-        let Ok(n_in) = f.read(&mut raw) else { break };
+        let mut n_in = 0usize;
+        while n_in < raw.len() {
+            match f.read(&mut raw[n_in..]) {
+                Ok(0) => break,
+                Ok(r) => n_in += r,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    n_in = 0;
+                    break;
+                }
+            }
+        }
         if n_in == 0 {
             break;
         }
@@ -3370,7 +3428,10 @@ impl<'a> TreeIter<'a> {
             mode = (mode << 3) | ((d - b'0') as u32);
             self.pos += 1;
         }
-        if self.pos == m_start || self.pos >= self.buf.len() {
+        if self.pos == m_start
+            || self.pos >= self.buf.len()
+            || !matches!(mode & 0o170000, 0o040000 | 0o100000 | 0o120000 | 0o160000)
+        {
             return Err(());
         }
         self.pos += 1;

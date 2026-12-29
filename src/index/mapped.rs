@@ -739,12 +739,12 @@ impl MappedIndex {
     }
 
     #[inline]
-    pub(super) fn slice_matches_probe(
+    pub(super) fn slice_matches_branches(
         &self,
         w_off: usize,
         n_words: usize,
         arena: &[u64],
-        cp: &CompiledProbe,
+        branches: &[Vec<super::probe::QueryGram>],
     ) -> bool {
         if n_words == 0 {
             return false;
@@ -757,7 +757,7 @@ impl MappedIndex {
             return true;
         };
         let nw = n_words as u64;
-        'branch: for br in &cp.branches {
+        'branch: for br in branches {
             for qg in br {
                 let idx = ((qg.h32 * nw) >> 32) as usize;
                 if !self.ensure_word_verified(w_off + idx) {
@@ -770,6 +770,38 @@ impl MappedIndex {
             return true;
         }
         false
+    }
+
+    #[inline]
+    pub(super) fn slice_matches_probe(
+        &self,
+        w_off: usize,
+        n_words: usize,
+        arena: &[u64],
+        cp: &CompiledProbe,
+    ) -> bool {
+        self.slice_matches_branches(w_off, n_words, arena, &cp.branches)
+    }
+
+    #[inline]
+    pub(super) fn probe_matches_commit_content(
+        &self,
+        w_off: usize,
+        n_words: usize,
+        flags: u16,
+        arena: &[u64],
+        cp: &CompiledProbe,
+    ) -> bool {
+        if (flags & COMMIT_FLAG_CONTENT_SAT) != 0 {
+            return true;
+        }
+        if cp.uses_short && (flags & (COMMIT_FLAG_SHORT_SKIP | COMMIT_FLAG_MERGE)) != 0 {
+            return match cp.long_only_branches {
+                Some(ref lb) => self.slice_matches_branches(w_off, n_words, arena, lb),
+                None => true,
+            };
+        }
+        self.slice_matches_branches(w_off, n_words, arena, &cp.branches)
     }
 
     #[inline]
@@ -804,7 +836,7 @@ impl MappedIndex {
         }
         let mut meta_missed = false;
         if let Some(ref mp) = self.meta_probe
-            && (flags & COMMIT_FLAG_SATURATED) == 0
+            && (flags & (COMMIT_FLAG_SATURATED | super::COMMIT_FLAG_META_SAT)) == 0
             && (!self.meta_icase || (flags & COMMIT_FLAG_ICASE_FOLD) == 0)
             && !self.slice_matches_probe(w_off, n_words, arena, mp)
         {
@@ -824,10 +856,7 @@ impl MappedIndex {
         let Some(cp) = probe else {
             return if meta_missed { 2 } else { 1 };
         };
-        if (flags & COMMIT_FLAG_CONTENT_SAT) != 0
-            || (cp.uses_short && (flags & COMMIT_FLAG_SHORT_SKIP) != 0)
-            || self.slice_matches_probe(w_off, n_words, arena, cp)
-        {
+        if self.probe_matches_commit_content(w_off, n_words, flags, arena, cp) {
             return if meta_missed { 2 } else { 1 };
         }
         if (flags & self.rename_warn_mask) != 0 {

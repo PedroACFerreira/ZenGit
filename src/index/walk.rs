@@ -554,7 +554,7 @@ impl MappedIndex {
 
         if follow {
             let ps = path_set?;
-            if self.any_cid_may_follow_rename(&walk_cids, ps, first_parent && !no_merges) {
+            if self.any_cid_may_follow_rename(repo, &walk_cids, ps, first_parent && !no_merges) {
                 return None;
             }
         }
@@ -908,6 +908,76 @@ impl MappedIndex {
         corrupt || added
     }
 
+    pub(super) fn follow_merges_cannot_rename(
+        &self,
+        repo: &RepoContext,
+        merge_cids: &[(usize, u16)],
+        exact_path: &[u8],
+    ) -> bool {
+        if merge_cids.is_empty() {
+            return true;
+        }
+        if merge_cids.len() > 64 {
+            return false;
+        }
+        let Some(ref odb) = GitOdb::open_with_verified_fp(&repo.common_git_dir, Some(self.cg_fp))
+        else {
+            return false;
+        };
+        let comps: Vec<&[u8]> = exact_path
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if comps.is_empty() {
+            return false;
+        }
+        let mut present_memo: HashMap<Oid20, Option<bool>> = HashMap::new();
+        let mut file_present = |tree_oid: &Oid20| -> Option<bool> {
+            if let Some(&cached) = present_memo.get(tree_oid) {
+                return cached;
+            }
+            let res = match odb.lookup_tree_path_entry(tree_oid, &comps, false)? {
+                Some((mode, _)) => (!crate::odb::is_tree_mode(mode)).then_some(true),
+                None => Some(false),
+            };
+            present_memo.insert(*tree_oid, res);
+            res
+        };
+        for &(cid, fl) in merge_cids {
+            if (fl & COMMIT_FLAG_SATURATED) != 0 {
+                return false;
+            }
+            let (p0_raw, p1_raw, _) = self.graph_at(cid);
+            if (p0_raw & PARENT_UNINDEXED_BIT) != 0
+                || (p1_raw & PARENT_UNINDEXED_BIT) != 0
+                || p0_raw == NONE_CID
+                || p1_raw == NONE_CID
+            {
+                return false;
+            }
+            let (p0_cid, p1_cid) = (p0_raw as usize, p1_raw as usize);
+            if p0_cid >= self.num_commits || p1_cid >= self.num_commits {
+                return false;
+            }
+            let Some(m_tree) = odb.read_tree_oid_fast(&self.oid_at(cid)) else {
+                return false;
+            };
+            let Some(p0_tree) = odb.read_tree_oid_fast(&self.oid_at(p0_cid)) else {
+                return false;
+            };
+            let Some(p1_tree) = odb.read_tree_oid_fast(&self.oid_at(p1_cid)) else {
+                return false;
+            };
+            let Some(m_pres) = file_present(&m_tree) else {
+                return false;
+            };
+            if file_present(&p0_tree) != Some(m_pres) || file_present(&p1_tree) != Some(m_pres) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn find_treesame_binary_parent(
         &self,
         odb: &GitOdb,
@@ -971,14 +1041,16 @@ impl MappedIndex {
         let monotonic_min_ts = ((self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0)
             .then_some(self.min_commit_ts)
             .flatten();
-        let follow_add_qgs = if spec.follow {
+        let follow_exact_info = if spec.follow {
             let Some(exact) = path_set.exact_repo_paths() else {
                 return PathWalkResult::FallbackStage1;
             };
             if exact.len() != 1 || exact[0].1 {
                 return PathWalkResult::FallbackStage1;
             }
-            Some(diff_meta_path_grams4(DIFF_META_PATH_ADD, &exact[0].0).map(compile_query_gram))
+            let qgs =
+                diff_meta_path_grams4(DIFF_META_PATH_ADD, &exact[0].0).map(compile_query_gram);
+            Some((exact[0].0.clone(), qgs))
         } else {
             None
         };
@@ -989,6 +1061,7 @@ impl MappedIndex {
         let mut cand_words = 0usize;
         let mut any_merge = false;
         let mut path_merge_hits = 0usize;
+        let mut follow_merges: Vec<(usize, u16)> = Vec::new();
         let mut probe_tracker = CheapProbeTracker::default();
 
         let walk_len = wt_walk_cids.as_ref().map_or(self.head_walk_len, Vec::len);
@@ -1008,6 +1081,10 @@ impl MappedIndex {
             let (w_off, nw, fl) = self.meta_at(cid);
             if (fl & COMMIT_FLAG_MERGE) != 0 {
                 if spec.follow {
+                    if follow_merges.len() >= 64 {
+                        return PathWalkResult::FallbackStage1;
+                    }
+                    follow_merges.push((cid, fl));
                     continue;
                 }
                 any_merge = true;
@@ -1025,7 +1102,7 @@ impl MappedIndex {
             }
             let within_ts = self.commit_within_ts_bounds(cid);
             let raw_touches_path = self.commit_matches_path_set(cid, words, path_set);
-            if let Some(ref add_qgs) = follow_add_qgs
+            if let Some((_, ref add_qgs)) = follow_exact_info
                 && raw_touches_path
                 && self.commit_added_follow_path(cid, w_off, nw, fl, words, add_qgs)
             {
@@ -1062,6 +1139,11 @@ impl MappedIndex {
             return PathWalkResult::PreferNativeBdat;
         }
         if self.has_corrupt_block() {
+            return PathWalkResult::FallbackStage1;
+        }
+        if let Some((ref exact_p, _)) = follow_exact_info
+            && !self.follow_merges_cannot_rename(repo, &follow_merges, exact_p)
+        {
             return PathWalkResult::FallbackStage1;
         }
 

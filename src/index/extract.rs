@@ -875,7 +875,7 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
             custom_encoding,
         } => {
             if custom_encoding {
-                flags |= COMMIT_FLAG_SATURATED;
+                flags |= super::COMMIT_FLAG_META_SAT;
             }
             text
         }

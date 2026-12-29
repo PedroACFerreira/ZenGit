@@ -117,11 +117,17 @@ pub(super) fn try_accel_ref_filter(
     let is_branch = kind == RefSubcmd::Branch;
     let is_fer = kind == RefSubcmd::ForEachRef;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BranchScope {
+        Local,
+        Remotes,
+        All,
+    }
+
     let mut filter_op: Option<(RefFilterOp, &str)> = None;
     let mut other_flags: Vec<OsString> = Vec::new();
     let mut patterns: Vec<OsString> = Vec::new();
-    let mut want_remotes = false;
-    let mut want_all = false;
+    let mut branch_scope = BranchScope::Local;
     let mut has_sort_or_fmt = false;
     let mut quote_style_count = 0u8;
     let mut branch_col_opt: Option<bool> = None;
@@ -255,9 +261,9 @@ pub(super) fn try_accel_ref_filter(
             )
         } else if is_branch {
             if matches!(b, b"-r" | b"--remotes") {
-                want_remotes = true;
+                branch_scope = BranchScope::Remotes;
             } else if matches!(b, b"-a" | b"--all") {
-                want_all = true;
+                branch_scope = BranchScope::All;
             }
             if b == b"--column" {
                 branch_col_opt = Some(true);
@@ -340,7 +346,7 @@ pub(super) fn try_accel_ref_filter(
     {
         return None;
     }
-    if is_branch && (!want_remotes || want_all) {
+    if is_branch && matches!(branch_scope, BranchScope::Local | BranchScope::All) {
         // When `HEAD` is detached or a rebase/bisect is active, `git branch` synthesizes a
         // pseudo-entry `* (HEAD detached at ...)` not backed by `refs/heads/*`; defer to stock `git`.
         let on_local_branch = repo
@@ -366,10 +372,10 @@ pub(super) fn try_accel_ref_filter(
     if is_tag {
         all_refs.extend(repo.list_refs_strict("refs/tags/")?);
     } else if is_branch {
-        if !want_remotes || want_all {
+        if matches!(branch_scope, BranchScope::Local | BranchScope::All) {
             all_refs.extend(repo.list_refs_strict("refs/heads/")?);
         }
-        if want_remotes || want_all {
+        if matches!(branch_scope, BranchScope::Remotes | BranchScope::All) {
             all_refs.extend(repo.list_refs_strict("refs/remotes/")?);
         }
     } else if patterns.is_empty() {
@@ -498,7 +504,7 @@ pub(super) fn try_accel_ref_filter(
         }
         return emit_accel_raw_or_fallback(&buf);
     }
-    let branch_no_ambig = if is_branch && want_all {
+    let branch_no_ambig = if is_branch && branch_scope == BranchScope::All {
         let mut head_short = std::collections::HashSet::new();
         let mut ok = true;
         for (full, _) in &all_refs {
@@ -1073,8 +1079,10 @@ pub(super) fn try_accel_blame(
     let mut i = 0usize;
     while i < dd_pos {
         let b = sp.rest[i].as_encoded_bytes();
-        if matches!(b, b"-L" | b"--abbrev") {
-            let _ = sp.rest.get(i + 1)?;
+        if b == b"-L" {
+            if i + 1 >= dd_pos {
+                return None;
+            }
             i += 2;
             continue;
         }
@@ -1106,6 +1114,8 @@ pub(super) fn try_accel_blame(
                 | b"-u"
                 | b"-w"
                 | b"--root"
+                | b"--abbrev"
+                | b"--no-abbrev"
                 | b"--score-debug"
                 | b"--color-lines"
                 | b"--color-by-age"
@@ -1271,14 +1281,6 @@ pub(super) fn try_accel_log_line_range(
             let v = sp.rest.get(i + 1)?;
             let vb = v.as_encoded_bytes();
             if vb.is_empty() || !vb.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            i += 2;
-            continue;
-        }
-        if b == b"--date" {
-            let v = sp.rest.get(i + 1)?;
-            if v.as_encoded_bytes() == b"--" {
                 return None;
             }
             i += 2;
