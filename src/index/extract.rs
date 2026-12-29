@@ -12,20 +12,29 @@ use crate::{
         DOM_PATH_FILE, TaggedGram, diff_meta_kind_grams4, diff_meta_path_grams4, tag_gram,
     },
     odb::{
-        CommitMetaText, FileChange, GitOdb, ObjKind, Oid20, PathFileChange, ReadObjOutcome,
-        TreeDiffOutcome, canon_git_mode, clear_tls_cache, format_hex_oid, is_gitlink_mode,
+        CommitMetaText, FileChange, FullCommitMeta, GitOdb, ObjKind, Oid20, PathFileChange,
+        ReadObjOutcome, TreeDiffOutcome, canon_git_mode, clear_tls_cache, format_hex_oid,
+        is_gitlink_mode,
     },
 };
 
 use super::{
     COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_HAS_COPIES,
-    COMMIT_FLAG_HAS_RENAMES, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_RENAME_HEAVY,
-    COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, FAST_DEDUP_LIMIT, MAX_BLOOM_WORDS,
-    MAX_CHANGED_FILES_PER_COMMIT, MAX_COMMIT_CONTENT_BYTES, MAX_INDEXED_BLOB_BYTES,
-    MAX_MERGE_CONTENT_BYTES, REPO_FLAG_HAS_GITLINKS, REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
-    REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
-    probe::{SHORT_DUAL_BIT, compile_query_gram, path_payloads4},
+    COMMIT_FLAG_HAS_RENAMES, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_META_SAT,
+    COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, FAST_DEDUP_LIMIT,
+    MAX_BLOOM_WORDS, MAX_CHANGED_FILES_PER_COMMIT, MAX_COMMIT_CONTENT_BYTES,
+    MAX_INDEXED_BLOB_BYTES, MAX_MERGE_CONTENT_BYTES, REPO_FLAG_HAS_GITLINKS,
+    REPO_FLAG_MAY_NEED_ASTEXTPLAIN, REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
+    probe::{SHORT_DUAL_BIT, compile_query_gram, is_short_gram, path_payloads4},
 };
+
+const SAT_HEAVY_FLAGS: u16 = COMMIT_FLAG_SATURATED
+    | COMMIT_FLAG_RENAME_HEAVY
+    | COMMIT_FLAG_HAS_RENAMES
+    | COMMIT_FLAG_COPY_HEAVY
+    | COMMIT_FLAG_HAS_COPIES;
+const SAT_REPO_FLAGS: u32 =
+    REPO_FLAG_HAS_GITLINKS | REPO_FLAG_WARN_GITATTR | REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
 
 pub(super) struct BuiltCommit {
     pub oid: Oid20,
@@ -38,17 +47,20 @@ pub(super) struct BuiltCommit {
     pub words: Vec<u64>,
 }
 
+impl BuiltCommit {
+    #[inline]
+    fn from_meta(oid: Oid20, m: &FullCommitMeta, flags: u16, rbits: u32, words: Vec<u64>) -> Self {
+        let FullCommitMeta { p0, p1, extra_parents, commit_time, .. } = *m;
+        Self { oid, flags, repo_flag_bits: rbits, p0, p1, extra_parents, commit_time, words }
+    }
+}
+
 const DEDUP_CAP: usize = 32_768;
 const DEDUP_MASK: usize = DEDUP_CAP - 1;
 const LOWER_LUT: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
+    let (mut t, mut i) = ([0u8; 256], 0usize);
     while i < 256 {
-        t[i] = if i >= 65 && i <= 90 {
-            (i as u8) + 32
-        } else {
-            i as u8
-        };
+        t[i] = (i as u8).to_ascii_lowercase();
         i += 1;
     }
     t
@@ -103,22 +115,19 @@ impl GramCollector {
         if self.in_overflow {
             self.overflow_bloom.fill(0);
         }
-        self.structural_len = None;
-        self.structural_spilled = None;
-        self.in_overflow = false;
-        self.icase_fold = false;
-        self.short_bytes = 0;
-        self.short_skip = false;
+        (self.structural_len, self.structural_spilled) = (None, None);
+        (self.in_overflow, self.icase_fold, self.short_bytes, self.short_skip) =
+            (false, false, 0, false);
     }
 
     #[inline]
-    fn set_overflow_gram(bloom: &mut [u64], g: TaggedGram) {
+    fn set_gram_in_words(words: &mut [u64], g: TaggedGram) {
+        let nw = words.len() as u64;
         let qg = compile_query_gram(g);
-        bloom[((qg.h32 * (MAX_BLOOM_WORDS as u64)) >> 32) as usize] |= qg.mask;
-        let dom = (g >> 32) as u8;
-        if dom == DOM_LINE_G2 || dom == DOM_LINE_G3 {
+        words[((qg.h32 * nw) >> 32) as usize] |= qg.mask;
+        if is_short_gram(g) {
             let qg2 = compile_query_gram(g | SHORT_DUAL_BIT);
-            bloom[((qg2.h32 * (MAX_BLOOM_WORDS as u64)) >> 32) as usize] |= qg2.mask;
+            words[((qg2.h32 * nw) >> 32) as usize] |= qg2.mask;
         }
     }
 
@@ -134,7 +143,7 @@ impl GramCollector {
             self.overflow_bloom.resize(MAX_BLOOM_WORDS, 0);
         }
         for &ug in &self.unique {
-            Self::set_overflow_gram(&mut self.overflow_bloom, ug);
+            Self::set_gram_in_words(&mut self.overflow_bloom, ug);
         }
         self.unique.clear();
         self.in_overflow = true;
@@ -143,7 +152,7 @@ impl GramCollector {
     #[inline(always)]
     fn insert(&mut self, g: TaggedGram) {
         if self.in_overflow {
-            Self::set_overflow_gram(&mut self.overflow_bloom, g);
+            Self::set_gram_in_words(&mut self.overflow_bloom, g);
             return;
         }
         let want = ((self.cur_gen as u64) << 36) | (g & 0x0f_ffff_ffff);
@@ -166,41 +175,21 @@ impl GramCollector {
     }
 
     fn is_overdense(&self) -> bool {
-        if !self.in_overflow {
-            return false;
+        self.in_overflow && {
+            let ones: usize = self.overflow_bloom.iter().map(|w| w.count_ones() as usize).sum();
+            ones > self.overflow_bloom.len() * 42
         }
-        let ones: usize = self
-            .overflow_bloom
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum();
-        ones > self.overflow_bloom.len() * 42
     }
 
     fn words_from_grams(grams: &[TaggedGram]) -> Vec<u64> {
         if grams.is_empty() {
             return Vec::new();
         }
-        let short_extra = grams
-            .iter()
-            .filter(|&&g| {
-                let d = (g >> 32) as u8;
-                d == DOM_LINE_G2 || d == DOM_LINE_G3
-            })
-            .count();
-        let n_words = ((grams.len() + short_extra) * 4)
-            .div_ceil(64)
-            .clamp(1, MAX_BLOOM_WORDS);
+        let short_extra = grams.iter().copied().filter(|&g| is_short_gram(g)).count();
+        let n_words = ((grams.len() + short_extra) * 4).div_ceil(64).clamp(1, MAX_BLOOM_WORDS);
         let mut words = vec![0u64; n_words];
-        let nw = n_words as u64;
         for &g in grams {
-            let qg = compile_query_gram(g);
-            words[((qg.h32 * nw) >> 32) as usize] |= qg.mask;
-            let dom = (g >> 32) as u8;
-            if dom == DOM_LINE_G2 || dom == DOM_LINE_G3 {
-                let qg2 = compile_query_gram(g | SHORT_DUAL_BIT);
-                words[((qg2.h32 * nw) >> 32) as usize] |= qg2.mask;
-            }
+            Self::set_gram_in_words(&mut words, g);
         }
         words
     }
@@ -209,9 +198,8 @@ impl GramCollector {
         let mut active_len = words.len();
         while active_len >= 2 {
             let half = active_len / 2;
-            let ones: usize = (0..half)
-                .map(|k| (words[2 * k] | words[2 * k + 1]).count_ones() as usize)
-                .sum();
+            let ones: usize =
+                (0..half).map(|k| (words[2 * k] | words[2 * k + 1]).count_ones() as usize).sum();
             if ones > half * 34 {
                 break;
             }
@@ -225,8 +213,7 @@ impl GramCollector {
 
     fn mark_structural(&mut self) {
         if self.is_overdense() {
-            self.structural_len = None;
-            self.structural_spilled = None;
+            (self.structural_len, self.structural_spilled) = (None, None);
         } else if self.in_overflow {
             self.structural_spilled = Some(StructuralSnap::Bloom(self.overflow_bloom.clone()));
         } else {
@@ -235,59 +222,82 @@ impl GramCollector {
     }
 
     fn finish_structural_words(&mut self) -> Option<Vec<u64>> {
-        if let Some(snap) = self.structural_spilled.take() {
-            Some(snap.into_words())
+        self.structural_spilled.take().map(StructuralSnap::into_words).or_else(|| {
+            self.structural_len.take().map(|n| Self::words_from_grams(&self.unique[..n]))
+        })
+    }
+
+    fn finalize(
+        &mut self,
+        flags: u16,
+        meta_icase: bool,
+        content_sat: bool,
+        non_merge_short: bool,
+    ) -> (u16, Vec<u64>) {
+        if content_sat || self.is_overdense() {
+            return match self.finish_structural_words() {
+                Some(w) => (
+                    flags
+                        | COMMIT_FLAG_CONTENT_SAT
+                        | if non_merge_short { COMMIT_FLAG_SHORT_SKIP } else { 0 }
+                        | if meta_icase { COMMIT_FLAG_ICASE_FOLD } else { 0 },
+                    w,
+                ),
+                None => (flags | COMMIT_FLAG_SATURATED, Vec::new()),
+            };
+        }
+        let out_fl = flags
+            | if self.icase_fold { COMMIT_FLAG_ICASE_FOLD } else { 0 }
+            | if non_merge_short && self.short_skip { COMMIT_FLAG_SHORT_SKIP } else { 0 };
+        let words = if self.in_overflow {
+            let n = Self::fold_bloom_in_place(&mut self.overflow_bloom);
+            self.overflow_bloom[..n].to_vec()
         } else {
-            self.structural_len
-                .take()
-                .map(|slen| Self::words_from_grams(&self.unique[..slen]))
+            Self::words_from_grams(&self.unique)
+        };
+        (out_fl, words)
+    }
+
+    #[inline]
+    fn insert_all(&mut self, gs: [TaggedGram; 4]) {
+        for g in gs {
+            self.insert(g);
         }
     }
 
-    fn finish_words(&mut self) -> Vec<u64> {
-        if self.in_overflow {
-            let active_len = Self::fold_bloom_in_place(&mut self.overflow_bloom);
-            return self.overflow_bloom[..active_len].to_vec();
+    fn add_path_with_dirs(
+        &mut self,
+        path: &[u8],
+        file_fn: impl Fn(&[u8]) -> [TaggedGram; 4],
+        dir_fn: impl Fn(&[u8]) -> [TaggedGram; 4],
+    ) {
+        if path.is_empty() {
+            return;
         }
-        Self::words_from_grams(&self.unique)
+        self.insert_all(file_fn(path));
+        for (i, &b) in path.iter().enumerate() {
+            if b == b'/' && i > 0 {
+                self.insert_all(dir_fn(&path[..i]));
+            }
+        }
     }
 
+    #[inline]
     fn add_changed_path(&mut self, path: &[u8]) {
-        if path.is_empty() {
-            return;
-        }
-        for p in path_payloads4(path) {
-            self.insert(tag_gram(DOM_PATH_FILE, p));
-        }
-        for (i, &b) in path.iter().enumerate() {
-            if b == b'/' && i > 0 {
-                for p in path_payloads4(&path[..i]) {
-                    self.insert(tag_gram(DOM_PATH_DIR, p));
-                }
-            }
-        }
+        self.add_path_with_dirs(
+            path,
+            |p| path_payloads4(p).map(|x| tag_gram(DOM_PATH_FILE, x)),
+            |d| path_payloads4(d).map(|x| tag_gram(DOM_PATH_DIR, x)),
+        );
     }
 
-    fn add_diff_meta_kind(&mut self, kind: u8) {
-        for g in diff_meta_kind_grams4(kind) {
-            self.insert(g);
-        }
-    }
-
+    #[inline]
     fn add_diff_meta_path(&mut self, file_kind: u8, dir_kind: u8, path: &[u8]) {
-        if path.is_empty() {
-            return;
-        }
-        for g in diff_meta_path_grams4(file_kind, path) {
-            self.insert(g);
-        }
-        for (i, &b) in path.iter().enumerate() {
-            if b == b'/' && i > 0 {
-                for g in diff_meta_path_grams4(dir_kind, &path[..i]) {
-                    self.insert(g);
-                }
-            }
-        }
+        self.add_path_with_dirs(
+            path,
+            |p| diff_meta_path_grams4(file_kind, p),
+            |d| diff_meta_path_grams4(dir_kind, d),
+        );
     }
 
     fn add_junction_region(&mut self, region: &[u8]) {
@@ -299,16 +309,12 @@ impl GramCollector {
         if region.len() + 1 + usize::from(tail_nl) < 4 {
             return;
         }
-        let mut g: u32 = (b'\n' as u32) << 24;
-        let tail = *b"\n";
-        let mut seen = 1usize;
-        for part in [region, if tail_nl { &tail[..] } else { &[][..] }] {
-            for &b in part {
-                g = (g >> 8) | ((LOWER_LUT[b as usize] as u32) << 24);
-                seen += 1;
-                if seen >= 4 {
-                    self.insert(tag_gram(DOM_JUNCTION_G4, g));
-                }
+        let (mut g, mut seen) = ((b'\n' as u32) << 24, 1usize);
+        for &b in region.iter().chain(if tail_nl { &b"\n"[..] } else { &[][..] }) {
+            g = (g >> 8) | ((LOWER_LUT[b as usize] as u32) << 24);
+            seen += 1;
+            if seen >= 4 {
+                self.insert(tag_gram(DOM_JUNCTION_G4, g));
             }
         }
     }
@@ -323,27 +329,20 @@ impl GramCollector {
             self.short_skip = true;
             return;
         }
-        let b0 = LOWER_LUT[line[0] as usize];
-        let mut b1 = LOWER_LUT[line[1] as usize];
-        self.insert(tag_gram(DOM_LINE_G2, (b0 as u32) | ((b1 as u32) << 8)));
+        let b0 = LOWER_LUT[line[0] as usize] as u32;
+        let mut b1 = LOWER_LUT[line[1] as usize] as u32;
+        self.insert(tag_gram(DOM_LINE_G2, b0 | (b1 << 8)));
         if line.len() == 2 {
             return;
         }
-        let mut b2 = LOWER_LUT[line[2] as usize];
-        self.insert(tag_gram(DOM_LINE_G2, (b1 as u32) | ((b2 as u32) << 8)));
-        self.insert(tag_gram(
-            DOM_LINE_G3,
-            (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16),
-        ));
+        let mut b2 = LOWER_LUT[line[2] as usize] as u32;
+        self.insert(tag_gram(DOM_LINE_G2, b1 | (b2 << 8)));
+        self.insert(tag_gram(DOM_LINE_G3, b0 | (b1 << 8) | (b2 << 16)));
         for &raw_b in &line[3..] {
-            let b3 = LOWER_LUT[raw_b as usize];
-            self.insert(tag_gram(DOM_LINE_G2, (b2 as u32) | ((b3 as u32) << 8)));
-            self.insert(tag_gram(
-                DOM_LINE_G3,
-                (b1 as u32) | ((b2 as u32) << 8) | ((b3 as u32) << 16),
-            ));
-            b1 = b2;
-            b2 = b3;
+            let b3 = LOWER_LUT[raw_b as usize] as u32;
+            self.insert(tag_gram(DOM_LINE_G2, b2 | (b3 << 8)));
+            self.insert(tag_gram(DOM_LINE_G3, b1 | (b2 << 8) | (b3 << 16)));
+            (b1, b2) = (b2, b3);
         }
     }
 
@@ -363,36 +362,29 @@ impl GramCollector {
         }
     }
 
-    fn ingest_whole_blob(
-        &mut self,
-        blob: &[u8],
-        content_bytes: &mut usize,
-        content_sat: &mut bool,
-    ) {
-        *content_bytes = content_bytes.saturating_add(blob.len());
+    fn ingest_blobs(&mut self, blobs: &[&[u8]], content_bytes: &mut usize, content_sat: &mut bool) {
+        *content_bytes = content_bytes.saturating_add(blobs.iter().map(|b| b.len()).sum());
         if *content_bytes > MAX_COMMIT_CONTENT_BYTES {
             *content_sat = true;
         } else if !*content_sat {
-            self.add_junction_region(blob);
-            self.add_whole_blob_lines(blob);
+            for &b in blobs {
+                self.add_junction_region(b);
+            }
+            for &b in blobs {
+                self.add_whole_blob_lines(b);
+            }
         }
     }
 
     fn add_commit_meta_text(&mut self, meta: &[u8]) {
-        if !self.icase_fold && contains_non_ascii_icase_fold(meta) {
-            self.icase_fold = true;
-        }
-        for seg in meta.split(|&c| c == 0) {
-            if seg.len() < 3 {
-                continue;
-            }
-            let mut b0 = LOWER_LUT[seg[0] as usize] as u32;
-            let mut b1 = LOWER_LUT[seg[1] as usize] as u32;
+        self.icase_fold |= !self.icase_fold && contains_non_ascii_icase_fold(meta);
+        for seg in meta.split(|&c| c == 0).filter(|s| s.len() >= 3) {
+            let (mut b0, mut b1) =
+                (LOWER_LUT[seg[0] as usize] as u32, LOWER_LUT[seg[1] as usize] as u32);
             for &raw_b in &seg[2..] {
                 let b2 = LOWER_LUT[raw_b as usize] as u32;
                 self.insert(tag_gram(DOM_META_G3, b0 | (b1 << 8) | (b2 << 16)));
-                b0 = b1;
-                b1 = b2;
+                (b0, b1) = (b1, b2);
             }
         }
     }
@@ -412,9 +404,7 @@ impl LineDiff {
         b: &'x [u8],
         mut emit: impl FnMut(&'x [u8]),
     ) -> bool {
-        let nl = a.iter().filter(|&&c| c == b'\n').count()
-            + b.iter().filter(|&&c| c == b'\n').count()
-            + 2;
+        let nl = bytecount_nl(a) + bytecount_nl(b) + 2;
         if nl > 262_144 {
             return false;
         }
@@ -437,37 +427,29 @@ impl LineDiff {
         self.net.clear();
 
         for (side, src) in [a, b].into_iter().enumerate() {
-            let mut st = 0usize;
+            let (delta, mut st) = (if side == 0 { 1 } else { -1 }, 0usize);
             for l in src.split_inclusive(|&c| c == b'\n') {
                 let en = st + l.len();
-                let (Ok(st32), Ok(en32)) = (u32::try_from(st), u32::try_from(en)) else {
+                let (Some(st32), Ok(en32)) =
+                    (u32::try_from(st).ok().filter(|&v| v < (1 << 31)), u32::try_from(en))
+                else {
                     emit(l);
                     st = en;
                     continue;
                 };
-                if st32 >= (1u32 << 31) {
-                    emit(l);
-                    st = en;
-                    continue;
-                }
                 let h = fast_hash64(l);
                 let mut i = (h as usize) & mask;
                 loop {
                     let e = self.tab[i];
                     if e.1 != ep {
                         self.tab[i] = (h, ep, self.net.len() as u32);
-                        self.net.push((
-                            if side == 0 { 1 } else { -1 },
-                            (st32 << 1) | (side as u32),
-                            en32,
-                        ));
+                        self.net.push((delta, (st32 << 1) | (side as u32), en32));
                         break;
                     }
                     if e.0 == h {
                         let n = &mut self.net[e.2 as usize];
-                        let orig = [a, b][(n.1 & 1) as usize];
-                        if &orig[(n.1 >> 1) as usize..n.2 as usize] == l {
-                            n.0 += if side == 0 { 1 } else { -1 };
+                        if &[a, b][(n.1 & 1) as usize][(n.1 >> 1) as usize..n.2 as usize] == l {
+                            n.0 += delta;
                             break;
                         }
                     }
@@ -478,44 +460,37 @@ impl LineDiff {
         }
         for n in &self.net {
             if n.0 != 0 {
-                let orig = [a, b][(n.1 & 1) as usize];
-                emit(&orig[(n.1 >> 1) as usize..n.2 as usize]);
+                emit(&[a, b][(n.1 & 1) as usize][(n.1 >> 1) as usize..n.2 as usize]);
             }
         }
         true
     }
 }
 
+#[inline]
+fn bytecount_nl(s: &[u8]) -> usize {
+    s.iter().filter(|&&c| c == b'\n').count()
+}
+
 fn contains_non_ascii_icase_fold(buf: &[u8]) -> bool {
-    if buf.is_ascii() {
-        return false;
-    }
-    if std::str::from_utf8(buf).is_err() {
-        return true;
-    }
-    for i in 0..buf.len().saturating_sub(1) {
-        match buf[i] {
-            0xC3 if buf[i + 1] == 0x9F => return true,
-            0xC4 if matches!(buf[i + 1], 0xB0 | 0xB1) => return true,
-            0xC5 if matches!(buf[i + 1], 0x89 | 0xBF) => return true,
-            0xC7 if buf[i + 1] == 0xB0 => return true,
-            0xE1 if i + 2 < buf.len()
-                && buf[i + 1] == 0xBA
-                && matches!(buf[i + 2], 0x96..=0x9A | 0x9E) =>
-            {
-                return true;
-            }
-            0xE2 if i + 2 < buf.len() && buf[i + 1] == 0x84 && buf[i + 2] == 0xAA => return true,
-            0xEF if i + 2 < buf.len()
-                && buf[i + 1] == 0xAC
-                && matches!(buf[i + 2], 0x80..=0x86) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    !buf.is_ascii()
+        && (std::str::from_utf8(buf).is_err()
+            || (0..buf.len().saturating_sub(1)).any(|i| match buf[i] {
+                0xC3 => buf[i + 1] == 0x9F,
+                0xC4 => matches!(buf[i + 1], 0xB0 | 0xB1),
+                0xC5 => matches!(buf[i + 1], 0x89 | 0xBF),
+                0xC7 => buf[i + 1] == 0xB0,
+                0xE1 => {
+                    i + 2 < buf.len()
+                        && buf[i + 1] == 0xBA
+                        && matches!(buf[i + 2], 0x96..=0x9A | 0x9E)
+                }
+                0xE2 => i + 2 < buf.len() && buf[i + 1] == 0x84 && buf[i + 2] == 0xAA,
+                0xEF => {
+                    i + 2 < buf.len() && buf[i + 1] == 0xAC && matches!(buf[i + 2], 0x80..=0x86)
+                }
+                _ => false,
+            }))
 }
 
 thread_local! {
@@ -530,7 +505,7 @@ pub(super) fn shrink_builder_tls() {
 }
 
 #[inline]
-fn is_gitattributes_path(path: &[u8]) -> bool {
+pub(super) fn is_gitattributes_path(path: &[u8]) -> bool {
     path == b".gitattributes" || path.ends_with(b"/.gitattributes")
 }
 
@@ -539,15 +514,20 @@ fn is_valid_git_attr_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name[0] != b'-'
         && !name.starts_with(b"builtin_")
-        && name
-            .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        && name.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+#[inline]
+fn any_invalid_attr_tokens<'a>(toks: impl Iterator<Item = &'a [u8]>) -> bool {
+    toks.filter(|s| !s.is_empty()).any(|attr| {
+        let core = attr.strip_prefix(b"-").or_else(|| attr.strip_prefix(b"!")).unwrap_or(attr);
+        !is_valid_git_attr_name(core.split(|&c| c == b'=').next().unwrap_or(b""))
+    })
 }
 
 #[inline]
 pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool {
-    let body = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf);
-    body.split(|&b| b == b'\n').any(|raw| {
+    buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf).split(|&b| b == b'\n').any(|raw| {
         if raw.len() >= 2040 {
             return true;
         }
@@ -559,64 +539,25 @@ pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool
             return true;
         }
         if let Some(rest) = t.strip_prefix(b"[attr]") {
-            if is_nested {
-                return true;
-            }
-            let mut toks = rest
-                .split(u8::is_ascii_whitespace)
-                .filter(|s| !s.is_empty());
-            let Some(macro_tok) = toks.next() else {
-                return true;
-            };
-            if !is_valid_git_attr_name(macro_tok) {
-                return true;
-            }
-            return toks.any(|attr| {
-                let core = attr
-                    .strip_prefix(b"-")
-                    .or_else(|| attr.strip_prefix(b"!"))
-                    .unwrap_or(attr);
-                let name = core.split(|&c| c == b'=').next().unwrap_or(b"");
-                !is_valid_git_attr_name(name)
-            });
+            let mut toks = rest.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
+            return is_nested
+                || !toks.next().is_some_and(is_valid_git_attr_name)
+                || any_invalid_attr_tokens(toks);
         }
-        // Skip leading pattern token (handling quoted patterns `"..."`) and validate attr tokens:
         let attrs_rest = if let Some(after_q) = t.strip_prefix(b"\"") {
             let mut i = 0usize;
-            let mut end_q = None;
-            while i < after_q.len() {
-                if after_q[i] == b'\\' {
-                    i += 2;
-                    continue;
+            loop {
+                match after_q.get(i) {
+                    Some(b'\\') => i += 2,
+                    Some(b'"') => break &after_q[i + 1..],
+                    Some(_) => i += 1,
+                    None => return true,
                 }
-                if after_q[i] == b'"' {
-                    end_q = Some(i + 1);
-                    break;
-                }
-                i += 1;
-            }
-            match end_q {
-                Some(pos) => &after_q[pos..],
-                None => return true,
             }
         } else {
-            let pat_len = t
-                .iter()
-                .position(u8::is_ascii_whitespace)
-                .unwrap_or(t.len());
-            &t[pat_len..]
+            &t[t.iter().position(u8::is_ascii_whitespace).unwrap_or(t.len())..]
         };
-        attrs_rest
-            .split(u8::is_ascii_whitespace)
-            .filter(|s| !s.is_empty())
-            .any(|attr| {
-                let core = attr
-                    .strip_prefix(b"-")
-                    .or_else(|| attr.strip_prefix(b"!"))
-                    .unwrap_or(attr);
-                let name = core.split(|&c| c == b'=').next().unwrap_or(b"");
-                !is_valid_git_attr_name(name)
-            })
+        any_invalid_attr_tokens(attrs_rest.split(u8::is_ascii_whitespace))
     })
 }
 
@@ -627,22 +568,18 @@ pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
         !t.is_empty()
             && !t.starts_with(b"#")
             && (t.starts_with(b"[attr]")
-                || t.windows(11)
-                    .any(|w| w.eq_ignore_ascii_case(b"astextplain")))
+                || t.windows(11).any(|w| w.eq_ignore_ascii_case(b"astextplain")))
     })
 }
 
 #[inline]
 fn path_has_astextplain_ext(path: &[u8]) -> bool {
-    let Some(dot) = path.iter().rposition(|&b| b == b'.') else {
-        return false;
-    };
-    let ext = &path[dot + 1..];
-    ext.eq_ignore_ascii_case(b"doc")
-        || ext.eq_ignore_ascii_case(b"docx")
-        || ext.eq_ignore_ascii_case(b"dot")
-        || ext.eq_ignore_ascii_case(b"pdf")
-        || ext.eq_ignore_ascii_case(b"rtf")
+    path.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
+        let ext = &path[dot + 1..];
+        [b"doc".as_slice(), b"docx", b"dot", b"pdf", b"rtf"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 enum ChangeBytes {
@@ -653,10 +590,9 @@ enum ChangeBytes {
 
 fn read_change_bytes(odb: &GitOdb, mode: u32, oid: &Oid20) -> ChangeBytes {
     if is_gitlink_mode(mode) {
-        let hex = format_hex_oid(oid);
         let mut s = Vec::with_capacity(59);
         s.extend_from_slice(b"Subproject commit ");
-        s.extend_from_slice(&hex);
+        s.extend_from_slice(&format_hex_oid(oid));
         s.push(b'\n');
         return ChangeBytes::Bytes(Arc::new(s));
     }
@@ -667,10 +603,26 @@ fn read_change_bytes(odb: &GitOdb, mode: u32, oid: &Oid20) -> ChangeBytes {
     }
 }
 
+#[inline]
+fn load_blob_or_sat(
+    odb: &GitOdb,
+    mode: u32,
+    oid: &Oid20,
+    content_sat: &mut bool,
+) -> Option<Option<Arc<Vec<u8>>>> {
+    match read_change_bytes(odb, mode, oid) {
+        ChangeBytes::Bytes(b) => Some(Some(b)),
+        ChangeBytes::Oversize => {
+            *content_sat = true;
+            Some(None)
+        }
+        ChangeBytes::Missing => None,
+    }
+}
+
 /// Zero-allocation O(N) 32-byte-chunked `xdl_trim_ends` + 1 junction line on each side.
 fn trimmed_junction_regions<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
-    let mut lcp = 0usize;
-    let max_pref = a.len().min(b.len());
+    let (mut lcp, max_pref) = (0usize, a.len().min(b.len()));
     while lcp + 32 <= max_pref && a[lcp..lcp + 32] == b[lcp..lcp + 32] {
         lcp += 32;
     }
@@ -678,20 +630,13 @@ fn trimmed_junction_regions<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]
         lcp += 1;
     }
     let (pref_end, keep_start) = match a[..lcp].iter().rposition(|&c| c == b'\n') {
-        None => (0usize, 0usize),
-        Some(nl) => (
-            nl + 1,
-            a[..nl]
-                .iter()
-                .rposition(|&c| c == b'\n')
-                .map_or(0, |p| p + 1),
-        ),
+        None => (0, 0),
+        Some(nl) => (nl + 1, a[..nl].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1)),
     };
 
     let (rem_a, rem_b) = (&a[pref_end..], &b[pref_end..]);
-    let mut lcs = 0usize;
-    let max_suf = rem_a.len().min(rem_b.len());
-    let (la, lb) = (rem_a.len(), rem_b.len());
+    let (mut lcs, max_suf, la, lb) =
+        (0usize, rem_a.len().min(rem_b.len()), rem_a.len(), rem_b.len());
     while lcs + 32 <= max_suf && rem_a[la - lcs - 32..la - lcs] == rem_b[lb - lcs - 32..lb - lcs] {
         lcs += 32;
     }
@@ -703,32 +648,23 @@ fn trimmed_junction_regions<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]
     let q_bytes = if lcs > 0 && line_start(rem_a, lcs) && line_start(rem_b, lcs) {
         lcs
     } else if lcs > 1 {
-        let suf = &rem_a[rem_a.len() - lcs..];
-        match suf.iter().position(|&c| c == b'\n') {
-            Some(nl) if nl + 1 < suf.len() => suf.len() - (nl + 1),
-            _ => 0,
-        }
+        let suf = &rem_a[la - lcs..];
+        suf.iter()
+            .position(|&c| c == b'\n')
+            .filter(|&nl| nl + 1 < suf.len())
+            .map_or(0, |nl| suf.len() - nl - 1)
     } else {
         0
     };
-
-    let trim_tail = if q_bytes == 0 {
-        0
+    let trim_tail = if q_bytes > 0 {
+        let ms = &rem_a[la - q_bytes..];
+        q_bytes - ms.iter().position(|&c| c == b'\n').map_or(ms.len(), |nl| nl + 1)
     } else {
-        let ms = &rem_a[rem_a.len() - q_bytes..];
-        q_bytes
-            - ms.iter()
-                .position(|&c| c == b'\n')
-                .map_or(ms.len(), |nl| nl + 1)
+        0
     };
-
     let cut = |buf: &'a [u8]| -> &'a [u8] {
         let end = buf.len().saturating_sub(trim_tail);
-        if buf.is_empty() || keep_start >= end {
-            &[]
-        } else {
-            &buf[keep_start..end]
-        }
+        if buf.is_empty() || keep_start >= end { &[] } else { &buf[keep_start..end] }
     };
     (cut(a), cut(b))
 }
@@ -745,31 +681,16 @@ pub(super) fn build_single_commit_resilient(
         return None;
     }
     let meta = odb.read_commit_meta_only(&oid)?;
-    let is_merge = meta.p1.is_some() || meta.extra_parents;
-    let base_flags = if is_merge { COMMIT_FLAG_MERGE } else { 0 };
-    Some(BuiltCommit {
-        oid,
-        flags: base_flags
-            | COMMIT_FLAG_SATURATED
-            | COMMIT_FLAG_RENAME_HEAVY
-            | COMMIT_FLAG_HAS_RENAMES
-            | COMMIT_FLAG_COPY_HEAVY
-            | COMMIT_FLAG_HAS_COPIES,
-        repo_flag_bits: REPO_FLAG_HAS_GITLINKS
-            | REPO_FLAG_WARN_GITATTR
-            | REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
-        p0: meta.p0,
-        p1: meta.p1,
-        extra_parents: meta.extra_parents,
-        commit_time: meta.commit_time,
-        words: Vec::new(),
-    })
+    let base = if meta.p1.is_some() || meta.extra_parents { COMMIT_FLAG_MERGE } else { 0 };
+    Some(BuiltCommit::from_meta(oid, &meta, base | SAT_HEAVY_FLAGS, SAT_REPO_FLAGS, Vec::new()))
 }
 
 fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
     let (meta, parent_tree) = odb.read_commit_full(&oid)?;
     let is_merge = meta.p1.is_some() || meta.extra_parents;
     let mut flags: u16 = if is_merge { COMMIT_FLAG_MERGE } else { 0 };
+    let sat_commit =
+        |fl: u16, rf: u32| Some(BuiltCommit::from_meta(oid, &meta, fl, rf, Vec::new()));
 
     let mut changes: Vec<PathFileChange> = Vec::new();
     match odb.diff_trees_with_paths_checked(
@@ -779,238 +700,167 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
         &mut changes,
     ) {
         TreeDiffOutcome::MissingObject => return None,
-        TreeDiffOutcome::Saturated => {
-            return Some(BuiltCommit {
-                oid,
-                flags: flags
-                    | COMMIT_FLAG_SATURATED
-                    | COMMIT_FLAG_RENAME_HEAVY
-                    | COMMIT_FLAG_HAS_RENAMES
-                    | COMMIT_FLAG_COPY_HEAVY
-                    | COMMIT_FLAG_HAS_COPIES,
-                repo_flag_bits: REPO_FLAG_HAS_GITLINKS
-                    | REPO_FLAG_WARN_GITATTR
-                    | REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
-                p0: meta.p0,
-                p1: meta.p1,
-                extra_parents: meta.extra_parents,
-                commit_time: meta.commit_time,
-                words: Vec::new(),
-            });
-        }
+        TreeDiffOutcome::Saturated => return sat_commit(flags | SAT_HEAVY_FLAGS, SAT_REPO_FLAGS),
         TreeDiffOutcome::Ok => {}
     }
 
-    let mut num_added = 0usize;
-    let mut num_deleted = 0usize;
-    let mut num_modified = 0usize;
-    let mut raw_has_add = false;
-    let mut raw_has_del = false;
-    let mut raw_has_mod = false;
-    let mut raw_has_type = false;
-    let mut warn_gitattr = false;
+    let (mut num_added, mut num_modified) = (0usize, 0usize);
+    let (mut total_add, mut total_del, mut total_mod) = (0usize, 0usize, 0usize);
+    let (mut raw_has_add, mut raw_has_del, mut raw_has_mod, mut raw_has_type) =
+        (false, false, false, false);
     let mut repo_flag_bits = 0u32;
+    let (mut add_keys, mut del_keys) = (Vec::new(), Vec::new());
+    let inspect_gitattr = |mode: u32, blob_oid: &Oid20, path: &[u8], rbits: &mut u32| {
+        if is_gitattributes_path(path) {
+            *rbits |= match read_change_bytes(odb, mode, blob_oid) {
+                ChangeBytes::Bytes(b) => {
+                    let w = gitattributes_has_warn_syntax(&b, path != b".gitattributes");
+                    let a = gitattributes_mentions_astextplain_or_macro(&b);
+                    (if w { REPO_FLAG_WARN_GITATTR } else { 0 })
+                        | (if a { REPO_FLAG_MAY_NEED_ASTEXTPLAIN } else { 0 })
+                }
+                ChangeBytes::Oversize | ChangeBytes::Missing => REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
+            };
+        }
+    };
     for pc in &changes {
         if path_has_astextplain_ext(&pc.path) {
             repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
         }
         match pc.change {
             FileChange::Added { mode, new_oid } => {
-                raw_has_add = true;
+                (raw_has_add, total_add) = (true, total_add + 1);
                 if is_gitlink_mode(mode) {
                     repo_flag_bits |= REPO_FLAG_HAS_GITLINKS;
                 } else {
                     num_added += 1;
+                    add_keys.push(((mode & 0o170000) as u16, new_oid));
                 }
-                if is_gitattributes_path(&pc.path) {
-                    match read_change_bytes(odb, mode, &new_oid) {
-                        ChangeBytes::Bytes(b) => {
-                            warn_gitattr |=
-                                gitattributes_has_warn_syntax(&b, pc.path != b".gitattributes");
-                            if gitattributes_mentions_astextplain_or_macro(&b) {
-                                repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
-                            }
-                        }
-                        ChangeBytes::Oversize | ChangeBytes::Missing => {
-                            repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
-                        }
-                    }
-                }
+                inspect_gitattr(mode, &new_oid, &pc.path, &mut repo_flag_bits);
             }
-            FileChange::Deleted { mode, .. } => {
-                raw_has_del = true;
+            FileChange::Deleted { mode, old_oid } => {
+                (raw_has_del, total_del) = (true, total_del + 1);
                 if is_gitlink_mode(mode) {
                     repo_flag_bits |= REPO_FLAG_HAS_GITLINKS;
                 } else {
-                    num_deleted += 1;
+                    del_keys.push(((mode & 0o170000) as u16, old_oid));
                 }
             }
-            FileChange::Modified {
-                old_mode,
-                new_mode,
-                old_oid,
-                new_oid,
-            } => {
+            FileChange::Modified { old_mode, new_mode, old_oid, new_oid } => {
                 if is_gitlink_mode(old_mode) || is_gitlink_mode(new_mode) {
                     repo_flag_bits |= REPO_FLAG_HAS_GITLINKS;
                 }
                 if is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode) {
-                    // Git splits regular/symlink <-> gitlink (`160000`) mode transitions into
-                    // `D` + `A` filepairs when rename/break detection or `--diff-filter=A/D` runs.
-                    raw_has_type = true;
-                    raw_has_add = true;
-                    raw_has_del = true;
+                    (raw_has_type, raw_has_add, raw_has_del) = (true, true, true);
+                    (total_del, total_add) = (total_del + 1, total_add + 1);
                 } else if (old_mode & 0o170000) != (new_mode & 0o170000) {
-                    raw_has_type = true;
-                } else if old_oid != new_oid || canon_git_mode(old_mode) != canon_git_mode(new_mode)
-                {
-                    raw_has_mod = true;
+                    (raw_has_type, total_del, total_add) = (true, total_del + 1, total_add + 1);
+                } else {
+                    total_mod += 1;
+                    raw_has_mod |=
+                        old_oid != new_oid || canon_git_mode(old_mode) != canon_git_mode(new_mode);
                 }
-                if !is_gitlink_mode(new_mode) {
-                    num_modified += 1;
-                }
-                if is_gitattributes_path(&pc.path) {
-                    match read_change_bytes(odb, new_mode, &new_oid) {
-                        ChangeBytes::Bytes(b) => {
-                            warn_gitattr |=
-                                gitattributes_has_warn_syntax(&b, pc.path != b".gitattributes");
-                            if gitattributes_mentions_astextplain_or_macro(&b) {
-                                repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
-                            }
-                        }
-                        ChangeBytes::Oversize | ChangeBytes::Missing => {
-                            repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
-                        }
-                    }
-                }
+                num_modified += usize::from(!is_gitlink_mode(new_mode));
+                inspect_gitattr(new_mode, &new_oid, &pc.path, &mut repo_flag_bits);
             }
         }
     }
-    if warn_gitattr {
-        repo_flag_bits |= REPO_FLAG_WARN_GITATTR;
-    }
-    if !changes.is_empty() {
-        let mut total_add = 0usize;
-        let mut total_del = 0usize;
-        let mut total_mod = 0usize;
-        let mut add_keys = Vec::with_capacity(num_added);
-        let mut del_keys = Vec::with_capacity(num_deleted);
-        for pc in &changes {
-            match pc.change {
-                FileChange::Added { mode, new_oid } => {
-                    total_add += 1;
-                    if !is_gitlink_mode(mode) {
-                        add_keys.push(((mode & 0o170000) as u16, new_oid));
-                    }
-                }
-                FileChange::Deleted { mode, old_oid } => {
-                    total_del += 1;
-                    if !is_gitlink_mode(mode) {
-                        del_keys.push(((mode & 0o170000) as u16, old_oid));
-                    }
-                }
-                FileChange::Modified {
-                    old_mode, new_mode, ..
-                } => {
-                    if (old_mode & 0o170000) != (new_mode & 0o170000) {
-                        total_del += 1;
-                        total_add += 1;
-                    } else {
-                        total_mod += 1;
-                    }
-                }
+    if total_add >= 1 && (total_del + total_mod) >= 1 {
+        add_keys.sort_unstable();
+        del_keys.sort_unstable();
+        let (mut ia, mut id, mut exact_pairs) = (0usize, 0usize, 0usize);
+        while ia < add_keys.len() && id < del_keys.len() {
+            match add_keys[ia].cmp(&del_keys[id]) {
+                Ordering::Less => ia += 1,
+                Ordering::Greater => id += 1,
+                Ordering::Equal => (exact_pairs, ia, id) = (exact_pairs + 1, ia + 1, id + 1),
             }
         }
-        if total_add >= 1 && (total_del + total_mod) >= 1 {
-            add_keys.sort_unstable();
-            del_keys.sort_unstable();
-            let (mut ia, mut id, mut exact_pairs) = (0usize, 0usize, 0usize);
-            while ia < add_keys.len() && id < del_keys.len() {
-                match add_keys[ia].cmp(&del_keys[id]) {
-                    Ordering::Less => ia += 1,
-                    Ordering::Greater => id += 1,
-                    Ordering::Equal => {
-                        exact_pairs += 1;
-                        ia += 1;
-                        id += 1;
-                    }
-                }
-            }
-            let unmatched_add = total_add - exact_pairs;
-            let unmatched_del = total_del - exact_pairs;
-            let max_ren_pairs = unmatched_add
-                .saturating_mul(total_del)
-                .max(unmatched_del.saturating_mul(total_add));
-            if max_ren_pairs >= 1 {
-                flags |= COMMIT_FLAG_HAS_RENAMES;
-                if max_ren_pairs > 160_000 {
-                    flags |= COMMIT_FLAG_RENAME_HEAVY;
-                }
-            }
-            let cp_pairs = unmatched_add.saturating_mul(total_del.saturating_add(total_mod));
-            if cp_pairs >= 1 {
-                flags |= COMMIT_FLAG_HAS_COPIES;
-                if cp_pairs > 160_000 {
-                    flags |= COMMIT_FLAG_COPY_HEAVY;
-                }
-            }
+        let (unmatched_add, unmatched_del) = (total_add - exact_pairs, total_del - exact_pairs);
+        let max_ren =
+            unmatched_add.saturating_mul(total_del).max(unmatched_del.saturating_mul(total_add));
+        if max_ren >= 1 {
+            flags |= COMMIT_FLAG_HAS_RENAMES
+                | if max_ren > 160_000 { COMMIT_FLAG_RENAME_HEAVY } else { 0 };
+        }
+        let cp_pairs = unmatched_add.saturating_mul(total_del.saturating_add(total_mod));
+        if cp_pairs >= 1 {
+            flags |= COMMIT_FLAG_HAS_COPIES
+                | if cp_pairs > 160_000 { COMMIT_FLAG_COPY_HEAVY } else { 0 };
         }
     }
 
     let meta_text = match odb.read_commit_meta_text(&oid) {
-        CommitMetaText::Ok {
-            text,
-            custom_encoding,
-        } => {
-            if custom_encoding {
-                flags |= super::COMMIT_FLAG_META_SAT;
-            }
+        CommitMetaText::Ok { text, custom_encoding } => {
+            flags |= if custom_encoding { COMMIT_FLAG_META_SAT } else { 0 };
             text
         }
-        CommitMetaText::Saturated => {
-            return Some(BuiltCommit {
-                oid,
-                flags: flags
-                    | COMMIT_FLAG_SATURATED
-                    | COMMIT_FLAG_RENAME_HEAVY
-                    | COMMIT_FLAG_HAS_RENAMES
-                    | COMMIT_FLAG_COPY_HEAVY
-                    | COMMIT_FLAG_HAS_COPIES,
-                repo_flag_bits,
-                p0: meta.p0,
-                p1: meta.p1,
-                extra_parents: meta.extra_parents,
-                commit_time: meta.commit_time,
-                words: Vec::new(),
-            });
-        }
+        CommitMetaText::Saturated => return sat_commit(flags | SAT_HEAVY_FLAGS, repo_flag_bits),
         CommitMetaText::Missing => return None,
     };
+    if is_merge && meta.extra_parents {
+        return sat_commit(flags | COMMIT_FLAG_SATURATED, repo_flag_bits);
+    }
 
-    if is_merge {
-        if meta.extra_parents {
-            return Some(BuiltCommit {
-                oid,
-                flags: flags | COMMIT_FLAG_SATURATED,
-                repo_flag_bits,
-                p0: meta.p0,
-                p1: meta.p1,
-                extra_parents: true,
-                commit_time: meta.commit_time,
-                words: Vec::new(),
-            });
-        }
-        return TLS_COLLECTOR.with(|cell| {
-            let mut col = cell.borrow_mut();
-            col.clear();
-            col.add_commit_meta_text(&meta_text);
-            for pc in &changes {
-                col.add_changed_path(&pc.path);
+    let has_added = !is_merge && num_added > 0;
+    let mut added_sizes: Vec<usize> = Vec::new();
+    if has_added && num_modified > 0 {
+        for pc in &changes {
+            if let FileChange::Added { mode, new_oid } = pc.change
+                && !is_gitlink_mode(mode)
+            {
+                if (mode & 0o170000) != 0o120000
+                    && let Some(sz) = odb.read_blob_size(&new_oid, MAX_INDEXED_BLOB_BYTES)
+                {
+                    added_sizes.push(sz);
+                } else if let Some(b) = load_blob_or_sat(odb, mode, &new_oid, &mut false)? {
+                    added_sizes.push(b.len());
+                }
             }
-            let meta_icase = col.icase_fold;
-            col.mark_structural();
-            let mut content_bytes = 0usize;
-            let mut content_sat = false;
+        }
+    }
+
+    TLS_COLLECTOR.with(|cell| {
+        let mut col = cell.borrow_mut();
+        col.clear();
+        col.add_commit_meta_text(&meta_text);
+        if !is_merge {
+            for (cond, kind) in [
+                (raw_has_add, DIFF_META_KIND_ADD),
+                (raw_has_del, DIFF_META_KIND_DEL),
+                (raw_has_add && raw_has_del, DIFF_META_KIND_RENAME),
+                (raw_has_mod, DIFF_META_KIND_MOD),
+                (raw_has_type, DIFF_META_KIND_TYPE),
+            ] {
+                if cond {
+                    col.insert_all(diff_meta_kind_grams4(kind));
+                }
+            }
+        }
+        for pc in &changes {
+            col.add_changed_path(&pc.path);
+            if !is_merge {
+                let (add_m, del_m) = match pc.change {
+                    FileChange::Added { .. } => (true, false),
+                    FileChange::Deleted { .. } => (false, true),
+                    FileChange::Modified { old_mode, new_mode, .. } => {
+                        let g = is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode);
+                        (g, g)
+                    }
+                };
+                if add_m {
+                    col.add_diff_meta_path(DIFF_META_PATH_ADD, DIFF_META_DIR_ADD, &pc.path);
+                }
+                if del_m {
+                    col.add_diff_meta_path(DIFF_META_PATH_DEL, DIFF_META_DIR_DEL, &pc.path);
+                }
+            }
+        }
+        let meta_icase = col.icase_fold;
+        col.mark_structural();
+        let (mut content_bytes, mut content_sat) = (0usize, false);
+
+        if is_merge {
             if !changes.is_empty()
                 && let Some(p1_oid) = meta.p1
             {
@@ -1021,255 +871,94 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                     }
                     let (new_mode, new_oid) = match pc.change {
                         FileChange::Added { mode, new_oid } => (mode, new_oid),
-                        FileChange::Modified {
-                            new_mode, new_oid, ..
-                        } => (new_mode, new_oid),
+                        FileChange::Modified { new_mode, new_oid, .. } => (new_mode, new_oid),
                         FileChange::Deleted { .. } => continue,
                     };
-                    let comps: Vec<&[u8]> = pc
-                        .path
-                        .split(|&b| b == b'/')
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let same_as_p1 = match odb.lookup_tree_path_entry(&p1_tree, &comps, false)? {
-                        Some((p1_m, p1_b)) => {
+                    let comps: Vec<&[u8]> =
+                        pc.path.split(|&b| b == b'/').filter(|s| !s.is_empty()).collect();
+                    let same_as_p1 = odb
+                        .lookup_tree_path_entry(&p1_tree, &comps, false)?
+                        .is_some_and(|(p1_m, p1_b)| {
                             canon_git_mode(p1_m) == canon_git_mode(new_mode) && p1_b == new_oid
-                        }
-                        None => false,
-                    };
-                    if !same_as_p1 {
-                        match read_change_bytes(odb, new_mode, &new_oid) {
-                            ChangeBytes::Bytes(b) => {
-                                content_bytes = content_bytes.saturating_add(b.len());
-                                if content_bytes > MAX_MERGE_CONTENT_BYTES {
-                                    content_sat = true;
-                                } else {
-                                    col.add_junction_region(&b);
-                                }
-                            }
-                            ChangeBytes::Oversize => content_sat = true,
-                            ChangeBytes::Missing => return None,
+                        });
+                    if !same_as_p1
+                        && let Some(b) =
+                            load_blob_or_sat(odb, new_mode, &new_oid, &mut content_sat)?
+                    {
+                        content_bytes = content_bytes.saturating_add(b.len());
+                        if content_bytes > MAX_MERGE_CONTENT_BYTES {
+                            content_sat = true;
+                        } else {
+                            col.add_junction_region(&b);
                         }
                     }
                 }
             }
-            let words = if content_sat || col.is_overdense() {
-                if let Some(w) = col.finish_structural_words() {
-                    flags |= COMMIT_FLAG_CONTENT_SAT;
-                    if meta_icase {
-                        flags |= COMMIT_FLAG_ICASE_FOLD;
-                    }
-                    w
-                } else {
-                    flags |= COMMIT_FLAG_SATURATED;
-                    Vec::new()
-                }
-            } else {
-                if col.icase_fold {
-                    flags |= COMMIT_FLAG_ICASE_FOLD;
-                }
-                col.finish_words()
-            };
-            Some(BuiltCommit {
-                oid,
-                flags,
-                repo_flag_bits,
-                p0: meta.p0,
-                p1: meta.p1,
-                extra_parents: meta.extra_parents,
-                commit_time: meta.commit_time,
-                words,
-            })
-        });
-    }
-
-    let has_added = num_added > 0;
-    let has_modified = num_modified > 0;
-
-    let mut added_sizes: Vec<usize> = Vec::new();
-    if has_added && has_modified {
-        for pc in &changes {
-            if let FileChange::Added { mode, new_oid } = pc.change
-                && !is_gitlink_mode(mode)
-            {
-                if (mode & 0o170000) == 0o120000 {
-                    match read_change_bytes(odb, mode, &new_oid) {
-                        ChangeBytes::Bytes(b) => added_sizes.push(b.len()),
-                        ChangeBytes::Oversize => {}
-                        ChangeBytes::Missing => return None,
-                    }
-                } else if let Some(sz) = odb.read_blob_size(&new_oid, MAX_INDEXED_BLOB_BYTES) {
-                    added_sizes.push(sz);
-                } else {
-                    match read_change_bytes(odb, mode, &new_oid) {
-                        ChangeBytes::Bytes(b) => added_sizes.push(b.len()),
-                        ChangeBytes::Oversize => {}
-                        ChangeBytes::Missing => return None,
-                    }
-                }
-            }
-        }
-    }
-
-    TLS_COLLECTOR.with(|cell| {
-        let mut col = cell.borrow_mut();
-        col.clear();
-        col.add_commit_meta_text(&meta_text);
-        if raw_has_add {
-            col.add_diff_meta_kind(DIFF_META_KIND_ADD);
-        }
-        if raw_has_del {
-            col.add_diff_meta_kind(DIFF_META_KIND_DEL);
-        }
-        if raw_has_add && raw_has_del {
-            col.add_diff_meta_kind(DIFF_META_KIND_RENAME);
-        }
-        if raw_has_mod {
-            col.add_diff_meta_kind(DIFF_META_KIND_MOD);
-        }
-        if raw_has_type {
-            col.add_diff_meta_kind(DIFF_META_KIND_TYPE);
-        }
-        for pc in &changes {
-            col.add_changed_path(&pc.path);
-            match pc.change {
-                FileChange::Added { .. } => {
-                    col.add_diff_meta_path(DIFF_META_PATH_ADD, DIFF_META_DIR_ADD, &pc.path);
-                }
-                FileChange::Deleted { .. } => {
-                    col.add_diff_meta_path(DIFF_META_PATH_DEL, DIFF_META_DIR_DEL, &pc.path);
-                }
-                FileChange::Modified {
-                    old_mode, new_mode, ..
-                } => {
-                    if is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode) {
-                        col.add_diff_meta_path(DIFF_META_PATH_ADD, DIFF_META_DIR_ADD, &pc.path);
-                        col.add_diff_meta_path(DIFF_META_PATH_DEL, DIFF_META_DIR_DEL, &pc.path);
-                    }
-                }
-            }
-        }
-        let meta_icase = col.icase_fold;
-        col.mark_structural();
-        let mut content_bytes = 0usize;
-        let mut next_density_check = 16 * 1024 * 1024usize;
-        let mut content_sat = false;
-
-        for pc in &changes {
-            if content_sat {
-                break;
-            }
-            if content_bytes >= next_density_check {
-                if col.is_overdense() {
-                    content_sat = true;
+        } else {
+            let mut next_density_check = 16 * 1024 * 1024usize;
+            let may_copy_size =
+                |len: usize| has_added && added_sizes.iter().any(|&n| 2 * n.min(len) >= n.max(len));
+            for pc in &changes {
+                if content_sat {
                     break;
                 }
-                next_density_check = content_bytes.saturating_add(16 * 1024 * 1024);
-            }
-            match pc.change {
-                FileChange::Added { mode, new_oid } => match read_change_bytes(odb, mode, &new_oid)
-                {
-                    ChangeBytes::Bytes(b) => {
-                        col.ingest_whole_blob(&b, &mut content_bytes, &mut content_sat);
+                if content_bytes >= next_density_check {
+                    if col.is_overdense() {
+                        content_sat = true;
+                        break;
                     }
-                    ChangeBytes::Oversize => content_sat = true,
-                    ChangeBytes::Missing => return None,
-                },
-                FileChange::Deleted { mode, old_oid } => {
-                    match read_change_bytes(odb, mode, &old_oid) {
-                        ChangeBytes::Bytes(b) => {
-                            col.ingest_whole_blob(&b, &mut content_bytes, &mut content_sat);
-                        }
-                        ChangeBytes::Oversize => content_sat = true,
-                        ChangeBytes::Missing => return None,
-                    }
+                    next_density_check = content_bytes.saturating_add(16 * 1024 * 1024);
                 }
-                FileChange::Modified {
-                    old_mode,
-                    new_mode,
-                    old_oid,
-                    new_oid,
-                } => {
-                    if old_oid == new_oid && is_gitlink_mode(old_mode) == is_gitlink_mode(new_mode)
-                    {
-                        if has_added {
-                            match read_change_bytes(odb, old_mode, &old_oid) {
-                                ChangeBytes::Bytes(a) => {
-                                    if added_sizes
-                                        .iter()
-                                        .any(|&n| 2 * n.min(a.len()) >= n.max(a.len()))
-                                    {
-                                        col.ingest_whole_blob(
-                                            &a,
-                                            &mut content_bytes,
-                                            &mut content_sat,
-                                        );
-                                    }
-                                }
-                                ChangeBytes::Oversize => content_sat = true,
-                                ChangeBytes::Missing => return None,
+                match pc.change {
+                    FileChange::Added { mode, new_oid }
+                    | FileChange::Deleted { mode, old_oid: new_oid } => {
+                        if let Some(b) = load_blob_or_sat(odb, mode, &new_oid, &mut content_sat)? {
+                            col.ingest_blobs(&[&b], &mut content_bytes, &mut content_sat);
+                        }
+                    }
+                    FileChange::Modified { old_mode, new_mode, old_oid, new_oid } => {
+                        let same_gl = is_gitlink_mode(old_mode) == is_gitlink_mode(new_mode);
+                        if old_oid == new_oid && same_gl {
+                            if has_added
+                                && let Some(a) =
+                                    load_blob_or_sat(odb, old_mode, &old_oid, &mut content_sat)?
+                                && may_copy_size(a.len())
+                            {
+                                col.ingest_blobs(&[&a], &mut content_bytes, &mut content_sat);
                             }
-                        }
-                        continue;
-                    }
-                    let a = match read_change_bytes(odb, old_mode, &old_oid) {
-                        ChangeBytes::Bytes(x) => x,
-                        ChangeBytes::Oversize => {
-                            content_sat = true;
                             continue;
                         }
-                        ChangeBytes::Missing => return None,
-                    };
-                    let b = match read_change_bytes(odb, new_mode, &new_oid) {
-                        ChangeBytes::Bytes(x) => x,
-                        ChangeBytes::Oversize => {
-                            content_sat = true;
+                        let Some(a) = load_blob_or_sat(odb, old_mode, &old_oid, &mut content_sat)?
+                        else {
                             continue;
-                        }
-                        ChangeBytes::Missing => return None,
-                    };
-                    if content_sat {
-                        continue;
-                    }
-                    if is_gitlink_mode(old_mode) != is_gitlink_mode(new_mode) {
-                        content_bytes = content_bytes.saturating_add(a.len() + b.len());
-                        if content_bytes > MAX_COMMIT_CONTENT_BYTES {
-                            content_sat = true;
-                        } else {
-                            col.add_junction_region(&a);
-                            col.add_junction_region(&b);
-                            col.add_whole_blob_lines(&a);
-                            col.add_whole_blob_lines(&b);
-                        }
-                    } else {
-                        let (ra, rb) = trimmed_junction_regions(&a, &b);
-                        let copy_pair = has_added
-                            && added_sizes
-                                .iter()
-                                .any(|&n| 2 * n.min(a.len()) >= n.max(a.len()));
-                        let region_bytes = if copy_pair {
-                            a.len() + rb.len()
-                        } else {
-                            ra.len() + rb.len()
                         };
-                        content_bytes = content_bytes.saturating_add(region_bytes);
-                        if content_bytes > MAX_COMMIT_CONTENT_BYTES {
-                            content_sat = true;
+                        let Some(b) = load_blob_or_sat(odb, new_mode, &new_oid, &mut content_sat)?
+                        else {
+                            continue;
+                        };
+                        if !same_gl {
+                            col.ingest_blobs(&[&a, &b], &mut content_bytes, &mut content_sat);
                         } else {
-                            if copy_pair {
-                                col.add_junction_region(&a);
-                                col.add_whole_blob_lines(&a);
+                            let (ra, rb) = trimmed_junction_regions(&a, &b);
+                            let copy_pair = may_copy_size(a.len());
+                            let r_len =
+                                if copy_pair { a.len() + rb.len() } else { ra.len() + rb.len() };
+                            content_bytes = content_bytes.saturating_add(r_len);
+                            if content_bytes > MAX_COMMIT_CONTENT_BYTES {
+                                content_sat = true;
                             } else {
-                                col.add_junction_region(ra);
-                            }
-                            col.add_junction_region(rb);
-                            if !col.short_skip {
-                                let ok = TLS_LINEDIFF.with(|ld| {
-                                    ld.borrow_mut()
-                                        .emit_changed(ra, rb, |l| col.add_changed_line(l))
-                                });
-                                if !ok {
-                                    col.short_skip = true;
+                                if copy_pair {
+                                    col.add_junction_region(&a);
+                                    col.add_whole_blob_lines(&a);
+                                } else {
+                                    col.add_junction_region(ra);
+                                }
+                                col.add_junction_region(rb);
+                                if !col.short_skip {
+                                    col.short_skip |= !TLS_LINEDIFF.with(|ld| {
+                                        ld.borrow_mut()
+                                            .emit_changed(ra, rb, |l| col.add_changed_line(l))
+                                    });
                                 }
                             }
                         }
@@ -1277,50 +966,7 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                 }
             }
         }
-        if content_sat || col.is_overdense() {
-            return Some(if let Some(words) = col.finish_structural_words() {
-                let mut f = flags | COMMIT_FLAG_CONTENT_SAT | COMMIT_FLAG_SHORT_SKIP;
-                if meta_icase {
-                    f |= COMMIT_FLAG_ICASE_FOLD;
-                }
-                BuiltCommit {
-                    oid,
-                    flags: f,
-                    repo_flag_bits,
-                    p0: meta.p0,
-                    p1: meta.p1,
-                    extra_parents: meta.extra_parents,
-                    commit_time: meta.commit_time,
-                    words,
-                }
-            } else {
-                BuiltCommit {
-                    oid,
-                    flags: flags | COMMIT_FLAG_SATURATED,
-                    repo_flag_bits,
-                    p0: meta.p0,
-                    p1: meta.p1,
-                    extra_parents: meta.extra_parents,
-                    commit_time: meta.commit_time,
-                    words: Vec::new(),
-                }
-            });
-        }
-        if col.icase_fold {
-            flags |= COMMIT_FLAG_ICASE_FOLD;
-        }
-        if col.short_skip {
-            flags |= COMMIT_FLAG_SHORT_SKIP;
-        }
-        Some(BuiltCommit {
-            oid,
-            flags,
-            repo_flag_bits,
-            p0: meta.p0,
-            p1: meta.p1,
-            extra_parents: meta.extra_parents,
-            commit_time: meta.commit_time,
-            words: col.finish_words(),
-        })
+        let (out_flags, words) = col.finalize(flags, meta_icase, content_sat, !is_merge);
+        Some(BuiltCommit::from_meta(oid, &meta, out_flags, repo_flag_bits, words))
     })
 }

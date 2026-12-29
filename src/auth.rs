@@ -1,11 +1,14 @@
 //! Fast non-cryptographic mixing (`mix64`, `fnv1a_*`), 8-lane superscalar NH-SipHash,
 //! SipHash-2-4 MACs, and OS CSPRNG per-user `0600` key management (`zgit.key`).
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -24,8 +27,7 @@ pub(crate) const fn mix64(mut h: u64) -> u64 {
 
 #[inline]
 pub(crate) const fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0;
+    let (mut h, mut i) = (0x811c_9dc5u32, 0);
     while i < bytes.len() {
         h = (h ^ (bytes[i] as u32)).wrapping_mul(0x0100_0193);
         i += 1;
@@ -43,57 +45,18 @@ pub fn fnv1a_128(bytes: &[u8]) -> u128 {
 }
 
 const LANE_K: u64 = 0x9e37_79b9_7f4a_7c15;
-const LANE_SEEDS: [u64; 8] = [
-    mix64(LANE_K.wrapping_mul(1)),
-    mix64(LANE_K.wrapping_mul(2)),
-    mix64(LANE_K.wrapping_mul(3)),
-    mix64(LANE_K.wrapping_mul(4)),
-    mix64(LANE_K.wrapping_mul(5)),
-    mix64(LANE_K.wrapping_mul(6)),
-    mix64(LANE_K.wrapping_mul(7)),
-    mix64(LANE_K.wrapping_mul(8)),
-];
-
-#[derive(Clone)]
-struct LaneHash {
-    lanes: [u64; 8],
-    pos: usize,
-}
-
-impl LaneHash {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            lanes: LANE_SEEDS,
-            pos: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn step(l: u64, w: u64) -> u64 {
-        let x = (l ^ w).wrapping_mul(LANE_K);
-        x ^ (x >> 32)
-    }
-
-    #[inline]
-    fn push(&mut self, w: u64) {
-        let i = self.pos & 7;
-        self.lanes[i] = Self::step(self.lanes[i], w);
-        self.pos += 1;
-    }
-
-    #[inline]
-    fn finish(self, byte_len: usize) -> u64 {
-        self.lanes
-            .iter()
-            .fold(LANE_K ^ (byte_len as u64), |h, &l| mix64(h ^ l))
-    }
-}
 
 #[inline(always)]
 fn fold_mul128(a: u64, b: u64) -> u64 {
     let p = (a as u128).wrapping_mul(b as u128);
     (p as u64) ^ ((p >> 64) as u64)
+}
+
+#[inline(always)]
+fn tail_u64(rem: &[u8]) -> u64 {
+    let mut tail = [0u8; 8];
+    tail[..rem.len()].copy_from_slice(rem);
+    u64::from_le_bytes(tail)
 }
 
 #[inline]
@@ -105,29 +68,35 @@ pub fn fast_hash64(bytes: &[u8]) -> u64 {
             s = fold_mul128(s ^ u64::from_le_bytes(*ch), 0xbf58_476d_1ce4_e5b9);
         }
         if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            s = fold_mul128(s ^ u64::from_le_bytes(tail), 0x94d0_49bb_1331_11eb);
+            s = fold_mul128(s ^ tail_u64(rem), 0x94d0_49bb_1331_11eb);
         }
         return mix64(s);
     }
-    let mut h = LaneHash::new();
+    let mut lanes = [1, 2, 3, 4, 5, 6, 7, 8].map(|i: u64| mix64(LANE_K.wrapping_mul(i)));
+    let step = |l: u64, w: u64| {
+        let x = (l ^ w).wrapping_mul(LANE_K);
+        x ^ (x >> 32)
+    };
     let (blocks, rest) = bytes.as_chunks::<64>();
     for b in blocks {
-        for (i, lane) in h.lanes.iter_mut().enumerate() {
-            *lane = LaneHash::step(*lane, le_u64(b, i * 8));
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            *lane = step(*lane, le_u64(b, i * 8));
         }
     }
     let (chunks, rem) = rest.as_chunks::<8>();
-    for ch in chunks {
-        h.push(u64::from_le_bytes(*ch));
+    for (i, ch) in chunks.iter().enumerate() {
+        lanes[i & 7] = step(lanes[i & 7], u64::from_le_bytes(*ch));
     }
     if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        h.push(u64::from_le_bytes(tail));
+        let idx = chunks.len() & 7;
+        lanes[idx] = step(lanes[idx], tail_u64(rem));
     }
-    h.finish(bytes.len())
+    lanes.iter().fold(LANE_K ^ (bytes.len() as u64), |h, &l| mix64(h ^ l))
+}
+
+#[inline(always)]
+fn nh_acc(s: u64, rot: u32, w0: u64, k_lo: u64, w1: u64, k_hi: u64) -> u64 {
+    s.rotate_left(rot).wrapping_add(fold_mul128(w0.wrapping_add(s ^ k_lo), w1.wrapping_add(k_hi)))
 }
 
 /// 8-lane 64-byte superscalar NH-style multiply-fold hash keyed from the 256-bit `secret` and
@@ -143,55 +112,32 @@ pub fn keyed_fast_hash64(secret: &[u8; 32], bytes: &[u8]) -> u64 {
     let k7 = k3.rotate_left(43).wrapping_add(0x94d0_49bb_1331_11eb);
 
     let mut s0 = k0 ^ (bytes.len() as u64);
-    let mut s1 = k1.rotate_left(17);
-    let mut s2 = k2.rotate_left(33);
-    let mut s3 = k3.rotate_left(49);
+    let (mut s1, mut s2, mut s3) = (k1.rotate_left(17), k2.rotate_left(33), k3.rotate_left(49));
 
     let (blocks, rest) = bytes.as_chunks::<64>();
     for b in blocks {
-        let w0 = le_u64(b, 0);
-        let w1 = le_u64(b, 8);
-        let w2 = le_u64(b, 16);
-        let w3 = le_u64(b, 24);
-        let w4 = le_u64(b, 32);
-        let w5 = le_u64(b, 40);
-        let w6 = le_u64(b, 48);
-        let w7 = le_u64(b, 56);
-        s0 = s0
-            .rotate_left(29)
-            .wrapping_add(fold_mul128(w0.wrapping_add(s0 ^ k0), w1.wrapping_add(k4)));
-        s1 = s1
-            .rotate_left(31)
-            .wrapping_add(fold_mul128(w2.wrapping_add(s1 ^ k1), w3.wrapping_add(k5)));
-        s2 = s2
-            .rotate_left(37)
-            .wrapping_add(fold_mul128(w4.wrapping_add(s2 ^ k2), w5.wrapping_add(k6)));
-        s3 = s3
-            .rotate_left(43)
-            .wrapping_add(fold_mul128(w6.wrapping_add(s3 ^ k3), w7.wrapping_add(k7)));
+        s0 = nh_acc(s0, 29, le_u64(b, 0), k0, le_u64(b, 8), k4);
+        s1 = nh_acc(s1, 31, le_u64(b, 16), k1, le_u64(b, 24), k5);
+        s2 = nh_acc(s2, 37, le_u64(b, 32), k2, le_u64(b, 40), k6);
+        s3 = nh_acc(s3, 43, le_u64(b, 48), k3, le_u64(b, 56), k7);
     }
     let (chunks, rem) = rest.as_chunks::<8>();
     for (i, ch) in chunks.iter().enumerate() {
         let w = u64::from_le_bytes(*ch);
-        let ki = [k4, k5, k6, k7][i & 3];
         s0 = s0
             .rotate_left(23)
-            .wrapping_add(fold_mul128(w.wrapping_add(s0 ^ k0), ki));
+            .wrapping_add(fold_mul128(w.wrapping_add(s0 ^ k0), [k4, k5, k6, k7][i & 3]));
     }
     if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
         s1 = s1.rotate_left(19).wrapping_add(fold_mul128(
-            u64::from_le_bytes(tail).wrapping_add(s1 ^ k1),
+            tail_u64(rem).wrapping_add(s1 ^ k1),
             k7 ^ ((rem.len() as u64) << 56),
         ));
     }
     let mut out = [0u8; 40];
-    out[0..8].copy_from_slice(&s0.to_le_bytes());
-    out[8..16].copy_from_slice(&s1.to_le_bytes());
-    out[16..24].copy_from_slice(&s2.to_le_bytes());
-    out[24..32].copy_from_slice(&s3.to_le_bytes());
-    out[32..40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    for (i, v) in [s0, s1, s2, s3, bytes.len() as u64].into_iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
     siphash24_keyed(secret, &out)
 }
 
@@ -199,24 +145,25 @@ pub fn keyed_fast_hash64(secret: &[u8; 32], bytes: &[u8]) -> u64 {
 pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
     let k0 = le_u64(secret, 0) ^ le_u64(secret, 16).rotate_left(17);
     let k1 = le_u64(secret, 8) ^ le_u64(secret, 24).rotate_left(31);
-
     let mut v0 = 0x736f6d6570736575u64 ^ k0;
     let mut v1 = 0x646f72616e646f6du64 ^ k1;
     let mut v2 = 0x6c7967656e657261u64 ^ k0;
     let mut v3 = 0x7465646279746573u64 ^ k1;
 
     macro_rules! sipround {
-        () => {
-            v0 = v0.wrapping_add(v1);
-            v1 = v1.rotate_left(13) ^ v0;
-            v0 = v0.rotate_left(32);
-            v2 = v2.wrapping_add(v3);
-            v3 = v3.rotate_left(16) ^ v2;
-            v0 = v0.wrapping_add(v3);
-            v3 = v3.rotate_left(21) ^ v0;
-            v2 = v2.wrapping_add(v1);
-            v1 = v1.rotate_left(17) ^ v2;
-            v2 = v2.rotate_left(32);
+        ($n:literal) => {
+            for _ in 0..$n {
+                v0 = v0.wrapping_add(v1);
+                v1 = v1.rotate_left(13) ^ v0;
+                v0 = v0.rotate_left(32);
+                v2 = v2.wrapping_add(v3);
+                v3 = v3.rotate_left(16) ^ v2;
+                v0 = v0.wrapping_add(v3);
+                v3 = v3.rotate_left(21) ^ v0;
+                v2 = v2.wrapping_add(v1);
+                v1 = v1.rotate_left(17) ^ v2;
+                v2 = v2.rotate_left(32);
+            }
         };
     }
 
@@ -224,31 +171,25 @@ pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
     for ch in chunks {
         let m = u64::from_le_bytes(*ch);
         v3 ^= m;
-        sipround!();
-        sipround!();
+        sipround!(2);
         v0 ^= m;
     }
-    let mut last = ((data.len() & 0xff) as u64) << 56;
-    for (i, &b) in rem.iter().enumerate() {
-        last |= (b as u64) << (i * 8);
-    }
+    let last = rem
+        .iter()
+        .enumerate()
+        .fold(((data.len() & 0xff) as u64) << 56, |acc, (i, &b)| acc | ((b as u64) << (i * 8)));
     v3 ^= last;
-    sipround!();
-    sipround!();
+    sipround!(2);
     v0 ^= last;
     v2 ^= 0xff;
-    sipround!();
-    sipround!();
-    sipround!();
-    sipround!();
+    sipround!(4);
     v0 ^ v1 ^ v2 ^ v3
 }
 
 /// Shared MAC tag envelope used by `.zgwalk` (`ZGITWLK5`) and `.zgmeta` (`ZGITMET2`) sidecars.
 #[inline]
 pub(crate) fn sidecar_body_tag(secret: &[u8; 32], body: &[u8]) -> u64 {
-    let body_hash = keyed_fast_hash64(secret, body);
-    siphash24_keyed(secret, &body_hash.to_le_bytes())
+    siphash24_keyed(secret, &keyed_fast_hash64(secret, body).to_le_bytes())
 }
 
 pub(crate) struct HeaderTagFields<'a> {
@@ -284,31 +225,18 @@ static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
     #[cfg(unix)]
     {
-        let Ok(mut u) = OpenOptions::new().read(true).open("/dev/urandom") else {
-            return false;
-        };
-        u.read_exact(fresh).is_ok() && *fresh != [0u8; 32]
+        OpenOptions::new()
+            .read(true)
+            .open("/dev/urandom")
+            .is_ok_and(|mut u| u.read_exact(fresh).is_ok() && *fresh != [0u8; 32])
     }
     #[cfg(windows)]
     {
         #[link(name = "bcrypt")]
         unsafe extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut core::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
+            fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
         }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let st = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                fresh.as_mut_ptr(),
-                fresh.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
+        let st = unsafe { BCryptGenRandom(std::ptr::null_mut(), fresh.as_mut_ptr(), 32, 2) };
         st == 0 && *fresh != [0u8; 32]
     }
     #[cfg(not(any(unix, windows)))]
@@ -319,13 +247,12 @@ fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
 }
 
 pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
-    enum KeyReadState {
+    enum State {
         Valid([u8; 32]),
         Missing,
         Invalid,
-        TransientErr,
+        Transient,
     }
-
     let dir = cache_file.parent()?;
     if let Ok(g) = SECRET_CACHE.lock()
         && let Some((ref d, k)) = *g
@@ -334,76 +261,60 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
         return Some(k);
     }
     let key_path = dir.join("zgit.key");
-    let read_existing = |kp: &Path| -> KeyReadState {
+    let read_existing = |kp: &Path| -> State {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let mut f = match opts.open(kp) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KeyReadState::Missing,
+            Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
             #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return KeyReadState::Invalid,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return KeyReadState::Invalid;
-            }
-            Err(_) => return KeyReadState::TransientErr,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return State::Invalid,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return State::Invalid,
+            Err(_) => return State::Transient,
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let Ok(m) = f.metadata() else {
-                return KeyReadState::TransientErr;
-            };
+            let Ok(m) = f.metadata() else { return State::Transient };
             if !m.is_file()
                 || m.len() != 32
                 || m.uid() != crate::sys::euid()
                 || (m.permissions().mode() & 0o077) != 0
             {
-                return KeyReadState::Invalid;
+                return State::Invalid;
             }
         }
         #[cfg(not(unix))]
         if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == 32) {
-            return KeyReadState::Invalid;
+            return State::Invalid;
         }
         let mut k = [0u8; 32];
         match f.read_exact(&mut k) {
-            Ok(()) if k != [0u8; 32] => KeyReadState::Valid(k),
-            Ok(()) => KeyReadState::Invalid,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => KeyReadState::Invalid,
-            Err(_) => KeyReadState::TransientErr,
+            Ok(()) if k != [0u8; 32] => State::Valid(k),
+            Ok(()) => State::Invalid,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => State::Invalid,
+            Err(_) => State::Transient,
         }
     };
+    let valid_opt = |s| if let State::Valid(v) = s { Some(v) } else { None };
     let k = match read_existing(&key_path) {
-        KeyReadState::Valid(existing) => existing,
-        KeyReadState::TransientErr => return None,
-        KeyReadState::Missing | KeyReadState::Invalid => {
+        State::Valid(existing) => existing,
+        State::Transient => return None,
+        State::Missing | State::Invalid => {
             create_private_dir_all(dir).ok()?;
-            // Serialize key minting/healing across concurrent cold-start agents so two racers
-            // never overwrite each other's freshly minted `zgit.key`.
-            let lock_path = dir.join("zgit.key.lock");
-            let lock_file = open_private_rw(&lock_path, false).ok()?;
-            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if lock_file.try_lock().is_ok() {
-                    break;
+            let lock_file = open_private_rw(&dir.join("zgit.key.lock"), false).ok()?;
+            let dl = Instant::now() + Duration::from_secs(2);
+            while lock_file.try_lock().is_err() {
+                if Instant::now() >= dl {
+                    return valid_opt(read_existing(&key_path));
                 }
-                if std::time::Instant::now() >= dl {
-                    return match read_existing(&key_path) {
-                        KeyReadState::Valid(v) => Some(v),
-                        _ => None,
-                    };
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(2));
             }
             let rechecked = match read_existing(&key_path) {
-                KeyReadState::Valid(v) => Some(v),
-                KeyReadState::TransientErr => return None,
-                state @ (KeyReadState::Missing | KeyReadState::Invalid) => {
+                State::Valid(v) => Some(v),
+                State::Transient => return None,
+                state @ (State::Missing | State::Invalid) => {
                     let mut fresh = [0u8; 32];
                     if !fill_os_csprng(&mut fresh) {
                         return None;
@@ -415,29 +326,16 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
                         return None;
                     }
                     drop(f);
-                    if matches!(state, KeyReadState::Invalid) {
+                    if matches!(state, State::Invalid) {
                         let _ = atomic_replace_file(&tmp, &key_path);
-                        let _ = fs::remove_file(&tmp);
-                    } else {
-                        match fs::hard_link(&tmp, &key_path) {
-                            Ok(()) => {
-                                let _ = fs::remove_file(&tmp);
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                let _ = fs::remove_file(&tmp);
-                            }
-                            Err(_) => {
-                                if !key_path.exists() {
-                                    let _ = atomic_replace_file(&tmp, &key_path);
-                                }
-                                let _ = fs::remove_file(&tmp);
-                            }
-                        }
+                    } else if let Err(e) = fs::hard_link(&tmp, &key_path)
+                        && e.kind() != ErrorKind::AlreadyExists
+                        && !key_path.exists()
+                    {
+                        let _ = atomic_replace_file(&tmp, &key_path);
                     }
-                    match read_existing(&key_path) {
-                        KeyReadState::Valid(v) => Some(v),
-                        _ => None,
-                    }
+                    let _ = fs::remove_file(&tmp);
+                    valid_opt(read_existing(&key_path))
                 }
             };
             drop(lock_file);

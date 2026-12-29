@@ -64,20 +64,18 @@ fn zgidx_stat_stamp(meta: &fs::Metadata) -> [u8; 32] {
 
 pub(super) fn write_repo_meta_sidecar(cache_path: &Path, common_git_dir: &Path) {
     let meta_path = cache_path.with_extension("zgmeta");
-    let Some(secret) = cache_secret_for_file(&meta_path) else {
-        return;
-    };
-    let Ok(idx_meta) = fs::metadata(cache_path) else {
+    let (Some(secret), Ok(idx_meta)) =
+        (cache_secret_for_file(&meta_path), fs::metadata(cache_path))
+    else {
         return;
     };
     let dir_bytes = common_git_dir.as_os_str().as_encoded_bytes();
     if dir_bytes.is_empty() || dir_bytes.len() > 8192 {
         return;
     }
-    let stamp = zgidx_stat_stamp(&idx_meta);
     let mut payload = Vec::with_capacity(48 + dir_bytes.len());
     payload.extend_from_slice(META_MAGIC);
-    payload.extend_from_slice(&stamp);
+    payload.extend_from_slice(&zgidx_stat_stamp(&idx_meta));
     payload.extend_from_slice(dir_bytes);
     let tag = sidecar_body_tag(&secret, &payload[8..]);
     payload.extend_from_slice(&tag.to_le_bytes());
@@ -108,12 +106,9 @@ fn read_repo_meta_bytes(cache_path: &Path, stack: &mut [u8; 512]) -> Option<(Vec
         return None;
     }
     let payload_end = buf.len() - 8;
-    let stored_tag = le_u64(buf, payload_end);
     let secret = cache_secret_for_file(&meta_path)?;
-    if sidecar_body_tag(&secret, &buf[8..payload_end]) != stored_tag {
-        return None;
-    }
-    Some((heap, payload_end))
+    (sidecar_body_tag(&secret, &buf[8..payload_end]) == le_u64(buf, payload_end))
+        .then_some((heap, payload_end))
 }
 
 pub(super) fn check_zgmeta_status(cache_path: &Path, idx_meta: &fs::Metadata) -> (bool, bool) {
@@ -122,22 +117,36 @@ pub(super) fn check_zgmeta_status(cache_path: &Path, idx_meta: &fs::Metadata) ->
         return (false, false);
     };
     let src: &[u8] = if heap.is_empty() { &stack } else { &heap };
-    let Ok(stamp): Result<[u8; 32], _> = src[8..40].try_into() else {
-        return (false, false);
-    };
-    (stamp != zgidx_stat_stamp(idx_meta), true)
+    match <[u8; 32]>::try_from(&src[8..40]) {
+        Ok(stamp) => (stamp != zgidx_stat_stamp(idx_meta), true),
+        Err(_) => (false, false),
+    }
 }
 
-pub(super) fn read_repo_meta_sidecar(cache_path: &Path) -> Option<PathBuf> {
+fn read_repo_meta_sidecar(cache_path: &Path) -> Option<PathBuf> {
     let mut stack = [0u8; 512];
     let (heap, payload_end) = read_repo_meta_bytes(cache_path, &mut stack)?;
     let src: &[u8] = if heap.is_empty() { &stack } else { &heap };
     path_from_os_bytes(&src[40..payload_end])
 }
 
+#[inline]
+fn read_zgidx_magic_ver(path: &Path) -> Option<u32> {
+    let mut hdr = [0u8; 12];
+    open_private_ro(path)?
+        .read_exact(&mut hdr)
+        .ok()
+        .filter(|()| &hdr[0..8] == MAGIC)
+        .map(|()| le_u32(&hdr, 8))
+}
+
+#[inline]
+fn is_orphan_repo_meta(p: &Path) -> bool {
+    read_repo_meta_sidecar(p).is_some_and(|gd| !is_removable_mount_path(&gd) && !gd.exists())
+}
+
 pub(super) fn write_worktree_walk_sidecar(
     repo: &RepoContext,
-    _idx: &MappedIndex,
     head: &Oid20,
     walk: &[Oid20],
 ) -> Option<()> {
@@ -159,49 +168,37 @@ pub(super) fn write_worktree_walk_sidecar(
 }
 
 pub fn inspect_zgidx_entry(path: &Path) -> ZgidxHeaderSummary {
-    let file_bytes = fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let common_git_dir = read_repo_meta_sidecar(path);
-    let mut hdr = [0u8; 16];
-    let version = open_private_ro(path)
-        .and_then(|mut f| f.read_exact(&mut hdr).ok().map(|()| hdr))
-        .and_then(|h| (&h[0..8] == MAGIC).then(|| le_u32(&h, 8)));
-    if let Some(m) = MappedIndex::open(path).filter(MappedIndex::verify_words) {
-        let (sat, mrg) = m.saturated_and_merge_counts();
-        ZgidxHeaderSummary {
-            version,
-            valid_current: true,
-            num_commits: m.num_commits(),
-            merges: mrg,
-            saturated: sat,
-            file_bytes,
-            common_git_dir,
-        }
-    } else {
-        ZgidxHeaderSummary {
-            version,
-            valid_current: false,
-            num_commits: 0,
-            merges: 0,
-            saturated: 0,
-            file_bytes,
-            common_git_dir,
-        }
+    let file_bytes = fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    let (common_git_dir, version) = (read_repo_meta_sidecar(path), read_zgidx_magic_ver(path));
+    let (valid_current, num_commits, merges, saturated) =
+        match MappedIndex::open(path).filter(MappedIndex::verify_words) {
+            Some(m) => {
+                let (sat, mrg) = m.saturated_and_merge_counts();
+                (true, m.num_commits(), mrg, sat)
+            }
+            None => (false, 0, 0, 0),
+        };
+    ZgidxHeaderSummary {
+        version,
+        valid_current,
+        num_commits,
+        merges,
+        saturated,
+        file_bytes,
+        common_git_dir,
     }
 }
 
 fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::File> {
-    let lock_path = dir.join(".maint.lock");
-    let mut lf = open_private_rw(&lock_path, false).ok()?;
+    let mut lf = open_private_rw(&dir.join(".maint.lock"), false).ok()?;
     lf.try_lock().ok()?;
     let now = SystemTime::now();
-    if let Ok(m) = lf.metadata()
-        && m.len() > 0
-        && let Ok(mt) = m.modified()
-        && now.duration_since(mt).unwrap_or_default() < min_interval
+    if lf
+        .metadata()
+        .ok()
+        .filter(|m| m.len() > 0)
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|mt| now.duration_since(mt).unwrap_or_default() < min_interval)
     {
         return None;
     }
@@ -212,15 +209,13 @@ fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::Fil
 }
 
 pub(super) fn enforce_cache_budget_throttled(dir: &Path) -> (usize, u64) {
-    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(30)) else {
-        return (0, 0);
-    };
-    enforce_cache_budget(dir)
+    try_acquire_maint_lease(dir, Duration::from_secs(30))
+        .map_or((0, 0), |_| enforce_cache_budget(dir))
 }
 
 pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
     const MAX_WALK_SIDECARS: usize = 128;
-    let max_mb: u64 = env::var("ZGIT_CACHE_MAX_MB")
+    let max_mb = env::var("ZGIT_CACHE_MAX_MB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(512);
@@ -228,37 +223,22 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
         return (0, 0);
     }
     let budget_bytes = max_mb.saturating_mul(1024 * 1024);
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let now = SystemTime::now();
-    let fresh_protect = now
-        .checked_sub(Duration::from_secs(10))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut total_bytes: u64 = 0;
-    let mut raw_files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-    let mut walk_files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return (0, 0) };
+    let fresh_protect =
+        SystemTime::now().checked_sub(Duration::from_secs(10)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let (mut total_bytes, mut raw_files, mut walk_files) = (0u64, Vec::new(), Vec::new());
     for ent in rd.flatten() {
         let p = ent.path();
         let ext = p.extension().and_then(|e| e.to_str());
         if !matches!(ext, Some("zgidx" | "zgwalk")) {
             continue;
         }
-        let Ok(meta) = ent.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
+        let Ok(meta) = ent.metadata().ok().filter(|m| m.is_file()).ok_or(()) else { continue };
+        let (len, mt) = (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
         total_bytes = total_bytes.saturating_add(len);
-        let mt = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if ext == Some("zgwalk") {
-            walk_files.push((mt, len, p));
-        } else {
-            raw_files.push((mt, len, p));
-        }
+        if ext == Some("zgwalk") { &mut walk_files } else { &mut raw_files }.push((mt, len, p));
     }
-    let mut removed_files = 0usize;
-    let mut reclaimed = 0u64;
+    let (mut removed_files, mut reclaimed) = (0usize, 0u64);
     if walk_files.len() > MAX_WALK_SIDECARS || total_bytes > budget_bytes {
         walk_files.sort_by_key(|(mt, _, _)| *mt);
         let mut remaining_walks = walk_files.len();
@@ -270,7 +250,7 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
                 continue;
             }
             if fs::remove_file(&wp).is_ok() {
-                remaining_walks = remaining_walks.saturating_sub(1);
+                remaining_walks -= 1;
                 total_bytes = total_bytes.saturating_sub(len);
                 reclaimed = reclaimed.saturating_add(len);
                 removed_files += 1;
@@ -280,30 +260,14 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
     if total_bytes <= budget_bytes {
         return (removed_files, reclaimed);
     }
-    let mut entries: Vec<(bool, SystemTime, u64, PathBuf)> = Vec::with_capacity(raw_files.len());
-    for (mtime, len, p) in raw_files {
-        let mut stale_or_dead = false;
-        if let Some(mut f) = open_private_ro(&p) {
-            let mut hdr = [0u8; 12];
-            if f.read_exact(&mut hdr).is_err()
-                || &hdr[0..8] != MAGIC
-                || le_u32(&hdr, 8) != FORMAT_VERSION
-            {
-                stale_or_dead = true;
-            }
-        } else {
-            stale_or_dead = true;
-        }
-        if !stale_or_dead
-            && let Some(gd) = read_repo_meta_sidecar(&p)
-            && !is_removable_mount_path(&gd)
-            && !gd.exists()
-        {
-            stale_or_dead = true;
-        }
-        entries.push((!stale_or_dead, mtime, len, p));
-    }
-    // Evict stale/dead entries first (`false < true`), then oldest `mtime` first.
+    let mut entries: Vec<(bool, SystemTime, u64, PathBuf)> = raw_files
+        .into_iter()
+        .map(|(mtime, len, p)| {
+            let alive =
+                read_zgidx_magic_ver(&p) == Some(FORMAT_VERSION) && !is_orphan_repo_meta(&p);
+            (alive, mtime, len, p)
+        })
+        .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (alive, mtime, len, p) in entries {
         if total_bytes <= budget_bytes {
@@ -312,13 +276,8 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
         if alive && mtime >= fresh_protect {
             continue;
         }
-        let Ok(lf) = open_private_rw(&p.with_extension("zgidx.lock"), false) else {
-            continue;
-        };
-        if lf.try_lock().is_err() {
-            continue;
-        }
-        if fs::remove_file(&p).is_ok() {
+        let Ok(lf) = open_private_rw(&p.with_extension("zgidx.lock"), false) else { continue };
+        if lf.try_lock().is_ok() && fs::remove_file(&p).is_ok() {
             total_bytes = total_bytes.saturating_sub(len);
             reclaimed = reclaimed.saturating_add(len);
             removed_files += 1;
@@ -326,9 +285,7 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
                 let sp = p.with_extension(sub_ext);
                 if let Ok(sm) = fs::metadata(&sp) {
                     reclaimed = reclaimed.saturating_add(sm.len());
-                    if fs::remove_file(&sp).is_ok() {
-                        removed_files += 1;
-                    }
+                    removed_files += usize::from(fs::remove_file(&sp).is_ok());
                 }
             }
         }
@@ -337,35 +294,28 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
 }
 
 pub(super) fn sweep_stale_cache_temps(dir: &Path) {
-    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(60)) else {
-        return;
-    };
+    const TMP_PATS: [&[u8]; 7] = [
+        b".zgidx.tmp.",
+        b".zgmeta.tmp.",
+        b".zgwalk.tmp.",
+        b".flight.tmp.",
+        b".key.tmp.",
+        b".route.tmp.",
+        b".stats.tmp.",
+    ];
+    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(60)) else { return };
     let now = SystemTime::now();
-    let tmp_cut = now
-        .checked_sub(Duration::from_secs(3600))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let orphan_cut = now
-        .checked_sub(Duration::from_secs(120))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let idx_cut = now
-        .checked_sub(Duration::from_secs(30 * 24 * 3600))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let cut = |secs| now.checked_sub(Duration::from_secs(secs)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let (tmp_cut, orphan_cut, idx_cut) = (cut(3600), cut(120), cut(30 * 24 * 3600));
     let Ok(rd) = fs::read_dir(dir) else { return };
     for ent in rd.flatten() {
         let name = ent.file_name();
         let nb = name.as_encoded_bytes();
-        let is_retire = nb.windows(8).any(|w| w == b".retire.");
-        if is_retire {
+        if nb.windows(8).any(|w| w == b".retire.") {
             let _ = fs::remove_file(ent.path());
             continue;
         }
-        let is_zgit_tmp = nb.windows(11).any(|w| w == b".zgidx.tmp.")
-            || nb.windows(12).any(|w| w == b".zgmeta.tmp.")
-            || nb.windows(12).any(|w| w == b".zgwalk.tmp.")
-            || nb.windows(12).any(|w| w == b".flight.tmp.")
-            || nb.windows(9).any(|w| w == b".key.tmp.")
-            || nb.windows(11).any(|w| w == b".route.tmp.")
-            || nb.windows(11).any(|w| w == b".stats.tmp.");
+        let is_zgit_tmp = TMP_PATS.iter().any(|pat| nb.windows(pat.len()).any(|w| w == *pat));
         let is_idx = nb.ends_with(b".zgidx");
         let cutoff = if is_zgit_tmp {
             tmp_cut
@@ -374,33 +324,16 @@ pub(super) fn sweep_stale_cache_temps(dir: &Path) {
         } else {
             continue;
         };
-        let mtime = ent.metadata().ok().and_then(|m| m.modified().ok());
+        let (p, mtime) = (ent.path(), ent.metadata().ok().and_then(|m| m.modified().ok()));
         if is_idx {
-            let p = ent.path();
-            let mut drop_entry = false;
-            if let Some(mut f) = open_private_ro(&p) {
-                let mut hdr = [0u8; 12];
-                if f.read_exact(&mut hdr).is_ok()
-                    && &hdr[0..8] == MAGIC
-                    && le_u32(&hdr, 8) != FORMAT_VERSION
-                {
-                    drop_entry = true;
-                }
-            }
-            if !drop_entry
-                && mtime.is_some_and(|t| t < orphan_cut)
-                && let Some(git_dir) = read_repo_meta_sidecar(&p)
-                && !is_removable_mount_path(&git_dir)
-                && !git_dir.exists()
+            let bad_ver = read_zgidx_magic_ver(&p).is_some_and(|v| v != FORMAT_VERSION);
+            if (bad_ver || (mtime.is_some_and(|t| t < orphan_cut) && is_orphan_repo_meta(&p)))
+                && remove_unlocked_zgidx(&p)
             {
-                drop_entry = true;
-            }
-            if drop_entry && remove_unlocked_zgidx(&p) {
                 continue;
             }
         }
         if mtime.is_some_and(|t| t < cutoff) {
-            let p = ent.path();
             if is_idx {
                 let _ = remove_unlocked_zgidx(&p);
             } else {
@@ -434,38 +367,23 @@ pub(super) fn is_autowarm_eligible(repo: &RepoContext, cache_path: &Path) -> boo
     {
         return false;
     }
-    let stamp_path = cache_path.with_extension("zgidx.autowarm");
-    if let Ok(meta) = fs::metadata(&stamp_path)
-        && let Ok(mtime) = meta.modified()
-        && SystemTime::now()
-            .duration_since(mtime)
-            .is_ok_and(|d| d < Duration::from_secs(30))
-    {
-        return false;
-    }
-    true
+    fs::metadata(cache_path.with_extension("zgidx.autowarm"))
+        .and_then(|m| m.modified())
+        .map_or(true, |mt| {
+            SystemTime::now().duration_since(mt).map_or(true, |d| d >= Duration::from_secs(30))
+        })
 }
 
 pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
     #[cfg(any(unix, windows))]
     {
-        let Some(cache_path) = repo.cache_path() else {
-            return;
-        };
-        if !is_autowarm_eligible(repo, &cache_path) {
-            return;
-        }
-        let stamp_path = cache_path.with_extension("zgidx.autowarm");
-        let now = SystemTime::now();
-        if repo
-            .open_warm_index()
-            .is_some_and(|m| m.ensure_core_verified())
+        let Some(cache_path) = repo.cache_path() else { return };
+        if !is_autowarm_eligible(repo, &cache_path)
+            || repo.open_warm_index().is_some_and(|m| m.ensure_core_verified())
         {
             return;
         }
-        let Some(parent_dir) = cache_path.parent() else {
-            return;
-        };
+        let Some(parent_dir) = cache_path.parent() else { return };
         if create_private_dir_all(parent_dir).is_err() {
             return;
         }
@@ -475,9 +393,9 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
         if lock_file.try_lock().is_err() {
             return;
         }
-        if let Ok(mut sf) = open_private_rw(&stamp_path, true) {
+        if let Ok(mut sf) = open_private_rw(&cache_path.with_extension("zgidx.autowarm"), true) {
             let _ = sf.write_all(b"1");
-            let _ = sf.set_modified(now);
+            let _ = sf.set_modified(SystemTime::now());
         }
         drop(lock_file);
 
@@ -494,10 +412,7 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
         } else {
             cmd.arg("--git-dir").arg(&repo.git_dir);
         }
-        cmd.arg("--rebuild-index")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.arg("--rebuild-index").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
@@ -505,22 +420,19 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 crate::guard::restore_file_size_signal();
-                // Mark every inherited descriptor `>= 3` `FD_CLOEXEC` (without closing Rust's own
-                // `CLOEXEC` exec-error pipe before `execve`) so the detached background rebuild can
-                // never hold open a caller's `flock` fd, socket, or pipeline write-end.
+                // Mark every inherited descriptor `>= 3` `FD_CLOEXEC` without closing Rust's
+                // internal exec-error pipe before `execve`.
                 #[cfg(target_os = "linux")]
-                let cloexec_done = {
-                    let first_fd: libc::c_uint = 3;
-                    let flags: libc::c_uint = 4;
-                    libc::syscall(libc::SYS_close_range, first_fd, u32::MAX, flags) == 0
-                };
+                let cloexec_done = libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    u32::MAX,
+                    4 as libc::c_uint,
+                ) == 0;
                 #[cfg(not(target_os = "linux"))]
                 let cloexec_done = false;
                 if !cloexec_done {
-                    let mut rl = libc::rlimit {
-                        rlim_cur: 1024,
-                        rlim_max: 1024,
-                    };
+                    let mut rl = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
                     let upper = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
                         rl.rlim_cur.min(4096) as libc::c_int
                     } else {
@@ -536,10 +448,8 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
                 let _ = libc::setsid();
                 let _ = libc::nice(10);
                 #[cfg(target_os = "linux")]
-                {
-                    if libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) < 0 {
-                        let _ = libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
-                    }
+                if libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) < 0 {
+                    let _ = libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
                 }
                 Ok(())
             });

@@ -2,12 +2,14 @@
 //! verifier, Stage-1 fallback revision walker, and render argv builders.
 
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     io::{BufWriter, IsTerminal, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
+        Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -18,23 +20,22 @@ use crate::{
     guard::{self, configure_child_pre_exec, reset_sigpipe_default, scrub_internal_zgit_env},
     index::RepoContext,
     odb::{Oid20, hex_oid, parse_oid_lines_strict, serialize_oids_hex_lines},
-    plumbing::any_git_trace_enabled,
+    plumbing::{any_git_trace_enabled, flag_in, has_any_prefix},
 };
 
+const SYNC_STDIN_OID_CHUNK: usize = if cfg!(windows) { 64 } else { 256 };
+
 pub(crate) fn spawn_piped_git(
-    git_bin: &Path,
+    bin: &Path,
     no_pager: bool,
     argv: &[OsString],
 ) -> std::io::Result<Child> {
-    let mut cmd = Command::new(git_bin);
+    let mut cmd = Command::new(bin);
     scrub_internal_zgit_env(&mut cmd);
     if no_pager {
         cmd.arg("--no-pager");
     }
-    cmd.args(argv)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(argv).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_child_pre_exec(&mut cmd, false, false);
     cmd.spawn()
 }
@@ -50,19 +51,7 @@ pub(crate) fn emit_stderr_warn(bytes: &[u8]) {
         let _ = guard::flush_patient(&mut err, libc::STDERR_FILENO);
     }
     #[cfg(not(unix))]
-    {
-        let _ = std::io::stderr().write_all(bytes);
-    }
-}
-
-fn has_explicit_format_flag(render_args: &[OsString]) -> bool {
-    render_args.iter().any(|a| {
-        let b = a.as_encoded_bytes();
-        b == b"--oneline"
-            || b == b"--pretty"
-            || b.starts_with(b"--format=")
-            || b.starts_with(b"--pretty=")
-    })
+    let _ = std::io::stderr().write_all(bytes);
 }
 
 pub(crate) fn stdout_is_fifo() -> bool {
@@ -73,37 +62,28 @@ pub(crate) fn stdout_is_fifo() -> bool {
             && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO
     }
     #[cfg(not(unix))]
-    {
-        false
-    }
+    false
 }
 
 fn stdout_fifo_broken() -> bool {
     #[cfg(unix)]
     unsafe {
-        let mut pfd = libc::pollfd {
-            fd: libc::STDOUT_FILENO,
-            events: libc::POLLERR,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLERR, revents: 0 };
         libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLERR) != 0
     }
     #[cfg(not(unix))]
-    {
-        false
-    }
+    false
 }
 
 pub(crate) fn parallel_render_separator(
     plan: &LogPlan,
     repo: &RepoContext,
     n_cands: usize,
-    verified_exact_max_count: bool,
-    allow_fifo_progressive: bool,
+    verified_max: bool,
+    fifo_prog: bool,
 ) -> Result<(Option<u8>, bool), ()> {
-    let min_cands = if allow_fifo_progressive { 33 } else { 64 };
-    if n_cands < min_cands
-        || (plan.max_count.is_some() && !verified_exact_max_count)
+    if n_cands < if fifo_prog { 33 } else { 64 }
+        || (plan.max_count.is_some() && !verified_max)
         || repo.cfg.has_format_pretty
         || plan.uses_custom_pretty_alias
         || plan.has_merge_diff
@@ -117,40 +97,27 @@ pub(crate) fn parallel_render_separator(
     let (mut sep, mut has_z, mut has_patch) = (Some(b'\n'), false, false);
     for a in &plan.render_args {
         let b = a.as_encoded_bytes();
-        if matches!(
-            b,
-            b"--notes" | b"--show-signature" | b"--word-diff" | b"--color-moved"
-        ) || b.starts_with(b"--notes=")
-            || b.starts_with(b"--word-diff=")
-            || b.starts_with(b"--word-diff-regex=")
-            || b.starts_with(b"--color-moved=")
-            || b == b"--submodule=diff"
+        if flag_in(b, "--notes --show-signature --word-diff --color-moved --submodule=diff")
+            || has_any_prefix(b, "--notes= --word-diff= --word-diff-regex= --color-moved=")
         {
             return Err(());
         }
-        has_patch |= matches!(b, b"-p" | b"-u" | b"--patch")
-            || b.starts_with(b"-U")
-            || b.starts_with(b"--unified");
+        has_patch |= matches!(b, b"-p" | b"-u" | b"--patch") || has_any_prefix(b, "-U --unified");
         has_z |= b == b"-z";
         if b == b"--oneline" {
             sep = None;
         } else if b == b"--pretty" {
             sep = Some(b'\n');
-        } else if b.starts_with(b"--format=") || b.starts_with(b"--pretty=") {
-            let fmt = &b[b.iter().position(|&c| c == b'=').unwrap() + 1..];
+        } else if let Some(fmt) =
+            b.strip_prefix(b"--format=").or_else(|| b.strip_prefix(b"--pretty="))
+        {
             if fmt.starts_with(b"format:") {
                 return Err(());
             }
-            sep = if fmt == b"oneline"
-                || fmt == b"reference"
+            sep = (!(matches!(fmt, b"" | b"oneline" | b"reference")
                 || fmt.starts_with(b"tformat:")
-                || fmt.contains(&b'%')
-                || fmt.is_empty()
-            {
-                None
-            } else {
-                Some(b'\n')
-            };
+                || fmt.contains(&b'%')))
+            .then_some(b'\n');
         }
     }
     if has_patch && (has_z || sep.is_none()) {
@@ -163,8 +130,7 @@ pub(crate) fn parallel_render_separator(
 }
 
 fn line_warn_prefix(line: &[u8]) -> Option<&[u8]> {
-    let limit = line.len().min(48);
-    let head = &line[..limit];
+    let head = &line[..line.len().min(48)];
     for i in 0..head.len() {
         if head[i] == b'/' {
             return None;
@@ -180,89 +146,38 @@ fn line_warn_prefix(line: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Locale-independent extractor for Git's trailing 2-warning `diff_warn_rename_limit` block
-/// (`diff.renameLimit` / `merge.renameLimit` across single-line and wrapped translations).
+/// Locale-independent extractor for Git's trailing 2-warning `diff_warn_rename_limit` block.
 fn split_worker_rename_warning(eb: &[u8]) -> Option<(Vec<u8>, u64, Vec<u8>)> {
-    let rl_pos = eb
-        .windows(b"diff.renameLimit".len())
-        .position(|w| w == b"diff.renameLimit")
-        .or_else(|| {
-            eb.windows(b"merge.renameLimit".len())
-                .position(|w| w == b"merge.renameLimit")
-        })?;
+    let find_kw = |kw: &[u8]| eb.windows(kw.len()).position(|w| w == kw);
+    let rl_pos = find_kw(b"diff.renameLimit").or_else(|| find_kw(b"merge.renameLimit"))?;
 
-    let mut lines: Vec<(usize, usize, &[u8])> = Vec::new();
-    let mut pos = 0usize;
+    let (mut lines, mut pos) = (Vec::new(), 0usize);
     while pos < eb.len() {
-        let nl = eb[pos..].iter().position(|&b| b == b'\n');
-        let (end_excl, end_incl) = match nl {
-            Some(off) => (pos + off, pos + off + 1),
+        let (end_excl, end_incl) = match eb[pos..].iter().position(|&b| b == b'\n') {
+            Some(o) => (pos + o, pos + o + 1),
             None => (eb.len(), eb.len()),
         };
-        let raw = eb[pos..end_excl]
-            .strip_suffix(b"\r")
-            .unwrap_or(&eb[pos..end_excl]);
-        lines.push((pos, end_incl, raw));
+        let raw = &eb[pos..end_excl];
+        lines.push((pos, end_incl, raw.strip_suffix(b"\r").unwrap_or(raw)));
         pos = end_incl;
     }
 
-    let rl_line = lines
-        .iter()
-        .position(|&(s, e, _)| rl_pos >= s && rl_pos < e)?;
-    let mut pair_indices: Option<(usize, usize, &[u8])> = None;
-    for c2 in (1..=rl_line).rev() {
-        let Some(pfx) = line_warn_prefix(lines[c2].2) else {
-            continue;
-        };
-        for c1 in (0..c2).rev() {
-            if let Some(p1) = line_warn_prefix(lines[c1].2) {
-                if p1 == pfx {
-                    pair_indices = Some((c1, c2, pfx));
-                }
-                break;
-            }
-        }
-        if pair_indices.is_some() {
-            break;
-        }
-    }
-    let (c1_idx, c2_idx, pfx) = pair_indices?;
-    let mut end_line = rl_line + 1;
-    while end_line < lines.len() {
-        if lines[end_line].2.starts_with(pfx) || line_warn_prefix(lines[end_line].2).is_some() {
-            break;
-        }
-        end_line += 1;
-    }
+    let rl_line = lines.iter().position(|&(s, e, _)| rl_pos >= s && rl_pos < e)?;
+    let (c1_idx, c2_idx, pfx) = (1..=rl_line).rev().find_map(|c2| {
+        let pfx = line_warn_prefix(lines[c2].2)?;
+        let c1 = (0..c2).rev().find(|&c1| line_warn_prefix(lines[c1].2).is_some())?;
+        (line_warn_prefix(lines[c1].2) == Some(pfx)).then_some((c1, c2, pfx))
+    })?;
+    let end_line = (rl_line + 1..lines.len())
+        .find(|&l| lines[l].2.starts_with(pfx) || line_warn_prefix(lines[l].2).is_some())
+        .unwrap_or(lines.len());
 
-    let c1_start = lines[c1_idx].0;
-    let c2_start = lines[c2_idx].0;
-    let c2_end = if end_line < lines.len() {
-        lines[end_line].0
-    } else {
-        eb.len()
-    };
-    let call2 = &eb[c2_start..c2_end];
-
-    let mut needed: Option<u64> = None;
-    let mut i = 0usize;
-    while i < call2.len() {
-        if call2[i].is_ascii_digit() {
-            let s = i;
-            while i < call2.len() && call2[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(st) = std::str::from_utf8(&call2[s..i])
-                && let Ok(n) = st.parse::<u64>()
-                && needed.is_none_or(|cur| n > cur)
-            {
-                needed = Some(n);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    let needed = needed?;
+    let (c1_start, c2_start, c2_end) =
+        (lines[c1_idx].0, lines[c2_idx].0, lines.get(end_line).map_or(eb.len(), |l| l.0));
+    let needed = eb[c2_start..c2_end]
+        .split(|b| !b.is_ascii_digit())
+        .filter_map(|s| std::str::from_utf8(s).ok()?.parse::<u64>().ok())
+        .max()?;
 
     let mut other = Vec::with_capacity(c1_start + (eb.len() - c2_end));
     other.extend_from_slice(&eb[..c1_start]);
@@ -270,9 +185,173 @@ fn split_worker_rename_warning(eb: &[u8]) -> Option<(Vec<u8>, u64, Vec<u8>)> {
     Some((other, needed, eb[c1_start..c2_end].to_vec()))
 }
 
+fn emit_deduped_worker_warnings(collected_stderr: &[Vec<u8>]) {
+    let (mut best_rename_warn, mut seen_startup_blocks) = (None::<(u64, Vec<u8>)>, HashSet::new());
+    for eb in collected_stderr.iter().filter(|eb| !eb.is_empty()) {
+        let other = match split_worker_rename_warning(eb) {
+            Some((other, n, warn_pair)) => {
+                if best_rename_warn.as_ref().is_none_or(|(cur, _)| n > *cur) {
+                    best_rename_warn = Some((n, warn_pair));
+                }
+                other
+            }
+            None => eb.clone(),
+        };
+        if !other.is_empty() {
+            let mut seen = HashSet::new();
+            if other.split(|&b| b == b'\n').filter(|l| !l.is_empty()).any(|l| !seen.insert(l))
+                || seen_startup_blocks.insert(other.clone())
+            {
+                emit_stderr_warn(&other);
+            }
+        }
+    }
+    if let Some((_, warn_pair)) = best_rename_warn {
+        emit_stderr_warn(&warn_pair);
+    }
+}
+
+fn drain_stderr_bounded(mut se: impl Read) -> Vec<u8> {
+    let (mut eb, mut tail, mut buf) = (Vec::new(), Vec::new(), [0u8; 8192]);
+    loop {
+        match se.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => keep_child_stderr(&mut eb, &mut tail, &buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    eb.extend_from_slice(&tail);
+    eb
+}
+
+fn write_sep<W: Write>(
+    bw: &mut W,
+    buf: &[u8],
+    sep: Option<u8>,
+    prev: bool,
+    wrote: &mut bool,
+) -> std::io::Result<()> {
+    if !*wrote
+        && prev
+        && let Some(s) = sep
+    {
+        bw.write_all(&[s])?;
+    }
+    bw.write_all(buf)?;
+    *wrote = true;
+    Ok(())
+}
+
+struct ActiveSlot<'scope> {
+    child: Child,
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    err_h: Option<std::thread::ScopedJoinHandle<'scope, Vec<u8>>>,
+}
+
+fn kill_reap(ch: &mut Child) {
+    let _ = ch.kill();
+    let _ = ch.wait();
+}
+
+fn spawn_worker<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    bin: &Path,
+    argv: &[OsString],
+    ch: (&[Oid20], usize),
+) -> Option<ActiveSlot<'s>> {
+    let mut child = spawn_piped_git(bin, true, argv).ok()?;
+    let (payload, read_sz) = (serialize_oids_hex_lines(ch.0), ch.1);
+    if let Some(mut sin) = child.stdin.take()
+        && std::thread::Builder::new()
+            .spawn_scoped(s, move || drop(sin.write_all(&payload)))
+            .is_err()
+    {
+        kill_reap(&mut child);
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(16);
+    if let Some(mut so) = child.stdout.take()
+        && std::thread::Builder::new()
+            .spawn_scoped(s, move || {
+                loop {
+                    let mut buf = vec![0u8; read_sz];
+                    match so.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            })
+            .is_err()
+    {
+        kill_reap(&mut child);
+        return None;
+    }
+    let mut err_h = None;
+    if let Some(se) = child.stderr.take() {
+        let Ok(h) = std::thread::Builder::new().spawn_scoped(s, move || drain_stderr_bounded(se))
+        else {
+            kill_reap(&mut child);
+            return None;
+        };
+        err_h = Some(h);
+    }
+    Some(ActiveSlot { child, rx, err_h })
+}
+
+fn drain_rx<W: Write>(
+    rx: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    bw: &mut W,
+    (sep, prev, eager): (Option<u8>, bool, bool),
+) -> (bool, Option<std::io::Error>, bool) {
+    let (mut wrote, mut w_err, mut r_err) = (false, None, false);
+    loop {
+        let next_msg = match rx.try_recv() {
+            Ok(m) => Ok(m),
+            Err(mpsc::TryRecvError::Empty) => match bw.flush() {
+                Ok(()) => rx.recv(),
+                Err(e) => return (wrote, Some(e), false),
+            },
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        };
+        match next_msg {
+            Ok(Ok(buf)) if !buf.is_empty() => {
+                if let Err(e) = write_sep(bw, &buf, sep, prev, &mut wrote)
+                    .and_then(|()| if eager { bw.flush() } else { Ok(()) })
+                {
+                    w_err = Some(e);
+                    break;
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => {
+                r_err = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if w_err.is_none()
+        && eager
+        && wrote
+        && let Err(e) = bw.flush()
+    {
+        w_err = Some(e);
+    }
+    (wrote, w_err, r_err)
+}
+
 /// Single-pass bounded-backpressure parallel streaming renderer (`<= 1 MiB` buffered per worker).
-/// Eliminates the two-pass diff penalty on `-p` while preserving exact commit order, inter-worker
-/// separators, `SIGPIPE`/`SIGXFSZ` semantics, and end-of-walk `diff.renameLimit` warning deduplication.
 pub(crate) fn stream_render(
     git_bin: &Path,
     plan: &LogPlan,
@@ -284,13 +363,9 @@ pub(crate) fn stream_render(
 ) -> Option<i32> {
     const STREAM_CHUNK_BYTES: usize = 64 * 1024;
     const LEAD_CHUNK_BYTES: usize = 4 * 1024;
-    const CHANNEL_SLOTS: usize = 16;
 
     let per_worker_min = if has_patch { 48 } else { 96 };
-    let n_workers = candidates
-        .len()
-        .div_ceil(per_worker_min)
-        .clamp(1, desired_workers.max(1));
+    let n_workers = candidates.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
     if !progressive_fifo && n_workers <= 1 {
         return None;
     }
@@ -304,262 +379,100 @@ pub(crate) fn stream_render(
             chunks.push((&candidates[c0_end..c1_end], LEAD_CHUNK_BYTES));
             let rem = &candidates[c1_end..];
             if !rem.is_empty() {
-                let tail_w = rem
-                    .len()
-                    .div_ceil(per_worker_min)
-                    .clamp(1, desired_workers.max(1));
-                for sub in rem.chunks(rem.len().div_ceil(tail_w)) {
-                    chunks.push((sub, STREAM_CHUNK_BYTES));
-                }
+                let tail_w = rem.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
+                chunks.extend(
+                    rem.chunks(rem.len().div_ceil(tail_w)).map(|s| (s, STREAM_CHUNK_BYTES)),
+                );
             }
         }
     } else {
-        for sub in candidates.chunks(candidates.len().div_ceil(n_workers)) {
-            chunks.push((sub, STREAM_CHUNK_BYTES));
-        }
+        chunks.extend(
+            candidates
+                .chunks(candidates.len().div_ceil(n_workers))
+                .map(|s| (s, STREAM_CHUNK_BYTES)),
+        );
     }
     if chunks.len() <= 1 {
         return None;
     }
 
     let argv = build_render_argv(plan, omit_max_count, 0);
-
-    struct ActiveSlot<'scope> {
-        child: Child,
-        rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-        err_h: Option<std::thread::ScopedJoinHandle<'scope, Vec<u8>>>,
-    }
-
     let argv_ref = &argv;
     std::thread::scope(|s| {
-        let spawn_one = |chunk: &[Oid20], read_sz: usize| -> Option<ActiveSlot<'_>> {
-            let mut child = spawn_piped_git(git_bin, true, argv_ref).ok()?;
-            let payload = serialize_oids_hex_lines(chunk);
-            if let Some(mut sin) = child.stdin.take()
-                && std::thread::Builder::new()
-                    .spawn_scoped(s, move || {
-                        let _ = sin.write_all(&payload);
-                    })
-                    .is_err()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(CHANNEL_SLOTS);
-            if let Some(mut so) = child.stdout.take()
-                && std::thread::Builder::new()
-                    .spawn_scoped(s, move || {
-                        loop {
-                            let mut buf = vec![0u8; read_sz];
-                            match so.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    if tx.send(Ok(buf)).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(e) => {
-                                    let _ = tx.send(Err(e));
-                                    break;
-                                }
-                            }
-                        }
-                    })
-                    .is_err()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            let mut err_h = None;
-            if let Some(mut se) = child.stderr.take() {
-                match std::thread::Builder::new().spawn_scoped(s, move || {
-                    let mut eb = Vec::new();
-                    let mut tail = Vec::new();
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        match se.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => keep_child_stderr(&mut eb, &mut tail, &buf[..n]),
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                            Err(_) => break,
-                        }
-                    }
-                    eb.extend_from_slice(&tail);
-                    eb
-                }) {
-                    Ok(h) => err_h = Some(h),
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                }
-            }
-            Some(ActiveSlot { child, rx, err_h })
-        };
-
         let cleanup_slots = |slots: &mut [Option<ActiveSlot<'_>>]| {
-            for sl in slots.iter_mut() {
-                if let Some(mut a) = sl.take() {
-                    drop(a.rx);
-                    let _ = a.child.kill();
-                    let _ = a.child.wait();
-                }
+            for mut a in slots.iter_mut().filter_map(Option::take) {
+                drop(a.rx);
+                kill_reap(&mut a.child);
             }
         };
 
         let mut slots: Vec<Option<ActiveSlot<'_>>> = (0..chunks.len()).map(|_| None).collect();
-        let initial_launch = if progressive_fifo { 1 } else { chunks.len() };
-        for i in 0..initial_launch {
-            match spawn_one(chunks[i].0, chunks[i].1) {
-                Some(a) => slots[i] = Some(a),
-                None => {
-                    cleanup_slots(&mut slots);
-                    return None;
-                }
-            }
+        for i in 0..if progressive_fifo { 1 } else { chunks.len() } {
+            let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[i]) else {
+                cleanup_slots(&mut slots);
+                return None;
+            };
+            slots[i] = Some(a);
         }
 
         let stdout = std::io::stdout();
         let mut bw = BufWriter::with_capacity(65_536, PatientStdout(stdout.lock()));
-        let mut wrote_prev_worker = false;
-        let mut collected_stderr: Vec<Vec<u8>> = Vec::with_capacity(chunks.len());
-        let mut done_oids = 0usize;
+        let (mut wrote_prev, mut collected_stderr, mut done_oids) =
+            (false, Vec::with_capacity(chunks.len()), 0usize);
 
         for idx in 0..chunks.len() {
             if slots[idx].is_none() {
                 if progressive_fifo && idx == 2 && !stdout_fifo_broken() {
                     for j in 2..chunks.len() {
-                        match spawn_one(chunks[j].0, chunks[j].1) {
-                            Some(a) => slots[j] = Some(a),
-                            None => break,
-                        }
+                        let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[j]) else { break };
+                        slots[j] = Some(a);
                     }
                 }
                 if slots[idx].is_none() {
-                    slots[idx] = spawn_one(chunks[idx].0, chunks[idx].1);
+                    slots[idx] = spawn_worker(s, git_bin, argv_ref, chunks[idx]);
                 }
             }
 
             let Some(mut active) = slots[idx].take() else {
                 cleanup_slots(&mut slots);
-                if !wrote_prev_worker && collected_stderr.iter().all(Vec::is_empty) {
+                if !wrote_prev && collected_stderr.iter().all(Vec::is_empty) {
                     return None;
                 }
-                match finish_remaining_nothread(
-                    git_bin,
-                    argv_ref,
-                    &candidates[done_oids..],
+                let rem = &candidates[done_oids..];
+                return Some(finish_nothread(
+                    (git_bin, argv_ref, rem),
                     &mut bw,
-                    &mut wrote_prev_worker,
-                    sep,
+                    (&mut wrote_prev, sep),
                     &mut collected_stderr,
-                ) {
-                    Ok(0) => break,
-                    Ok(rc) => return Some(rc),
-                    Err(e) => return Some(handle_stdout_write_error(e)),
-                }
+                ));
             };
-            let mut worker_wrote_any = false;
-            let mut write_err: Option<std::io::Error> = None;
-            let mut read_err = false;
 
-            loop {
-                let next_msg = match active.rx.try_recv() {
-                    Ok(m) => Ok(m),
-                    Err(mpsc::TryRecvError::Empty) => {
-                        if let Err(e) = bw.flush() {
-                            write_err = Some(e);
-                            break;
-                        }
-                        active.rx.recv()
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                };
-                let Ok(msg) = next_msg else { break };
-                match msg {
-                    Ok(buf) if !buf.is_empty() => {
-                        if !worker_wrote_any
-                            && wrote_prev_worker
-                            && let Some(sep_b) = sep
-                            && let Err(e) = bw.write_all(&[sep_b])
-                        {
-                            write_err = Some(e);
-                            break;
-                        }
-                        if let Err(e) = bw.write_all(&buf) {
-                            write_err = Some(e);
-                            break;
-                        }
-                        worker_wrote_any = true;
-                        if progressive_fifo
-                            && idx < 2
-                            && let Err(e) = bw.flush()
-                        {
-                            write_err = Some(e);
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        read_err = true;
-                        break;
-                    }
-                }
-            }
-
-            if write_err.is_none()
-                && progressive_fifo
-                && idx < 2
-                && worker_wrote_any
-                && let Err(e) = bw.flush()
-            {
-                write_err = Some(e);
-            }
-
+            let (worker_wrote, write_err, read_err) =
+                drain_rx(&active.rx, &mut bw, (sep, wrote_prev, progressive_fifo && idx < 2));
             if let Some(e) = write_err {
                 drop(active.rx);
-                let _ = active.child.kill();
-                let _ = active.child.wait();
+                kill_reap(&mut active.child);
                 cleanup_slots(&mut slots);
                 return Some(handle_stdout_write_error(e));
             }
 
-            let err_b = active
-                .err_h
-                .take()
-                .and_then(|j| j.join().ok())
-                .unwrap_or_default();
+            let err_b = active.err_h.take().and_then(|j| j.join().ok()).unwrap_or_default();
             let status_opt = active.child.wait().ok();
-            let ok = !read_err && status_opt.is_some_and(|st| st.success());
-            if !ok {
+            if read_err || !status_opt.is_some_and(|st| st.success()) {
                 let _ = bw.flush();
                 for prev_eb in &collected_stderr {
-                    if !prev_eb.is_empty() {
-                        emit_stderr_warn(prev_eb);
-                    }
+                    emit_stderr_warn(prev_eb);
                 }
-                if !err_b.is_empty() {
-                    emit_stderr_warn(&err_b);
-                }
+                emit_stderr_warn(&err_b);
                 cleanup_slots(&mut slots);
-                if read_err && !wrote_prev_worker && !worker_wrote_any {
+                if read_err && !wrote_prev && !worker_wrote {
                     return None;
                 }
                 return Some(
-                    status_opt
-                        .and_then(|st| st.code())
-                        .filter(|&c| c != 0)
-                        .unwrap_or(128),
+                    status_opt.and_then(|st| st.code()).filter(|&c| c != 0).unwrap_or(128),
                 );
             }
-            if worker_wrote_any {
-                wrote_prev_worker = true;
-            }
+            wrote_prev |= worker_wrote;
             done_oids += chunks[idx].0.len();
             collected_stderr.push(err_b);
         }
@@ -567,44 +480,9 @@ pub(crate) fn stream_render(
         if let Err(e) = bw.flush() {
             return Some(handle_stdout_write_error(e));
         }
-
-        let mut best_rename_warn: Option<(u64, Vec<u8>)> = None;
-        let mut seen_startup_blocks: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::new();
-        for eb in &collected_stderr {
-            if eb.is_empty() {
-                continue;
-            }
-            let other_block = if let Some((other, n, warn_pair)) = split_worker_rename_warning(eb) {
-                if best_rename_warn.as_ref().is_none_or(|(cur, _)| n > *cur) {
-                    best_rename_warn = Some((n, warn_pair));
-                }
-                other
-            } else {
-                eb.clone()
-            };
-            if !other_block.is_empty() {
-                let per_commit = has_repeated_warning_line(&other_block);
-                if per_commit || seen_startup_blocks.insert(other_block.clone()) {
-                    emit_stderr_warn(&other_block);
-                }
-            }
-        }
-        if let Some((_, warn_pair)) = best_rename_warn {
-            emit_stderr_warn(&warn_pair);
-        }
+        emit_deduped_worker_warnings(&collected_stderr);
         Some(0)
     })
-}
-
-fn has_repeated_warning_line(block: &[u8]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    for line in block.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        if !seen.insert(line) {
-            return true;
-        }
-    }
-    false
 }
 
 struct PatientStdout<'a>(std::io::StdoutLock<'a>);
@@ -619,40 +497,21 @@ impl Write for PatientStdout<'_> {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 #[cfg(unix)]
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => unsafe {
-                    let mut pfd = libc::pollfd {
-                        fd: libc::STDOUT_FILENO,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    if libc::poll(&mut pfd, 1, -1) < 0
-                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                    {
-                        return Err(e);
-                    }
-                },
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && guard::wait_fd_writable(libc::STDOUT_FILENO) => {}
                 Err(e) => return Err(e),
             }
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return guard::flush_patient(&mut self.0, libc::STDOUT_FILENO);
+        #[cfg(not(unix))]
         loop {
             match self.0.flush() {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                #[cfg(unix)]
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => unsafe {
-                    let mut pfd = libc::pollfd {
-                        fd: libc::STDOUT_FILENO,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    if libc::poll(&mut pfd, 1, -1) < 0
-                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                    {
-                        return Err(e);
-                    }
-                },
                 other => return other,
             }
         }
@@ -662,8 +521,7 @@ impl Write for PatientStdout<'_> {
 fn keep_child_stderr(head: &mut Vec<u8>, tail: &mut Vec<u8>, chunk: &[u8]) {
     const HEAD_CAP: usize = 4 * 1024 * 1024;
     const TAIL_CAP: usize = 65_536;
-    let head_room = HEAD_CAP.saturating_sub(head.len());
-    let to_head = chunk.len().min(head_room);
+    let to_head = chunk.len().min(HEAD_CAP.saturating_sub(head.len()));
     head.extend_from_slice(&chunk[..to_head]);
     let rest = &chunk[to_head..];
     if rest.is_empty() {
@@ -681,184 +539,98 @@ fn keep_child_stderr(head: &mut Vec<u8>, tail: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-#[cfg(unix)]
-fn set_fd_nonblock<T: std::os::fd::AsRawFd>(f: &T, on: bool) {
-    unsafe {
-        let fd = f.as_raw_fd();
-        let fl = libc::fcntl(fd, libc::F_GETFL);
-        if fl >= 0 {
-            let next = if on {
-                fl | libc::O_NONBLOCK
-            } else {
-                fl & !libc::O_NONBLOCK
-            };
-            let _ = libc::fcntl(fd, libc::F_SETFL, next);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn wait_readable_fds<A: std::os::fd::AsRawFd, B: std::os::fd::AsRawFd>(
-    a: Option<&A>,
-    b: Option<&B>,
-) {
-    let mut pfds = [libc::pollfd {
-        fd: -1,
-        events: libc::POLLIN,
-        revents: 0,
-    }; 2];
-    let mut n = 0usize;
-    if let Some(x) = a {
-        pfds[n].fd = x.as_raw_fd();
-        n += 1;
-    }
-    if let Some(x) = b {
-        pfds[n].fd = x.as_raw_fd();
-        n += 1;
-    }
-    if n > 0 {
-        unsafe {
-            let _ = libc::poll(pfds.as_mut_ptr(), n as libc::nfds_t, -1);
-        }
-    }
-}
-
 #[cfg(windows)]
 fn win_pipe_ready<R: std::os::windows::io::AsRawHandle>(r: &R) -> bool {
+    type P = *mut std::ffi::c_void;
     unsafe extern "system" {
-        fn PeekNamedPipe(
-            h_named_pipe: *mut std::ffi::c_void,
-            lp_buffer: *mut std::ffi::c_void,
-            n_buffer_size: u32,
-            lp_bytes_read: *mut u32,
-            lp_total_bytes_avail: *mut u32,
-            lp_bytes_left_this_message: *mut u32,
-        ) -> i32;
+        fn PeekNamedPipe(h: P, b: P, sz: u32, rd: *mut u32, av: *mut u32, l: *mut u32) -> i32;
     }
-    let mut avail: u32 = 0;
-    let ok = unsafe {
-        PeekNamedPipe(
-            r.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            &mut avail,
-            std::ptr::null_mut(),
-        )
-    };
-    // `ok == 0` (`ERROR_BROKEN_PIPE` when child closes handle) lets `read()` observe `Ok(0)` EOF immediately.
-    ok == 0 || avail > 0
+    let (mut avail, np, nu) = (0u32, std::ptr::null_mut(), std::ptr::null_mut());
+    unsafe { PeekNamedPipe(r.as_raw_handle(), np, 0, nu, &mut avail, nu) == 0 || avail > 0 }
 }
 
-fn finish_remaining_nothread<W: Write>(
-    git_bin: &Path,
-    argv_ref: &[OsString],
-    rem_oids: &[Oid20],
+fn finish_nothread<W: Write>(
+    (bin, argv, rem): (&Path, &[OsString], &[Oid20]),
     bw: &mut W,
-    wrote_prev_worker: &mut bool,
-    sep: Option<u8>,
-    collected_stderr: &mut Vec<Vec<u8>>,
-) -> std::io::Result<i32> {
-    if rem_oids.is_empty() {
-        return Ok(0);
-    }
-    const SYNC_STDIN_OID_CHUNK: usize = if cfg!(windows) { 64 } else { 256 };
-    for sub in rem_oids.chunks(SYNC_STDIN_OID_CHUNK) {
-        let mut child = match spawn_piped_git(git_bin, true, argv_ref) {
+    (prev, sep): (&mut bool, Option<u8>),
+    errs: &mut Vec<Vec<u8>>,
+) -> i32 {
+    for sub in rem.chunks(SYNC_STDIN_OID_CHUNK) {
+        let mut child = match spawn_piped_git(bin, true, argv) {
             Ok(c) => c,
             Err(e) => {
                 let _ = bw.flush();
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "zgit: failed to spawn {}: {e}",
-                    git_bin.display()
-                );
-                return Ok(128);
+                let _ = writeln!(std::io::stderr(), "zgit: failed to spawn {}: {e}", bin.display());
+                return 128;
             }
         };
         if let Some(mut sin) = child.stdin.take() {
             let _ = sin.write_all(&serialize_oids_hex_lines(sub));
         }
+        let (mut so_opt, mut se_opt) = (child.stdout.take(), child.stderr.take());
         #[cfg(unix)]
         {
-            if let Some(ref so) = child.stdout {
-                set_fd_nonblock(so, true);
+            use std::os::fd::AsRawFd;
+            if let Some(ref so) = so_opt {
+                guard::set_raw_fd_nonblock(so.as_raw_fd(), true);
             }
-            if let Some(ref se) = child.stderr {
-                set_fd_nonblock(se, true);
+            if let Some(ref se) = se_opt {
+                guard::set_raw_fd_nonblock(se.as_raw_fd(), true);
             }
         }
-        let mut so_opt = child.stdout.take();
-        let mut se_opt = child.stderr.take();
-        let mut err_b = Vec::new();
-        let mut err_tail = Vec::new();
-        let mut sub_wrote = false;
-        let mut buf = [0u8; 32_768];
-        let mut ebuf = [0u8; 8192];
+        let (mut err_b, mut err_tail, mut sub_wrote) = (Vec::new(), Vec::new(), false);
+        let (mut buf, mut ebuf) = ([0u8; 32_768], [0u8; 8192]);
         while so_opt.is_some() || se_opt.is_some() {
-            let mut progressed = false;
-            if let Some(ref mut se) = se_opt {
-                loop {
-                    #[cfg(windows)]
-                    if !win_pipe_ready(se) {
-                        break;
+            let mut prog = false;
+            while let Some(ref mut se) = se_opt {
+                #[cfg(windows)]
+                if !win_pipe_ready(se) {
+                    break;
+                }
+                match se.read(&mut ebuf) {
+                    Ok(n @ 1..) => {
+                        keep_child_stderr(&mut err_b, &mut err_tail, &ebuf[..n]);
+                        prog = true;
                     }
-                    match se.read(&mut ebuf) {
-                        Ok(0) => {
-                            se_opt = None;
-                            progressed = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            keep_child_stderr(&mut err_b, &mut err_tail, &ebuf[..n]);
-                            progressed = true;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                            progressed = true;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            se_opt = None;
-                            progressed = true;
-                            break;
-                        }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => prog = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    _ => {
+                        se_opt = None;
+                        prog = true;
                     }
                 }
             }
             if let Some(ref mut so) = so_opt {
                 #[cfg(windows)]
-                let so_ready = win_pipe_ready(so);
+                let ready = win_pipe_ready(so);
                 #[cfg(not(windows))]
-                let so_ready = true;
-                if so_ready {
+                let ready = true;
+                if ready {
                     match so.read(&mut buf) {
-                        Ok(0) => {
-                            so_opt = None;
-                            progressed = true;
-                        }
-                        Ok(n) => {
-                            if !sub_wrote
-                                && *wrote_prev_worker
-                                && let Some(sep_b) = sep
-                            {
-                                bw.write_all(&[sep_b])?;
-                            }
-                            bw.write_all(&buf[..n])?;
-                            sub_wrote = true;
-                            progressed = true;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => progressed = true,
+                        Ok(n @ 1..) => match write_sep(bw, &buf[..n], sep, *prev, &mut sub_wrote) {
+                            Ok(()) => prog = true,
+                            Err(e) => return handle_stdout_write_error(e),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => prog = true,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => {
+                        _ => {
                             so_opt = None;
-                            progressed = true;
+                            prog = true;
                         }
                     }
                 }
             }
-            if !progressed && (so_opt.is_some() || se_opt.is_some()) {
+            if !prog && (so_opt.is_some() || se_opt.is_some()) {
                 #[cfg(unix)]
-                wait_readable_fds(so_opt.as_ref(), se_opt.as_ref());
+                {
+                    use std::os::fd::AsRawFd;
+                    let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    let mut pfds = [
+                        pfd(so_opt.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+                        pfd(se_opt.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+                    ];
+                    unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                }
                 #[cfg(not(unix))]
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
@@ -867,22 +639,21 @@ fn finish_remaining_nothread<W: Write>(
         let st_opt = child.wait().ok();
         if !st_opt.is_some_and(|st| st.success()) {
             let _ = bw.flush();
-            for prev_eb in collected_stderr.iter() {
-                if !prev_eb.is_empty() {
-                    let _ = std::io::stderr().write_all(prev_eb);
-                }
+            for prev_eb in errs.iter().filter(|eb| !eb.is_empty()) {
+                let _ = std::io::stderr().write_all(prev_eb);
             }
             if !err_b.is_empty() {
                 let _ = std::io::stderr().write_all(&err_b);
             }
-            return Ok(st_opt.and_then(|st| st.code()).unwrap_or(128));
+            return st_opt.and_then(|st| st.code()).unwrap_or(128);
         }
-        if sub_wrote {
-            *wrote_prev_worker = true;
-        }
-        collected_stderr.push(err_b);
+        *prev |= sub_wrote;
+        errs.push(err_b);
     }
-    Ok(0)
+    bw.flush().map_or_else(handle_stdout_write_error, |()| {
+        emit_deduped_worker_warnings(errs);
+        0
+    })
 }
 
 fn handle_stdout_write_error(e: std::io::Error) -> i32 {
@@ -902,11 +673,8 @@ fn handle_stdout_write_error(e: std::io::Error) -> i32 {
         }
     }
     let msg = e.to_string();
-    let clean = msg.split(" (os error ").next().unwrap_or(&msg);
-    let _ = writeln!(
-        std::io::stderr(),
-        "fatal: write failure on 'stdout': {clean}"
-    );
+    let short = msg.split(" (os error ").next().unwrap_or(&msg);
+    let _ = writeln!(std::io::stderr(), "fatal: write failure on 'stdout': {short}");
     128
 }
 
@@ -915,176 +683,124 @@ pub(crate) fn run_stage1_walk(git_bin: &Path, plan: &LogPlan) -> Option<Vec<Oid2
     scrub_internal_zgit_env(&mut cmd);
     cmd.args(&plan.global_args).arg("--no-pager");
     if plan.is_log() {
-        let default_notes =
-            plan.format_requests_notes || !has_explicit_format_flag(&plan.render_args);
+        let explicit_fmt = plan.render_args.iter().any(|a| {
+            let b = a.as_encoded_bytes();
+            matches!(b, b"--oneline" | b"--pretty") || has_any_prefix(b, "--format= --pretty=")
+        });
         cmd.args(["log", "--no-show-signature"]);
         if !plan.has_grep && !plan.format_requests_notes {
             cmd.arg("--no-notes");
-        } else if default_notes {
+        } else if plan.format_requests_notes || !explicit_fmt {
             cmd.arg("--notes");
         }
         cmd.args(["--no-color", "--no-decorate", "--format=%H"]);
     } else {
         cmd.arg("rev-list");
     }
-    cmd.args(&plan.walk_args)
-        .arg("--")
-        .args(&plan.pathspecs)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&plan.walk_args).arg("--").args(&plan.pathspecs);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_child_pre_exec(&mut cmd, false, false);
-    let out = cmd.output().ok()?;
-    if !out.status.success() || !out.stderr.is_empty() {
-        return None;
-    }
+    let out = cmd.output().ok().filter(|o| o.status.success() && o.stderr.is_empty())?;
     parse_oid_lines_strict(&out.stdout)
 }
 
-fn run_bounded_verify_chunks(
-    git_bin: &Path,
+fn verify_slice(
+    bin: &Path,
     plan: &LogPlan,
-    chs: &[&[Oid20]],
-    verify_failed: &AtomicBool,
-) -> Vec<Vec<Oid20>> {
-    let want = chs.len().clamp(1, 8);
-    if want <= 1 {
-        return chs
-            .iter()
-            .map(|c| verify_chunk_with_git(git_bin, plan, c, verify_failed))
-            .collect();
+    slice: &[Oid20],
+    max_w: usize,
+    fail: &AtomicBool,
+    out: &mut Vec<Oid20>,
+) {
+    let n_ch = (slice.len() / 128).clamp(1, max_w);
+    if n_ch <= 1 {
+        out.extend(verify_chunk_with_git(bin, plan, slice, fail));
+        return;
     }
-    let slots: Vec<std::sync::Mutex<Option<Vec<Oid20>>>> = (0..chs.len())
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
+    let chs: Vec<&[Oid20]> = slice.chunks(slice.len().div_ceil(n_ch)).collect();
+    let slots: Vec<Mutex<Option<Vec<Oid20>>>> = (0..chs.len()).map(|_| Mutex::new(None)).collect();
     let cursor = AtomicUsize::new(0);
+    let work = || loop {
+        let i = cursor.fetch_add(1, Ordering::Relaxed);
+        if i >= chs.len() {
+            break;
+        }
+        let v = verify_chunk_with_git(bin, plan, chs[i], fail);
+        if let Ok(mut g) = slots[i].lock() {
+            *g = Some(v);
+        }
+    };
     std::thread::scope(|s| {
-        for _ in 0..want.saturating_sub(1) {
-            if std::thread::Builder::new()
-                .spawn_scoped(s, || {
-                    loop {
-                        let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= chs.len() {
-                            break;
-                        }
-                        let v = verify_chunk_with_git(git_bin, plan, chs[i], verify_failed);
-                        if let Ok(mut g) = slots[i].lock() {
-                            *g = Some(v);
-                        }
-                    }
-                })
-                .is_err()
-            {
+        for _ in 0..chs.len().clamp(1, 8) - 1 {
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
                 break;
             }
         }
-        loop {
-            let i = cursor.fetch_add(1, Ordering::Relaxed);
-            if i >= chs.len() {
-                break;
-            }
-            let v = verify_chunk_with_git(git_bin, plan, chs[i], verify_failed);
-            if let Ok(mut g) = slots[i].lock() {
-                *g = Some(v);
-            }
-        }
+        work();
     });
-    slots
-        .into_iter()
-        .enumerate()
-        .map(|(i, m)| {
-            m.into_inner()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| verify_chunk_with_git(git_bin, plan, chs[i], verify_failed))
-        })
-        .collect()
+    for (i, m) in slots.into_iter().enumerate() {
+        let verified = m.into_inner().ok().flatten();
+        out.extend(verified.unwrap_or_else(|| verify_chunk_with_git(bin, plan, chs[i], fail)));
+    }
 }
 
 pub(crate) fn parallel_verify_candidates(
-    git_bin: &Path,
+    bin: &Path,
     plan: &LogPlan,
-    candidates: &[Oid20],
-    early_limit: Option<usize>,
-    verify_failed: &AtomicBool,
+    cands: &[Oid20],
+    limit: Option<usize>,
+    fail: &AtomicBool,
 ) -> Vec<Oid20> {
-    let max_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(2, 8);
-    if let Some(target) = early_limit {
-        let mut exact = Vec::with_capacity(target.min(candidates.len()));
-        let mut pos = 0usize;
-        let mut batch = (target * 16).clamp(128, 1024);
-        while pos < candidates.len() && exact.len() < target {
-            let end = (pos + batch).min(candidates.len());
-            let slice = &candidates[pos..end];
-            let n_ch = (slice.len() / 128).clamp(1, max_workers);
-            if n_ch <= 1 {
-                exact.extend(verify_chunk_with_git(git_bin, plan, slice, verify_failed));
-            } else {
-                let chs: Vec<&[Oid20]> = slice.chunks(slice.len().div_ceil(n_ch)).collect();
-                for p in run_bounded_verify_chunks(git_bin, plan, &chs, verify_failed) {
-                    exact.extend(p);
-                }
-            }
-            pos = end;
-            batch = (batch * 2).min(8192);
-        }
-        exact.truncate(target);
+    let max_w = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(2, 8);
+    let Some(target) = limit else {
+        let mut exact = Vec::new();
+        verify_slice(bin, plan, cands, max_w, fail, &mut exact);
         return exact;
+    };
+    let (mut exact, mut pos, mut batch) =
+        (Vec::with_capacity(target.min(cands.len())), 0usize, (target * 16).clamp(128, 1024));
+    while pos < cands.len() && exact.len() < target {
+        let end = (pos + batch).min(cands.len());
+        verify_slice(bin, plan, &cands[pos..end], max_w, fail, &mut exact);
+        pos = end;
+        batch = (batch * 2).min(8192);
     }
-
-    let num_chunks = (candidates.len() / 128).clamp(1, max_workers);
-    if num_chunks <= 1 {
-        return verify_chunk_with_git(git_bin, plan, candidates, verify_failed);
-    }
-    let chunks: Vec<&[Oid20]> = candidates
-        .chunks(candidates.len().div_ceil(num_chunks))
-        .collect();
-    let mut exact = Vec::new();
-    for part in run_bounded_verify_chunks(git_bin, plan, &chunks, verify_failed) {
-        exact.extend(part);
-    }
+    exact.truncate(target);
     exact
 }
 
 pub(crate) fn verify_chunk_with_git(
-    git_bin: &Path,
+    bin: &Path,
     plan: &LogPlan,
     chunk: &[Oid20],
-    verify_failed: &AtomicBool,
+    fail: &AtomicBool,
 ) -> Vec<Oid20> {
-    const SYNC_STDIN_OID_CHUNK: usize = if cfg!(windows) { 64 } else { 256 };
     if chunk.len() > SYNC_STDIN_OID_CHUNK {
-        let mut all = Vec::new();
-        for sub in chunk.chunks(SYNC_STDIN_OID_CHUNK) {
-            all.extend(verify_chunk_with_git(git_bin, plan, sub, verify_failed));
-        }
-        return all;
+        return chunk
+            .chunks(SYNC_STDIN_OID_CHUNK)
+            .flat_map(|s| verify_chunk_with_git(bin, plan, s, fail))
+            .collect();
     }
-    let mut cmd = Command::new(git_bin);
-    scrub_internal_zgit_env(&mut cmd);
-    cmd.args(&plan.global_args)
-        .args(["--no-pager", "log", "--no-show-signature"]);
+    let mut argv = Vec::with_capacity(
+        plan.global_args.len() + plan.verify_diff_args.len() + plan.pathspecs.len() + 14,
+    );
+    argv.extend(plan.global_args.iter().cloned());
+    argv.extend(["--no-pager", "log", "--no-show-signature"].map(OsString::from));
     if !plan.is_log() {
-        cmd.args(["--no-use-mailmap", "--no-notes"]);
+        argv.extend(["--no-use-mailmap", "--no-notes"].map(OsString::from));
     } else if !plan.has_grep {
-        cmd.arg("--no-notes");
+        argv.push(OsString::from("--no-notes"));
     }
-    cmd.args(["--no-color", "--no-decorate", "--format=%H"])
-        .args(&plan.verify_diff_args);
+    argv.extend(["--no-color", "--no-decorate", "--format=%H"].map(OsString::from));
+    argv.extend(plan.verify_diff_args.iter().cloned());
     if plan.render_full_history {
-        cmd.arg("--full-history");
+        argv.push(OsString::from("--full-history"));
     }
-    cmd.args(["-s", "--no-walk=unsorted", "--stdin", "--"])
-        .args(&plan.pathspecs)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_child_pre_exec(&mut cmd, false, false);
-    let Ok(mut child) = cmd.spawn() else {
-        verify_failed.store(true, Ordering::Relaxed);
+    argv.extend(["-s", "--no-walk=unsorted", "--stdin", "--"].map(OsString::from));
+    argv.extend(plan.pathspecs.iter().cloned());
+
+    let Ok(mut child) = spawn_piped_git(bin, false, &argv) else {
+        fail.store(true, Ordering::Relaxed);
         return chunk.to_vec();
     };
     if let Some(mut sin) = child.stdin.take() {
@@ -1102,120 +818,62 @@ pub(crate) fn verify_chunk_with_git(
             v
         }
         None => {
-            verify_failed.store(true, Ordering::Relaxed);
+            fail.store(true, Ordering::Relaxed);
             chunk.to_vec()
         }
     }
 }
 
-pub(crate) fn build_render_argv(
-    plan: &LogPlan,
-    omit_max_count: bool,
-    skip_override: usize,
+fn argv_tail(
+    p: &LogPlan,
+    sub: Option<&str>,
+    (fh, omit, skip): (bool, bool, usize),
+    tail: &[&str],
+    oids: &[Oid20],
 ) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(
-        plan.global_args.len() + plan.render_args.len() + plan.pathspecs.len() + 8,
-    );
-    argv.extend(plan.global_args.iter().cloned());
-    argv.push(OsString::from(plan.subcmd_name()));
-    if plan.render_full_history {
+    let cap =
+        p.global_args.len() + p.render_args.len() + p.pathspecs.len() + tail.len() + oids.len() + 6;
+    let mut argv = Vec::with_capacity(cap);
+    argv.extend(p.global_args.iter().cloned());
+    argv.push(OsString::from(sub.unwrap_or_else(|| p.subcmd_name())));
+    if fh && p.render_full_history {
         argv.push(OsString::from("--full-history"));
     }
-    argv.extend(plan.render_args.iter().cloned());
-    if skip_override > 0 {
-        argv.push(OsString::from(format!("--skip={skip_override}")));
+    argv.extend(p.render_args.iter().cloned());
+    if skip > 0 {
+        argv.push(OsString::from(format!("--skip={skip}")));
     }
-    if !omit_max_count
-        && !plan.reverse
-        && let Some(n) = plan.max_count
+    if !omit
+        && !p.reverse
+        && let Some(n) = p.max_count
     {
         argv.push(OsString::from(format!("--max-count={n}")));
     }
-    argv.push(OsString::from("--no-walk=unsorted"));
-    argv.push(OsString::from("--stdin"));
-    if plan.had_dashdash || !plan.pathspecs.is_empty() {
+    argv.extend(tail.iter().map(OsString::from));
+    argv.extend(oids.iter().map(|o| OsString::from(hex_oid(o).as_str())));
+    if p.had_dashdash || !p.pathspecs.is_empty() {
         argv.push(OsString::from("--"));
-        argv.extend(plan.pathspecs.iter().cloned());
+        argv.extend(p.pathspecs.iter().cloned());
     }
     argv
 }
 
-pub(crate) fn build_single_oid_render_argv(
-    plan: &LogPlan,
-    oid: &Oid20,
-    skip_override: usize,
-) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(
-        plan.global_args.len() + plan.render_args.len() + plan.pathspecs.len() + 8,
-    );
-    argv.extend(plan.global_args.iter().cloned());
-    argv.push(OsString::from(plan.subcmd_name()));
-    if plan.render_full_history {
-        argv.push(OsString::from("--full-history"));
-    }
-    argv.extend(plan.render_args.iter().cloned());
-    if skip_override > 0 {
-        argv.push(OsString::from(format!("--skip={skip_override}")));
-    }
-    if !plan.reverse
-        && let Some(n) = plan.max_count
-    {
-        argv.push(OsString::from(format!("--max-count={n}")));
-    }
-    argv.push(OsString::from("--no-walk=unsorted"));
-    argv.push(OsString::from(hex_oid(oid).as_str()));
-    if plan.had_dashdash || !plan.pathspecs.is_empty() {
-        argv.push(OsString::from("--"));
-        argv.extend(plan.pathspecs.iter().cloned());
-    }
-    argv
+pub(crate) fn build_render_argv(p: &LogPlan, omit_max: bool, skip: usize) -> Vec<OsString> {
+    argv_tail(p, None, (true, omit_max, skip), &["--no-walk=unsorted", "--stdin"], &[])
+}
+
+pub(crate) fn build_single_oid_render_argv(p: &LogPlan, oid: &Oid20, skip: usize) -> Vec<OsString> {
+    argv_tail(p, None, (true, false, skip), &["--no-walk=unsorted"], std::slice::from_ref(oid))
 }
 
 pub(crate) fn build_shortlog_render_argv(
-    plan: &LogPlan,
+    p: &LogPlan,
     oids: &[Oid20],
-    skip_override: usize,
+    skip: usize,
 ) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(
-        plan.global_args.len() + plan.render_args.len() + oids.len() + plan.pathspecs.len() + 7,
-    );
-    argv.extend(plan.global_args.iter().cloned());
-    argv.push(OsString::from("shortlog"));
-    if plan.render_full_history {
-        argv.push(OsString::from("--full-history"));
-    }
-    argv.extend(plan.render_args.iter().cloned());
-    if skip_override > 0 {
-        argv.push(OsString::from(format!("--skip={skip_override}")));
-    }
-    if !plan.reverse
-        && let Some(n) = plan.max_count
-    {
-        argv.push(OsString::from(format!("--max-count={n}")));
-    }
-    argv.push(OsString::from("--no-walk=unsorted"));
-    for oid in oids {
-        argv.push(OsString::from(hex_oid(oid).as_str()));
-    }
-    if plan.had_dashdash || !plan.pathspecs.is_empty() {
-        argv.push(OsString::from("--"));
-        argv.extend(plan.pathspecs.iter().cloned());
-    }
-    argv
+    argv_tail(p, Some("shortlog"), (true, false, skip), &["--no-walk=unsorted"], oids)
 }
 
-pub(crate) fn build_zero_walk_validation_argv(plan: &LogPlan, head_oid: &Oid20) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(
-        plan.global_args.len() + plan.render_args.len() + plan.pathspecs.len() + 6,
-    );
-    argv.extend(plan.global_args.iter().cloned());
-    argv.push(OsString::from(plan.subcmd_name()));
-    argv.extend(plan.render_args.iter().cloned());
-    argv.push(OsString::from("--max-count=0"));
-    argv.push(OsString::from(hex_oid(head_oid).as_str()));
-    if plan.had_dashdash || !plan.pathspecs.is_empty() {
-        argv.push(OsString::from("--"));
-        argv.extend(plan.pathspecs.iter().cloned());
-    }
-    argv
+pub(crate) fn build_zero_walk_validation_argv(p: &LogPlan, head: &Oid20) -> Vec<OsString> {
+    argv_tail(p, None, (false, true, 0), &["--max-count=0"], std::slice::from_ref(head))
 }

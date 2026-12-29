@@ -43,10 +43,7 @@ fn main() {
     std::hint::black_box(&ZGIT_SELF_MARKER);
     guard::normalize_sigchld();
     let raw_os: Vec<OsString> = env::args_os().collect();
-    let argv0 = raw_os
-        .first()
-        .cloned()
-        .unwrap_or_else(|| OsString::from("zgit"));
+    let argv0 = raw_os.first().cloned().unwrap_or_else(|| OsString::from("zgit"));
     let args = if raw_os.len() > 1 { &raw_os[1..] } else { &[] };
 
     let mut seen_bins: Vec<PathBuf> = env::var_os("ZGIT_SEEN_BINS")
@@ -88,17 +85,16 @@ fn main() {
         });
     let route = classify_invocation(args, invoked_as_zgit);
 
-    let (mut git_bin, mut from_path_search) =
-        match pre_resolved.or_else(|| resolve_real_git_binary(&seen_bins)) {
-            Some(pair) => pair,
-            None => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "zgit: could not locate real `git` executable on PATH"
-                );
-                std::process::exit(127);
-            }
-        };
+    let (mut git_bin, mut from_path_search) = match pre_resolved
+        .or_else(|| resolve_real_git_binary(&seen_bins))
+    {
+        Some(pair) => pair,
+        None => {
+            let _ =
+                writeln!(std::io::stderr(), "zgit: could not locate real `git` executable on PATH");
+            std::process::exit(127);
+        }
+    };
 
     if matches!(route, CommandRoute::ZgitMeta(_)) && !bypass {
         while !fast_stock_git
@@ -147,9 +143,7 @@ fn main() {
             direct_exec_git(&git_bin, args, None)
         }
         CommandRoute::ZgitMeta(meta) => tools::run_meta(meta, &git_bin),
-        CommandRoute::GuardedReadOnly {
-            is_empty_tree_diff: true,
-        } => {
+        CommandRoute::GuardedReadOnly { is_empty_tree_diff: true } => {
             if args.iter().any(|a| {
                 let b = a.as_encoded_bytes();
                 b.starts_with(b"-S")
@@ -169,9 +163,7 @@ fn main() {
                 c
             }
         }
-        CommandRoute::GuardedReadOnly {
-            is_empty_tree_diff: false,
-        } => {
+        CommandRoute::GuardedReadOnly { is_empty_tree_diff: false } => {
             if let Some(accel_code) = try_accelerated_readonly_subcmd(&git_bin, args) {
                 let (cnt, rk) = recorded_route_pair(stats::CNT_GUARDED_RO, stats::ROUTE_GUARDED_RO);
                 stats::record_completed(args, cnt, rk, t0.elapsed().as_micros() as u64, accel_code);
@@ -181,9 +173,8 @@ fn main() {
             } else {
                 report_executed_route("guarded-passthrough");
                 let c = run_git_supervised(&git_bin, args, None);
-                let is_log = args
-                    .iter()
-                    .any(|a| matches!(a.as_encoded_bytes(), b"log" | b"shortlog"));
+                let is_log =
+                    args.iter().any(|a| matches!(a.as_encoded_bytes(), b"log" | b"shortlog"));
                 let (cnt, rk) = if is_log {
                     (stats::CNT_GUARDED_FALLBACK, stats::ROUTE_GUARDED_FALLBACK)
                 } else {

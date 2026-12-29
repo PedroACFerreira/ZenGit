@@ -1,5 +1,5 @@
-//! Multi-core streaming `ZGITIDX1` builder (`BlockWordsWriter`, `stream_build_and_write_index`),
-//! incremental `load_or_update_index`, `ensure_oids_indexed`, and `open_pending_head_window`.
+//! Multi-core streaming `ZGITIDX1` builder (`BlockWordsWriter`), incremental
+//! `load_or_update_index`, `ensure_oids_indexed`, and `open_pending_head_window`.
 
 use std::{
     cmp::Ordering,
@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    auth::{HeaderTagFields, cache_secret_for_file, keyed_fast_hash64, keyed_header_tag},
+    auth::{cache_secret_for_file, keyed_fast_hash64},
     odb::{GitOdb, Oid20, ZERO_OID, compute_shallow_fingerprint, hex_oid, parse_hex_oid},
     sys::{
         atomic_replace_file, create_private_dir_all, le_u32, le_u64, open_private_ro,
@@ -27,36 +27,23 @@ use crate::{
 };
 
 use super::{
-    BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
-    NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_COMPLETE_DAG,
-    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, WORDS_BLOCK_U64,
+    BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, FORMAT_VERSION, GEN_MAX, HEADER_LEN, MAGIC,
+    MappedIndex, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_COMPLETE_DAG,
+    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, TS34_MASK,
+    WORDS_BLOCK_U64,
     cache::{
         enforce_cache_budget_throttled, sweep_stale_cache_temps, write_repo_meta_sidecar,
         write_worktree_walk_sidecar,
     },
     extract::{BuiltCommit, build_single_commit_resilient, shrink_builder_tls},
-    probe::CompiledProbe,
+    header_tag,
     refs::{PackedRefsCache, for_each_other_worktree_head, resolve_worktree_head_raw},
     repo::{apply_git_context, history_overridden_loose},
+    table_offsets,
 };
 
 #[derive(Clone, Copy)]
-struct BuiltCommitMeta {
-    oid: Oid20,
-    flags: u16,
-    p0: Option<Oid20>,
-    p1: Option<Oid20>,
-    extra_parents: bool,
-    commit_time: u64,
-    w_off: usize,
-    nw: usize,
-}
-
-enum StreamBuildOutcome {
-    Staged(PathBuf),
-    MissingObject,
-    Failed,
-}
+struct StagedCommit(Oid20, u64, Option<Oid20>, Option<Oid20>, bool, u64);
 
 static ACTIVE_WARM_REPOS: AtomicUsize = AtomicUsize::new(1);
 
@@ -68,9 +55,7 @@ fn scoped_worker_count(total_missing: usize) -> usize {
     if total_missing <= 24 {
         return 1;
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let outer = ACTIVE_WARM_REPOS.load(AtomicOrdering::Relaxed).max(1);
     let max_t = if env::var_os("ZGIT_AUTOWARM_CHILD").is_some() {
         4
@@ -80,43 +65,102 @@ fn scoped_worker_count(total_missing: usize) -> usize {
     total_missing.div_ceil(16).clamp(1, max_t)
 }
 
-fn unique_walk_ordered<F: FnMut(&Oid20) -> bool>(walked: &[Oid20], mut keep: F) -> Vec<Oid20> {
-    if walked.len() <= 64 {
-        let mut out = Vec::new();
-        for o in walked {
-            if keep(o) && !out.contains(o) {
-                out.push(*o);
-            }
-        }
-        return out;
+fn encode_zgidx_header(
+    secret: &[u8; 32],
+    counts: (usize, usize, usize),
+    head: &Oid20,
+    tags: (u64, u64),
+    fps: (u32, u32, u32),
+) -> [u8; HEADER_LEN] {
+    let hdr_tag = header_tag(secret, counts, head, tags, fps);
+    let mut h = [0u8; HEADER_LEN];
+    h[0..8].copy_from_slice(MAGIC);
+    let u32_head = [FORMAT_VERSION, counts.0 as u32, counts.1 as u32, counts.2 as u32];
+    for (i, v) in u32_head.into_iter().enumerate() {
+        h[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
-    let mut sorted: Vec<Oid20> = walked.iter().copied().filter(|o| keep(o)).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut emitted = vec![false; sorted.len()];
-    let mut out = Vec::with_capacity(sorted.len());
-    for o in walked {
-        if let Ok(p) = sorted.binary_search(o)
-            && !emitted[p]
-        {
-            emitted[p] = true;
-            out.push(*o);
+    h[24..44].copy_from_slice(head);
+    for (i, v) in [hdr_tag, tags.0, tags.1].into_iter().enumerate() {
+        h[44 + i * 8..52 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [fps.0, fps.1, fps.2].into_iter().enumerate() {
+        h[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    h
+}
+
+#[inline]
+fn pack_meta_word(w_off: usize, nw: usize, flags: u16) -> u64 {
+    (w_off as u64) | ((nw as u64) << 34) | ((flags as u64) << 53)
+}
+
+#[inline]
+fn commit_obj_alive(odb: &GitOdb, oid: &Oid20) -> bool {
+    odb.is_in_commit_graph(oid) || odb.read_object_header_info(oid).is_some()
+}
+
+fn extend_missing_unique(
+    missing: &mut Vec<Oid20>,
+    prev: Option<&MappedIndex>,
+    extra: impl IntoIterator<Item = Oid20>,
+) {
+    let mut seen: HashSet<Oid20> = missing.iter().copied().collect();
+    for oid in extra {
+        if prev.is_none_or(|p| p.lookup_oid(&oid).is_none()) && seen.insert(oid) {
+            missing.push(oid);
         }
     }
+}
+
+fn collect_missing_unique(prev: Option<&MappedIndex>, walked: &[Oid20]) -> Vec<Oid20> {
+    let mut out = Vec::new();
+    extend_missing_unique(&mut out, prev, walked.iter().copied());
     out
 }
 
 fn try_lock_bounded(file: &File, timeout: Duration) -> bool {
     let dl = Instant::now() + timeout;
-    loop {
-        if file.try_lock().is_ok() {
-            return true;
-        }
+    while file.try_lock().is_err() {
         if Instant::now() >= dl {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    true
+}
+
+fn install_staged_index(tmp: &Path, cp: &Path, common: &Path) -> Option<MappedIndex> {
+    if atomic_replace_file(tmp, cp).is_err() {
+        let _ = fs::remove_file(tmp);
+        return None;
+    }
+    write_repo_meta_sidecar(cp, common);
+    MappedIndex::open(cp)
+}
+
+fn finalize_walk(
+    repo: &RepoContext,
+    mut idx: MappedIndex,
+    hd: &Oid20,
+    walk: &[Oid20],
+    lock: File,
+    budget_dir: Option<&Path>,
+) -> Option<MappedIndex> {
+    if *hd != idx.head_oid && !idx.has_current_walk(repo, hd) {
+        write_worktree_walk_sidecar(repo, hd, walk)?;
+        let _ = idx.wt_walk_cache.take();
+    }
+    drop(lock);
+    if let Some(dir) = budget_dir {
+        enforce_cache_budget_throttled(dir);
+    }
+    idx.has_current_walk(repo, hd).then_some(idx)
+}
+
+#[inline]
+fn has_unindexed_parent_edge(op0: u32, op1: u32) -> bool {
+    (op0 & PARENT_UNINDEXED_BIT) != 0
+        || ((op1 & PARENT_UNINDEXED_BIT) != 0 && (op1 & !PARENT_UNINDEXED_BIT) == NONE_CID)
 }
 
 pub fn load_or_update_index(
@@ -128,301 +172,198 @@ pub fn load_or_update_index(
     if repo.cfg.index_off || repo.cfg.passthrough_only {
         return None;
     }
-    let head_oid = repo.head_oid.filter(|&h| h != ZERO_OID)?;
-    let cache_path = repo.cache_path()?;
-    let mut initial_open = MappedIndex::open(&cache_path);
-    let prev_fp = initial_open.as_ref().map(|m| m.cg_fp);
-    let odb = GitOdb::open_with_verified_fp(&repo.common_git_dir, prev_fp)?;
-    let cg_fp = odb.commit_graph_fingerprint()?;
-    let shallow_fp = compute_shallow_fingerprint(&repo.common_git_dir)?;
-    let is_autowarm_child = env::var_os("ZGIT_AUTOWARM_CHILD").is_some();
-    let check_valid = |m: &MappedIndex| -> bool {
+    let (hd, cp, common) =
+        (repo.head_oid.filter(|&h| h != ZERO_OID)?, repo.cache_path()?, &repo.common_git_dir);
+    let mut init_open = MappedIndex::open(&cp);
+    let odb = GitOdb::open_with_verified_fp(common, init_open.as_ref().map(|m| m.cg_fp))?;
+    let (cg_fp, shallow_fp) =
+        (odb.commit_graph_fingerprint()?, compute_shallow_fingerprint(common)?);
+    let is_autowarm = env::var_os("ZGIT_AUTOWARM_CHILD").is_some();
+    let up_to_date = |m: &MappedIndex| {
         m.cg_fp == cg_fp
-            && m.shallow_fp == shallow_fp
-            && m.has_current_walk(repo, &head_oid)
-            && (!is_autowarm_child
-                || unindexed_commit_ref_tips(repo, &odb, Some(m), None).is_empty())
+            && m.has_current_walk(repo, &hd)
+            && (!is_autowarm || unindexed_commit_ref_tips(repo, &odb, Some(m), None).is_empty())
+    };
+    let check_valid = |m: &MappedIndex| {
+        m.shallow_fp == shallow_fp
+            && up_to_date(m)
             && m.ensure_core_verified()
             && m.ensure_btags_verified()
             && !m.has_corrupt_block()
     };
-
     if !force_rebuild
-        && let Some(m) = initial_open.take()
+        && let Some(m) = init_open.take()
         && check_valid(&m)
     {
         return Some(m);
     }
-    drop(initial_open);
+    drop(init_open);
 
-    let parent_dir = cache_path.parent()?;
+    let parent_dir = cp.parent()?;
     create_private_dir_all(parent_dir).ok()?;
     sweep_stale_cache_temps(parent_dir);
 
-    let lock_file = open_private_rw(&cache_path.with_extension("zgidx.lock"), false).ok()?;
-    let wait = if force_rebuild {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_millis(200)
-    };
-    if !try_lock_bounded(&lock_file, wait) {
-        return MappedIndex::open(&cache_path).filter(check_valid);
+    let lock = open_private_rw(&cp.with_extension("zgidx.lock"), false).ok()?;
+    let wait = if force_rebuild { Duration::from_secs(5) } else { Duration::from_millis(200) };
+    if !try_lock_bounded(&lock, wait) {
+        return MappedIndex::open(&cp).filter(check_valid);
     }
-    let mut existing = if !force_rebuild {
-        if let Some(m) = MappedIndex::open(&cache_path)
-            .filter(|m| m.shallow_fp == shallow_fp && m.verify_words())
-        {
-            if m.cg_fp == cg_fp
-                && m.has_current_walk(repo, &head_oid)
-                && (!is_autowarm_child
-                    || unindexed_commit_ref_tips(repo, &odb, Some(&m), None).is_empty())
-            {
-                return Some(m);
-            }
-            Some(m)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let linked_wt = repo.git_dir != repo.common_git_dir;
-    let mut cg_unchanged_or_verified = existing.as_ref().is_some_and(|prev| {
-        prev.cg_fp == cg_fp || prev_timestamps_and_parents_unchanged(prev, &odb)
-    });
-    if !cg_unchanged_or_verified
-        && let Some(ref prev) = existing
-        && prev_has_pruned_commit(prev, &odb)
-    {
+    let mut existing = (!force_rebuild)
+        .then(|| MappedIndex::open(&cp))
+        .flatten()
+        .filter(|m| m.shallow_fp == shallow_fp && m.verify_words());
+    if let Some(m) = existing.take_if(|m| up_to_date(m)) {
+        return Some(m);
+    }
+
+    let linked_wt = repo.git_dir != *common;
+    let mut cg_ok = existing
+        .as_ref()
+        .is_some_and(|p| p.cg_fp == cg_fp || prev_timestamps_and_parents_unchanged(p, &odb));
+    if !cg_ok && existing.as_ref().is_some_and(|p| prev_has_pruned_commit(p, &odb)) {
         existing = None;
     }
 
-    let (walk_oids, mut missing) = match &existing {
-        Some(prev)
-            if head_oid == prev.head_oid && prev.head_walk_len > 0 && cg_unchanged_or_verified =>
-        {
-            (prev.main_walk_oids(), Vec::new())
-        }
-        Some(prev) if cg_unchanged_or_verified => {
-            let min_ff_ts = ((prev.repo_flags & REPO_FLAG_MAIN_WALK_LINEAR) == 0)
-                .then(|| prev.lookup_oid(&prev.head_oid).map(|c| prev.graph_at(c).2))
-                .flatten();
-            if let Some(in_mem) = prev.try_in_memory_linear_walk(&head_oid) {
-                (in_mem, Vec::new())
-            } else if let Some(mut ff) =
-                try_linear_fast_forward(&odb, head_oid, prev.head_oid, min_ff_ts, 1_000_000)
-            {
-                let m = unique_walk_ordered(&ff, |o| prev.lookup_oid(o).is_none());
-                ff.extend(prev.main_walk_oids());
-                (ff, m)
-            } else {
-                let w = walk_exact_oid(git_bin, global_args, &repo.work_base, &head_oid)?;
-                let m = unique_walk_ordered(&w, |o| prev.lookup_oid(o).is_none());
-                (w, m)
-            }
-        }
-        Some(prev) => {
-            let w = walk_exact_oid(git_bin, global_args, &repo.work_base, &head_oid)?;
-            let m = unique_walk_ordered(&w, |o| prev.lookup_oid(o).is_none());
-            (w, m)
-        }
-        None => {
-            let w = walk_exact_oid(git_bin, global_args, &repo.work_base, &head_oid)?;
-            let m = unique_walk_ordered(&w, |_| true);
-            (w, m)
-        }
+    let min_ff_ts = |prev: &MappedIndex| {
+        ((prev.repo_flags & REPO_FLAG_MAIN_WALK_LINEAR) == 0)
+            .then(|| prev.lookup_oid(&prev.head_oid).map(|c| prev.graph_at(c).2))
+            .flatten()
     };
+    let (walk_oids, mut missing) = existing
+        .as_ref()
+        .filter(|_| cg_ok)
+        .and_then(|prev| {
+            if hd == prev.head_oid && prev.head_walk_len > 0 {
+                return Some((prev.main_walk_oids(), Vec::new()));
+            }
+            if let Some(in_mem) = prev.try_in_memory_linear_walk(&hd) {
+                return Some((in_mem, Vec::new()));
+            }
+            let mut ff = try_linear_fast_forward(&odb, hd, prev.head_oid, min_ff_ts(prev))?;
+            let m = collect_missing_unique(Some(prev), &ff);
+            ff.extend(prev.main_walk_oids());
+            Some((ff, m))
+        })
+        .or_else(|| {
+            let hex = hex_oid(&hd);
+            let w = git_walk_oids(git_bin, global_args, &repo.work_base, |cmd| {
+                cmd.args(["log", "--no-show-signature", "--no-notes", "--no-color"]);
+                cmd.args(["--no-decorate", "--format=%H", &*hex, "--"]);
+            })?;
+            let m = collect_missing_unique(existing.as_ref(), &w);
+            Some((w, m))
+        })?;
     if walk_oids.is_empty()
-        || history_overridden_loose(&repo.common_git_dir)
-        || (!repo.cfg.is_reftable
-            && PackedRefsCache::load(&repo.common_git_dir).has_prefix(b"refs/replace/"))
-        || compute_shallow_fingerprint(&repo.common_git_dir) != Some(shallow_fp)
+        || history_overridden_loose(common)
+        || (!repo.cfg.is_reftable && PackedRefsCache::load(common).has_prefix(b"refs/replace/"))
+        || compute_shallow_fingerprint(common) != Some(shallow_fp)
     {
         return None;
     }
 
-    // Compact `.zgidx` automatically after a repo history rewrite + GC prunes `prev.head_oid`
-    // and orphans >25% AND >2,048 unreachable commits in a primary-worktree index (never
-    // triggered on an orphan branch like `gh-pages` or tag checkout while `prev.head_oid` lives).
+    // Compact `.zgidx` automatically when GC prunes `prev.head_oid` and orphans >25% AND >2,048
+    // unreachable commits in a primary-worktree index.
     if !linked_wt
         && !repo.git_dir.join("BISECT_START").exists()
         && let Some(ref prev) = existing
         && prev.num_commits > 4_096
         && walk_oids.len().saturating_add(2_048) < (prev.num_commits * 3) / 4
-        && !odb.is_in_commit_graph(&prev.head_oid)
-        && odb.read_object_header_info(&prev.head_oid).is_none()
+        && !commit_obj_alive(&odb, &prev.head_oid)
     {
-        existing = None;
-        cg_unchanged_or_verified = false;
-        missing = unique_walk_ordered(&walk_oids, |_| true);
+        (existing, cg_ok, missing) = (None, false, collect_missing_unique(None, &walk_oids));
     }
 
-    let mut extra_tips = unindexed_commit_ref_tips(repo, &odb, existing.as_ref(), Some(&head_oid));
+    let mut extra_tips = unindexed_commit_ref_tips(repo, &odb, existing.as_ref(), Some(&hd));
     if !extra_tips.is_empty() {
-        let mut seen_missing: HashSet<Oid20> = missing.iter().copied().collect();
-        extra_tips.retain(|t| !seen_missing.contains(t));
-        let valid_prev_head = existing
-            .as_ref()
-            .map(|p| p.head_oid)
-            .filter(|o| odb.is_in_commit_graph(o) || odb.read_object_header_info(o).is_some());
+        let pre_seen: HashSet<Oid20> = missing.iter().copied().collect();
+        extra_tips.retain(|t| !pre_seen.contains(t));
+        let prev_hd = existing.as_ref().map(|p| p.head_oid).filter(|o| commit_obj_alive(&odb, o));
         if !extra_tips.is_empty()
-            && let Some(extra_oids) = walk_unindexed_ref_tips(
-                git_bin,
-                global_args,
-                &repo.work_base,
-                &extra_tips,
-                &head_oid,
-                valid_prev_head.as_ref(),
-            )
-        {
-            for oid in extra_oids {
-                if existing
-                    .as_ref()
-                    .is_none_or(|p| p.lookup_oid(&oid).is_none())
-                    && seen_missing.insert(oid)
-                {
-                    missing.push(oid);
+            && let Some(extra) = git_walk_oids(git_bin, global_args, &repo.work_base, |cmd| {
+                cmd.args(["rev-list", "--max-count=65536"]);
+                for tip in &extra_tips {
+                    cmd.arg(hex_oid(tip));
                 }
-            }
+                cmd.arg("--not").arg(hex_oid(&hd));
+                if let Some(ph) = prev_hd.filter(|&o| o != ZERO_OID && o != hd) {
+                    cmd.arg(hex_oid(&ph));
+                }
+                cmd.arg("--");
+            })
+        {
+            extend_missing_unique(&mut missing, existing.as_ref(), extra);
         }
     }
 
-    if missing.is_empty()
-        && existing.as_ref().is_some_and(|p| p.cg_fp == cg_fp)
-        && let Some(mut prev) = existing
-    {
-        if head_oid != prev.head_oid && !prev.has_current_walk(repo, &head_oid) {
-            write_worktree_walk_sidecar(repo, &prev, &head_oid, &walk_oids)?;
-            let _ = prev.wt_walk_cache.take();
+    if missing.is_empty() {
+        if existing.as_ref().is_some_and(|p| p.cg_fp == cg_fp) {
+            return finalize_walk(repo, existing?, &hd, &walk_oids, lock, None);
         }
-        drop(lock_file);
-        return prev.has_current_walk(repo, &head_oid).then_some(prev);
-    }
-
-    if missing.is_empty()
-        && cg_unchanged_or_verified
-        && let Some(ref prev) = existing
-        && prev.shallow_fp == shallow_fp
-        && let Some(staged_tmp) =
-            stage_cg_fp_refresh_only(&cache_path, prev, cg_fp, odb.has_commit_graph())
-    {
-        drop(existing);
-        if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
-            let _ = fs::remove_file(&staged_tmp);
-            return None;
+        if cg_ok
+            && let Some(ref prev) = existing
+            && prev.shallow_fp == shallow_fp
+            && let Some(tmp) = stage_cg_fp_refresh_only(&cp, prev, cg_fp, odb.has_commit_graph())
+        {
+            drop(existing);
+            let idx = install_staged_index(&tmp, &cp, common)?;
+            return finalize_walk(repo, idx, &hd, &walk_oids, lock, None);
         }
-        write_repo_meta_sidecar(&cache_path, &repo.common_git_dir);
-        let mut reopened = MappedIndex::open(&cache_path)?;
-        if head_oid != reopened.head_oid && !reopened.has_current_walk(repo, &head_oid) {
-            write_worktree_walk_sidecar(repo, &reopened, &head_oid, &walk_oids)?;
-            let _ = reopened.wt_walk_cache.take();
-        }
-        drop(lock_file);
-        return reopened
-            .has_current_walk(repo, &head_oid)
-            .then_some(reopened);
     }
 
     let (main_head, main_walk) = match (&existing, linked_wt) {
-        (Some(prev), true) => {
-            // If `main` (`common_git_dir/HEAD`) fast-forwarded linearly while agents are running
-            // in linked worktrees, advance `(main_head, main_walk)` seamlessly!
-            let min_ff_ts = ((prev.repo_flags & REPO_FLAG_MAIN_WALK_LINEAR) == 0)
-                .then(|| prev.lookup_oid(&prev.head_oid).map(|c| prev.graph_at(c).2))
-                .flatten();
-            if cg_unchanged_or_verified
-                && let Some(ch) = resolve_worktree_head_raw(
-                    &repo.common_git_dir,
-                    &repo.common_git_dir,
-                    &repo.packed_refs,
-                )
-                && ch != ZERO_OID
-                && ch != prev.head_oid
-                && let Some(mut trunk_ff) =
-                    try_linear_fast_forward(&odb, ch, prev.head_oid, min_ff_ts, 1_000_000)
-            {
-                let mut seen_missing: HashSet<Oid20> = missing.iter().copied().collect();
-                for &oid in &trunk_ff {
-                    if prev.lookup_oid(&oid).is_none() && seen_missing.insert(oid) {
-                        missing.push(oid);
-                    }
-                }
-                trunk_ff.extend(prev.main_walk_oids());
-                (ch, trunk_ff)
-            } else {
-                (prev.head_oid, prev.main_walk_oids())
-            }
-        }
+        (Some(prev), true) => cg_ok
+            .then(|| {
+                let ch = resolve_worktree_head_raw(common, common, &repo.packed_refs)
+                    .filter(|&ch| ch != ZERO_OID && ch != prev.head_oid)?;
+                let mut ff = try_linear_fast_forward(&odb, ch, prev.head_oid, min_ff_ts(prev))?;
+                extend_missing_unique(&mut missing, Some(prev), ff.iter().copied());
+                ff.extend(prev.main_walk_oids());
+                Some((ch, ff))
+            })
+            .flatten()
+            .unwrap_or_else(|| (prev.head_oid, prev.main_walk_oids())),
         (Some(prev), false)
-            if cg_unchanged_or_verified
-                && head_oid != prev.head_oid
+            if cg_ok
+                && hd != prev.head_oid
                 && repo.git_dir.join("BISECT_START").exists()
-                && prev.lookup_oid(&head_oid).is_some() =>
+                && prev.lookup_oid(&hd).is_some() =>
         {
             (prev.head_oid, prev.main_walk_oids())
         }
-        _ => (head_oid, walk_oids.clone()),
+        _ => (hd, walk_oids.clone()),
     };
-    let staged_tmp = stage_index_with_retry(
-        (&cache_path, &repo.common_git_dir),
+    let tmp = stage_with_retry(
+        (&cp, common),
         existing.as_ref(),
-        &missing,
-        &main_walk,
-        &main_head,
-        (cg_fp, shallow_fp),
-        &odb,
+        (&missing, &main_walk, &main_head),
+        (&odb, cg_fp, shallow_fp),
     )?;
     drop(existing);
-    if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
-        let _ = fs::remove_file(&staged_tmp);
-        return None;
-    }
-    write_repo_meta_sidecar(&cache_path, &repo.common_git_dir);
-    let mut reopened = MappedIndex::open(&cache_path)?;
-    if head_oid != reopened.head_oid && !reopened.has_current_walk(repo, &head_oid) {
-        write_worktree_walk_sidecar(repo, &reopened, &head_oid, &walk_oids)?;
-        let _ = reopened.wt_walk_cache.take();
-    }
-    drop(lock_file);
-    enforce_cache_budget_throttled(parent_dir);
-    reopened
-        .has_current_walk(repo, &head_oid)
-        .then_some(reopened)
+    let reopened = install_staged_index(&tmp, &cp, common)?;
+    finalize_walk(repo, reopened, &hd, &walk_oids, lock, Some(parent_dir))
 }
 
 fn prev_has_pruned_commit(prev: &MappedIndex, odb: &GitOdb) -> bool {
-    if !prev.ensure_core_verified() {
-        return true;
-    }
-    (0..prev.num_commits).any(|cid| {
-        let oid = prev.oid_at(cid);
-        !odb.is_in_commit_graph(&oid) && odb.read_object_header_info(&oid).is_none()
-    })
+    !prev.ensure_core_verified()
+        || (0..prev.num_commits).any(|cid| !commit_obj_alive(odb, &prev.oid_at(cid)))
 }
 
 pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &GitOdb) -> bool {
     if !prev.ensure_core_verified() {
         return false;
     }
-    let has_cg_now = odb.has_commit_graph();
-    let had_cg_prev = (prev.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0;
+    let (has_cg_now, had_cg_prev) =
+        (odb.has_commit_graph(), (prev.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0);
     if !has_cg_now && !had_cg_prev {
-        for cid in 0..prev.num_commits {
+        return !(0..prev.num_commits).any(|cid| {
             let (op0, op1, _) = prev.graph_at(cid);
-            let had_unindexed_parent = (op0 & PARENT_UNINDEXED_BIT) != 0
-                || ((op1 & PARENT_UNINDEXED_BIT) != 0 && (op1 & !PARENT_UNINDEXED_BIT) == NONE_CID);
-            if had_unindexed_parent {
-                return false;
-            }
-        }
-        return !prev_has_pruned_commit(prev, odb);
+            has_unindexed_parent_edge(op0, op1)
+        }) && !prev_has_pruned_commit(prev, odb);
     }
     let mut uncovered = 0usize;
     for cid in 0..prev.num_commits {
         let (op0, op1, ots) = prev.graph_at(cid);
-        let had_unindexed_parent = (op0 & PARENT_UNINDEXED_BIT) != 0
-            || ((op1 & PARENT_UNINDEXED_BIT) != 0 && (op1 & !PARENT_UNINDEXED_BIT) == NONE_CID);
-        if had_unindexed_parent {
+        if has_unindexed_parent_edge(op0, op1) {
             return false;
         }
         let oid = prev.oid_at(cid);
@@ -432,10 +373,7 @@ pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &Gi
                 return false;
             }
         }
-        let Some(meta) = odb.read_commit_meta_only(&oid) else {
-            return false;
-        };
-        if meta.commit_time.min(super::TS34_MASK) != ots {
+        if odb.read_commit_meta_only(&oid).is_none_or(|m| m.commit_time.min(TS34_MASK) != ots) {
             return false;
         }
     }
@@ -443,134 +381,35 @@ pub(super) fn prev_timestamps_and_parents_unchanged(prev: &MappedIndex, odb: &Gi
 }
 
 fn stage_cg_fp_refresh_only(
-    cache_path: &Path,
+    cp: &Path,
     prev: &MappedIndex,
     cg_fp: u32,
-    has_commit_graph: bool,
+    has_cg: bool,
 ) -> Option<PathBuf> {
     if prev.mmap.len() < HEADER_LEN {
         return None;
     }
-    let new_repo_flags = if has_commit_graph {
+    let rflags = if has_cg {
         prev.repo_flags | REPO_FLAG_HAD_COMMIT_GRAPH
     } else {
         prev.repo_flags & !REPO_FLAG_HAD_COMMIT_GRAPH
     };
-    let hdr_tag = keyed_header_tag(
+    let hdr = encode_zgidx_header(
         &prev.secret,
-        HeaderTagFields {
-            format_version: FORMAT_VERSION,
-            nc: prev.num_commits,
-            hw: prev.head_walk_len,
-            bw: prev.bitset_words_len,
-            head: &prev.head_oid,
-            core_tag: prev.core_tag,
-            words_tag: prev.words_tag,
-            cg_fp,
-            repo_flags: new_repo_flags,
-            shallow_fp: prev.shallow_fp,
-        },
+        (prev.num_commits, prev.head_walk_len, prev.bitset_words_len),
+        &prev.head_oid,
+        (prev.core_tag, prev.words_tag),
+        (cg_fp, rflags, prev.shallow_fp),
     );
-    let mut header = [0u8; HEADER_LEN];
-    header.copy_from_slice(&prev.mmap[..HEADER_LEN]);
-    header[44..52].copy_from_slice(&hdr_tag.to_le_bytes());
-    header[68..72].copy_from_slice(&cg_fp.to_le_bytes());
-    header[72..76].copy_from_slice(&new_repo_flags.to_le_bytes());
-    let mut src = open_private_ro(cache_path)?;
-    let (mut f, tmp) = open_private_temp(cache_path, "zgidx").ok()?;
-    let ok = (|| -> Option<()> {
-        let copied = std::io::copy(&mut src, &mut f).ok()?;
-        if copied != prev.mmap.len() as u64 {
-            return None;
-        }
-        write_all_at_file(&f, &header, 0).ok()?;
-        sync_if_background(&f).ok()
-    })();
-    drop(src);
-    drop(f);
-    if ok.is_none() {
+    let (mut src, (mut f, tmp)) = (open_private_ro(cp)?, open_private_temp(cp, "zgidx").ok()?);
+    let ok = std::io::copy(&mut src, &mut f).ok() == Some(prev.mmap.len() as u64)
+        && write_all_at_file(&f, &hdr, 0).is_ok()
+        && sync_if_background(&f).is_ok();
+    drop((src, f));
+    if !ok {
         let _ = fs::remove_file(&tmp);
-        return None;
     }
-    Some(tmp)
-}
-
-fn stage_index_with_retry(
-    (cache_path, common_git_dir): (&Path, &Path),
-    existing: Option<&MappedIndex>,
-    missing: &[Oid20],
-    main_walk: &[Oid20],
-    main_head: &Oid20,
-    (cg_fp, shallow_fp): (u32, u32),
-    odb: &GitOdb,
-) -> Option<PathBuf> {
-    let refresh_0 = existing.is_some_and(|p| p.cg_fp != cg_fp);
-    match stream_build_and_write_index(
-        cache_path,
-        existing,
-        missing,
-        main_walk,
-        main_head,
-        (cg_fp, shallow_fp),
-        (odb, refresh_0, false),
-    ) {
-        StreamBuildOutcome::Staged(t) => Some(t),
-        StreamBuildOutcome::MissingObject => {
-            if compute_shallow_fingerprint(common_git_dir) != Some(shallow_fp) {
-                return None;
-            }
-            let fresh_odb = GitOdb::open(common_git_dir)?;
-            let fresh_fp = fresh_odb.commit_graph_fingerprint()?;
-            let refresh_1 = existing.is_some_and(|p| p.cg_fp != fresh_fp);
-            match stream_build_and_write_index(
-                cache_path,
-                existing,
-                missing,
-                main_walk,
-                main_head,
-                (fresh_fp, shallow_fp),
-                (&fresh_odb, refresh_1, true),
-            ) {
-                StreamBuildOutcome::Staged(t) => Some(t),
-                _ => None,
-            }
-        }
-        StreamBuildOutcome::Failed => None,
-    }
-}
-
-struct SavedQueryPolicy {
-    rename_warn_mask: u16,
-    meta_probe: Option<CompiledProbe>,
-    meta_icase: bool,
-    exclude_merges: bool,
-    only_merges: bool,
-    min_commit_ts: Option<u64>,
-    max_commit_ts: Option<u64>,
-}
-
-impl SavedQueryPolicy {
-    fn capture(m: &MappedIndex) -> Self {
-        Self {
-            rename_warn_mask: m.rename_warn_mask,
-            meta_probe: m.meta_probe.clone(),
-            meta_icase: m.meta_icase,
-            exclude_merges: m.exclude_merges,
-            only_merges: m.only_merges,
-            min_commit_ts: m.min_commit_ts,
-            max_commit_ts: m.max_commit_ts,
-        }
-    }
-
-    fn restore_onto(&self, m: &mut MappedIndex) {
-        m.rename_warn_mask = self.rename_warn_mask;
-        m.meta_probe.clone_from(&self.meta_probe);
-        m.meta_icase = self.meta_icase;
-        m.exclude_merges = self.exclude_merges;
-        m.only_merges = self.only_merges;
-        m.min_commit_ts = self.min_commit_ts;
-        m.max_commit_ts = self.max_commit_ts;
-    }
+    ok.then_some(tmp)
 }
 
 pub fn ensure_oids_indexed(
@@ -578,69 +417,83 @@ pub fn ensure_oids_indexed(
     current: MappedIndex,
     walked: &[Oid20],
 ) -> Option<MappedIndex> {
-    let saved = SavedQueryPolicy::capture(&current);
-    let inline_cap = if (current.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0 {
-        256
-    } else {
-        64
+    let (s_probe, s_fl, s_ts) = (
+        current.meta_probe.clone(),
+        (current.rename_warn_mask, current.meta_icase, current.exclude_merges, current.only_merges),
+        (current.min_commit_ts, current.max_commit_ts),
+    );
+    let restore = |m: &mut MappedIndex| {
+        m.meta_probe.clone_from(&s_probe);
+        (m.rename_warn_mask, m.meta_icase, m.exclude_merges, m.only_merges) = s_fl;
+        (m.min_commit_ts, m.max_commit_ts) = s_ts;
     };
-    if unique_walk_ordered(walked, |o| current.lookup_oid(o).is_none()).len() <= inline_cap {
+    let inline_cap = if (current.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0 { 256 } else { 64 };
+    if collect_missing_unique(Some(&current), walked).len() <= inline_cap {
         return Some(current);
     }
-    let Some(cache_path) = repo.cache_path() else {
+    let Some(cp) = repo.cache_path() else { return Some(current) };
+    let Ok(lock) = open_private_rw(&cp.with_extension("zgidx.lock"), false) else {
         return Some(current);
     };
-    let Ok(lock_file) = open_private_rw(&cache_path.with_extension("zgidx.lock"), false) else {
-        return Some(current);
-    };
-    if lock_file.try_lock().is_err() {
+    if lock.try_lock().is_err() {
         return Some(current);
     }
-    let odb = GitOdb::open_with_verified_fp(&repo.common_git_dir, Some(current.cg_fp))?;
-    let cg_fp = odb.commit_graph_fingerprint()?;
-    let shallow_fp = compute_shallow_fingerprint(&repo.common_git_dir)?;
-    let mut latest = match MappedIndex::open(&cache_path)
-        .filter(|m| m.cg_fp == cg_fp && m.shallow_fp == shallow_fp && m.verify_words())
-    {
+    let common = &repo.common_git_dir;
+    let odb = GitOdb::open_with_verified_fp(common, Some(current.cg_fp))?;
+    let (cg_fp, shallow_fp) =
+        (odb.commit_graph_fingerprint()?, compute_shallow_fingerprint(common)?);
+    let matches_fp =
+        |m: &MappedIndex| m.cg_fp == cg_fp && m.shallow_fp == shallow_fp && m.verify_words();
+    let mut latest = match MappedIndex::open(&cp).filter(matches_fp) {
         Some(m) => {
             drop(current);
             m
         }
-        None if current.cg_fp == cg_fp
-            && current.shallow_fp == shallow_fp
-            && current.verify_words() =>
-        {
-            current
-        }
+        None if matches_fp(&current) => current,
         None => return None,
     };
-    saved.restore_onto(&mut latest);
-    let missing = unique_walk_ordered(walked, |o| latest.lookup_oid(o).is_none());
+    restore(&mut latest);
+    let missing = collect_missing_unique(Some(&latest), walked);
     if missing.is_empty() {
         return Some(latest);
     }
-    let main_walk = latest.main_walk_oids();
-    let head_oid = latest.head_oid;
-    let staged_tmp = stage_index_with_retry(
-        (&cache_path, &repo.common_git_dir),
+    let (main_walk, head_oid) = (latest.main_walk_oids(), latest.head_oid);
+    let tmp = stage_with_retry(
+        (&cp, common),
         Some(&latest),
-        &missing,
-        &main_walk,
-        &head_oid,
-        (cg_fp, shallow_fp),
-        &odb,
+        (&missing, &main_walk, &head_oid),
+        (&odb, cg_fp, shallow_fp),
     )?;
     drop(latest);
-    if atomic_replace_file(&staged_tmp, &cache_path).is_err() {
-        let _ = fs::remove_file(&staged_tmp);
-        return None;
+    let mut reopened = install_staged_index(&tmp, &cp, common)?;
+    drop(lock);
+    restore(&mut reopened);
+    Some(reopened)
+}
+
+fn walk_linear_p0_until(
+    odb: &GitOdb,
+    mut cur: Oid20,
+    max_steps: usize,
+    mut stop: impl FnMut(&Oid20, usize) -> Option<bool>,
+    mut check_ts: impl FnMut(u64) -> bool,
+) -> Option<(Vec<Oid20>, Oid20)> {
+    let mut chain = Vec::new();
+    for step in 0..=max_steps {
+        if stop(&cur, chain.len())? {
+            return Some((chain, cur));
+        }
+        if step == max_steps {
+            return None;
+        }
+        let meta = odb.read_commit_meta_only(&cur)?;
+        if meta.p1.is_some() || meta.extra_parents || !check_ts(meta.commit_time) {
+            return None;
+        }
+        chain.push(cur);
+        cur = meta.p0?;
     }
-    write_repo_meta_sidecar(&cache_path, &repo.common_git_dir);
-    drop(lock_file);
-    MappedIndex::open(&cache_path).map(|mut m| {
-        saved.restore_onto(&mut m);
-        m
-    })
+    None
 }
 
 pub(super) fn pending_head_tips_for_index(
@@ -648,37 +501,29 @@ pub(super) fn pending_head_tips_for_index(
     m: &MappedIndex,
     head: &Oid20,
 ) -> Option<(Vec<Oid20>, Oid20)> {
-    if m.cg_fp != repo.cached_odb_meta_fp()? || m.shallow_fp != repo.cached_shallow_fp()? {
-        return None;
-    }
-    if m.lookup_oid(head).is_some() {
+    if m.cg_fp != repo.cached_odb_meta_fp()?
+        || m.shallow_fp != repo.cached_shallow_fp()?
+        || m.lookup_oid(head).is_some()
+    {
         return None;
     }
     let odb = GitOdb::open_fast(&repo.common_git_dir)?;
-    let max_pending = if odb.has_commit_graph() { 256 } else { 64 };
-    let mut cur = *head;
-    let mut chain = Vec::new();
-    let mut prev_child_ts = u64::MAX;
-    for _ in 0..max_pending {
-        if let Some(base_cid) = m.lookup_oid(&cur) {
-            let (_, _, base_ts) = m.graph_at(base_cid);
-            return (!chain.is_empty() && prev_child_ts >= base_ts).then_some((chain, cur));
-        }
-        let meta = odb.read_commit_meta_only(&cur)?;
-        if meta.p1.is_some()
-            || meta.extra_parents
-            || meta.commit_time > super::TS34_MASK
-            || meta.commit_time > prev_child_ts
-        {
-            return None;
-        }
-        prev_child_ts = meta.commit_time;
-        chain.push(cur);
-        cur = meta.p0?;
-    }
-    let base_cid = m.lookup_oid(&cur)?;
-    let (_, _, base_ts) = m.graph_at(base_cid);
-    (!chain.is_empty() && prev_child_ts >= base_ts).then_some((chain, cur))
+    let max_p = if odb.has_commit_graph() { 256 } else { 64 };
+    let prev_ts = std::cell::Cell::new(u64::MAX);
+    walk_linear_p0_until(
+        &odb,
+        *head,
+        max_p,
+        |cur, len| match m.lookup_oid(cur) {
+            Some(c) => (len > 0 && prev_ts.get() >= m.graph_at(c).2).then_some(true),
+            None => Some(false),
+        },
+        |ts| {
+            let ok = ts <= TS34_MASK && ts <= prev_ts.get();
+            prev_ts.set(ts);
+            ok
+        },
+    )
 }
 
 pub fn open_pending_head_window(
@@ -688,40 +533,21 @@ pub fn open_pending_head_window(
     if repo.cfg.index_off || repo.cfg.passthrough_only {
         return None;
     }
-    let cp = repo.cache_path()?;
-    let m = MappedIndex::open(&cp)?;
+    let m = MappedIndex::open(&repo.cache_path()?)?;
     let (chain, base_oid) = pending_head_tips_for_index(repo, &m, head)?;
     Some((chain, base_oid, m))
 }
 
 fn try_linear_fast_forward(
     odb: &GitOdb,
-    mut cur: Oid20,
+    cur: Oid20,
     target: Oid20,
-    min_target_ts: Option<u64>,
-    max_steps: usize,
+    min_ts: Option<u64>,
 ) -> Option<Vec<Oid20>> {
-    if target == ZERO_OID {
-        return None;
-    }
-    let mut chain = Vec::new();
-    for _ in 0..max_steps {
-        if cur == target {
-            return Some(chain);
-        }
-        let meta = odb.read_commit_meta_only(&cur)?;
-        if meta.p1.is_some() || meta.extra_parents {
-            return None;
-        }
-        if let Some(min_ts) = min_target_ts
-            && meta.commit_time < min_ts
-        {
-            return None;
-        }
-        chain.push(cur);
-        cur = meta.p0?;
-    }
-    (cur == target).then_some(chain)
+    let ok_ts = |ts| min_ts.is_none_or(|lo| ts >= lo);
+    (target != ZERO_OID)
+        .then(|| walk_linear_p0_until(odb, cur, 1_000_000, |c, _| Some(*c == target), ok_ts))?
+        .map(|(chain, _)| chain)
 }
 
 fn unindexed_commit_ref_tips(
@@ -730,143 +556,70 @@ fn unindexed_commit_ref_tips(
     prev: Option<&MappedIndex>,
     skip_head: Option<&Oid20>,
 ) -> Vec<Oid20> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_tip = |raw_oid: Oid20| {
-        if raw_oid == ZERO_OID
-            || skip_head == Some(&raw_oid)
-            || prev.is_some_and(|p| p.lookup_oid(&raw_oid).is_some())
+    let (mut out, mut seen, common) = (Vec::new(), HashSet::new(), &repo.common_git_dir);
+    let fresh =
+        |o: &Oid20| skip_head != Some(o) && !prev.is_some_and(|p| p.lookup_oid(o).is_some());
+    let mut push_tip = |raw: Oid20| {
+        if raw != ZERO_OID
+            && fresh(&raw)
+            && let Some(peeled) = odb.peel_any_tag(&raw).filter(fresh)
+            && seen.insert(peeled)
+            && odb.read_commit(&peeled).is_some()
         {
-            return;
-        }
-        let Some(peeled) = odb.peel_any_tag(&raw_oid) else {
-            return;
-        };
-        if skip_head == Some(&peeled)
-            || prev.is_some_and(|p| p.lookup_oid(&peeled).is_some())
-            || !seen.insert(peeled)
-        {
-            return;
-        }
-        if odb.read_commit(&peeled).is_some() {
             out.push(peeled);
         }
     };
-
-    // Always index priority trunk refs (`main`, `master`, `origin/main`, primary `HEAD`) even when
-    // a high-velocity repo has thousands of agent/PR refs (`refs.len() > 512`).
-    if let Some(ch) = resolve_worktree_head_raw(
-        &repo.common_git_dir,
-        &repo.common_git_dir,
-        &repo.packed_refs,
-    ) {
+    if let Some(ch) = resolve_worktree_head_raw(common, common, &repo.packed_refs) {
         push_tip(ch);
     }
-    for prio_ref in [
-        "refs/heads/main",
-        "refs/heads/master",
-        "refs/remotes/origin/main",
-        "refs/remotes/origin/master",
-    ] {
-        if let Ok(Some(oid)) = repo.resolve_exact_ref_unpeeled(prio_ref) {
+    for sub in ["heads/main", "heads/master", "remotes/origin/main", "remotes/origin/master"] {
+        if let Ok(Some(oid)) = repo.resolve_exact_ref_unpeeled(&format!("refs/{sub}")) {
             push_tip(oid);
         }
     }
-
-    if let Some(refs) = repo.list_refs_under_prefix("refs/")
-        && refs.len() <= 512
-    {
+    if let Some(refs) = repo.list_refs_under_prefix("refs/").filter(|r| r.len() <= 512) {
         for (name, raw_oid) in refs {
-            if name.starts_with("refs/bisect/")
-                || name.starts_with("refs/rewritten/")
-                || name.starts_with("refs/worktree/")
+            if !["refs/bisect/", "refs/rewritten/", "refs/worktree/"]
+                .iter()
+                .any(|p| name.starts_with(p))
             {
-                continue;
+                push_tip(raw_oid);
             }
-            push_tip(raw_oid);
         }
     }
     let mut wt_checked = 0usize;
     let _ = for_each_other_worktree_head(repo, false, |hd| {
-        if wt_checked >= 64 {
-            return Some(());
+        if wt_checked < 64 {
+            wt_checked += 1;
+            push_tip(hd);
         }
-        wt_checked += 1;
-        push_tip(hd);
         Some(())
     });
     out
 }
 
-fn walk_unindexed_ref_tips(
+fn git_walk_oids(
     git_bin: &Path,
     global_args: &[OsString],
     work_base: &Path,
-    tips: &[Oid20],
-    head_oid: &Oid20,
-    prev_head_oid: Option<&Oid20>,
+    setup: impl FnOnce(&mut Command),
 ) -> Option<Vec<Oid20>> {
-    if tips.is_empty() {
-        return Some(Vec::new());
-    }
     let mut cmd = Command::new(git_bin);
     apply_git_context(&mut cmd, global_args, work_base);
-    cmd.args(["--no-pager", "rev-list", "--max-count=65536"]);
-    for tip in tips {
-        cmd.arg(hex_oid(tip));
-    }
-    cmd.arg("--not");
-    cmd.arg(hex_oid(head_oid));
-    if let Some(ph) = prev_head_oid.filter(|&&o| o != ZERO_OID && o != *head_oid) {
-        cmd.arg(hex_oid(ph));
-    }
-    cmd.arg("--");
-    spawn_and_read_child_oids(&mut cmd)
-}
-
-fn spawn_and_read_child_oids(cmd: &mut Command) -> Option<Vec<Oid20>> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::with_capacity(65_536, stdout);
-    let mut line = Vec::with_capacity(64);
-    let mut out = Vec::new();
+    cmd.arg("--no-pager");
+    setup(&mut cmd);
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut reader = BufReader::with_capacity(65_536, child.stdout.take()?);
+    let (mut line, mut out) = (Vec::with_capacity(64), Vec::new());
     while reader.read_until(b'\n', &mut line).ok()? > 0 {
-        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        if let Some(oid) = parse_hex_oid(trimmed) {
+        let s = line.strip_suffix(b"\n").unwrap_or(&line);
+        if let Some(oid) = parse_hex_oid(s.strip_suffix(b"\r").unwrap_or(s)) {
             out.push(oid);
         }
         line.clear();
     }
     child.wait().ok()?.success().then_some(out)
-}
-
-fn walk_exact_oid(
-    git_bin: &Path,
-    global_args: &[OsString],
-    work_base: &Path,
-    head_oid: &Oid20,
-) -> Option<Vec<Oid20>> {
-    let hex = hex_oid(head_oid);
-    let mut cmd = Command::new(git_bin);
-    apply_git_context(&mut cmd, global_args, work_base);
-    cmd.args([
-        "--no-pager",
-        "log",
-        "--no-show-signature",
-        "--no-notes",
-        "--no-color",
-        "--no-decorate",
-        "--format=%H",
-        &*hex,
-        "--",
-    ]);
-    spawn_and_read_child_oids(&mut cmd)
 }
 
 fn bsearch_oid_table(oids_bytes: &[u8], num_commits: usize, target: &Oid20) -> Option<u32> {
@@ -882,27 +635,36 @@ fn bsearch_oid_table(oids_bytes: &[u8], num_commits: usize, target: &Oid20) -> O
     None
 }
 
+#[inline]
 fn remap_parent_cid(raw: u32, prev_to_new: &[u32]) -> Option<u32> {
-    let unidx = raw & PARENT_UNINDEXED_BIT;
     let cid = raw & !PARENT_UNINDEXED_BIT;
-    let mapped = if cid == NONE_CID {
-        NONE_CID
-    } else {
-        *prev_to_new.get(cid as usize)?
-    };
-    Some(mapped | unidx)
+    let mapped = if cid == NONE_CID { NONE_CID } else { *prev_to_new.get(cid as usize)? };
+    Some(mapped | (raw & PARENT_UNINDEXED_BIT))
 }
 
-struct BlockWordsWriter<W: Write> {
-    bw: BufWriter<W>,
+#[inline]
+fn emit_words_block(
+    bw: &mut BufWriter<File>,
+    tags: &mut Vec<u64>,
+    secret: &[u8; 32],
+    le_words: &[u64],
+) -> Option<()> {
+    let bytes =
+        unsafe { std::slice::from_raw_parts(le_words.as_ptr() as *const u8, le_words.len() * 8) };
+    tags.push(keyed_fast_hash64(secret, bytes));
+    bw.write_all(bytes).ok()
+}
+
+struct BlockWordsWriter {
+    bw: BufWriter<File>,
     secret: [u8; 32],
     buf: Vec<u64>,
     block_tags: Vec<u64>,
     total_words: usize,
 }
 
-impl<W: Write> BlockWordsWriter<W> {
-    fn new(inner: W, secret: [u8; 32]) -> Self {
+impl BlockWordsWriter {
+    fn new(inner: File, secret: [u8; 32]) -> Self {
         Self {
             bw: BufWriter::with_capacity(262_144, inner),
             secret,
@@ -910,14 +672,6 @@ impl<W: Write> BlockWordsWriter<W> {
             block_tags: Vec::new(),
             total_words: 0,
         }
-    }
-
-    fn flush_block_slice(&mut self, le_words: &[u64]) -> Option<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(le_words.as_ptr() as *const u8, le_words.len() * 8)
-        };
-        self.block_tags.push(keyed_fast_hash64(&self.secret, bytes));
-        self.bw.write_all(bytes).ok()
     }
 
     fn push_words(&mut self, slice: &[u64], raw_is_le: bool) -> Option<()> {
@@ -928,43 +682,33 @@ impl<W: Write> BlockWordsWriter<W> {
                 && (cfg!(target_endian = "little") || raw_is_le)
                 && slice.len() - idx >= WORDS_BLOCK_U64
             {
-                self.flush_block_slice(&slice[idx..idx + WORDS_BLOCK_U64])?;
+                let blk = &slice[idx..idx + WORDS_BLOCK_U64];
+                emit_words_block(&mut self.bw, &mut self.block_tags, &self.secret, blk)?;
                 idx += WORDS_BLOCK_U64;
                 continue;
             }
-            let space = WORDS_BLOCK_U64 - self.buf.len();
-            let take = space.min(slice.len() - idx);
+            let take = (WORDS_BLOCK_U64 - self.buf.len()).min(slice.len() - idx);
             #[cfg(target_endian = "little")]
             {
                 let _ = raw_is_le;
                 self.buf.extend_from_slice(&slice[idx..idx + take]);
             }
             #[cfg(not(target_endian = "little"))]
-            {
-                for &w in &slice[idx..idx + take] {
-                    self.buf.push(if raw_is_le { w } else { w.to_le() });
-                }
+            for &w in &slice[idx..idx + take] {
+                self.buf.push(if raw_is_le { w } else { w.to_le() });
             }
             idx += take;
             if self.buf.len() == WORDS_BLOCK_U64 {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, WORDS_BLOCK_U64 * 8)
-                };
-                self.block_tags.push(keyed_fast_hash64(&self.secret, bytes));
-                self.bw.write_all(bytes).ok()?;
+                emit_words_block(&mut self.bw, &mut self.block_tags, &self.secret, &self.buf)?;
                 self.buf.clear();
             }
         }
         Some(())
     }
 
-    fn finish(mut self) -> Option<(W, u64, usize)> {
+    fn finish(mut self) -> Option<(File, u64, usize)> {
         if !self.buf.is_empty() {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.buf.len() * 8)
-            };
-            self.block_tags.push(keyed_fast_hash64(&self.secret, bytes));
-            self.bw.write_all(bytes).ok()?;
+            emit_words_block(&mut self.bw, &mut self.block_tags, &self.secret, &self.buf)?;
             self.buf.clear();
         }
         let mut btags_bytes = Vec::with_capacity(self.block_tags.len() * 8);
@@ -974,541 +718,386 @@ impl<W: Write> BlockWordsWriter<W> {
         self.bw.write_all(&btags_bytes).ok()?;
         self.bw.flush().ok()?;
         let words_tag = keyed_fast_hash64(&self.secret, &btags_bytes);
-        let inner = self.bw.into_inner().ok()?;
-        Some((inner, words_tag, self.total_words))
+        Some((self.bw.into_inner().ok()?, words_tag, self.total_words))
     }
 }
 
-fn stream_build_and_write_index(
-    cache_path: &Path,
-    prev: Option<&MappedIndex>,
-    missing_walk_ordered: &[Oid20],
-    head_walk_oids: &[Oid20],
-    head_oid: &Oid20,
-    (cg_fp, shallow_fp): (u32, u32),
-    (odb, refresh_ts, allow_missing_objects): (&GitOdb, bool, bool),
-) -> StreamBuildOutcome {
-    if *head_oid == ZERO_OID || head_walk_oids.is_empty() {
-        return StreamBuildOutcome::Failed;
-    }
-    let Some(secret) = cache_secret_for_file(cache_path) else {
-        return StreamBuildOutcome::Failed;
-    };
-    let prev_len = prev.map_or(0, |p| p.num_commits);
-    let Some(num_commits) = prev_len.checked_add(missing_walk_ordered.len()) else {
-        return StreamBuildOutcome::Failed;
-    };
-    if num_commits == 0 || num_commits >= NONE_CID as usize {
-        return StreamBuildOutcome::Failed;
-    }
-
-    let oids_off = HEADER_LEN;
-    let Some((meta_off, graph_off, walk_off, words_off, table_len)) = (|| {
-        let mo = super::checked_align8(oids_off.checked_add(num_commits.checked_mul(20)?)?)?;
-        let go = super::checked_align8(mo.checked_add(num_commits.checked_mul(8)?)?)?;
-        let wo = super::checked_align8(go.checked_add(num_commits.checked_mul(16)?)?)?;
-        let wdo = super::checked_align8(wo.checked_add(head_walk_oids.len().checked_mul(4)?)?)?;
-        let tlen = wdo.checked_sub(oids_off)?;
-        Some((mo, go, wo, wdo, tlen))
-    })() else {
-        return StreamBuildOutcome::Failed;
-    };
-
-    let Ok((mut raw_f, tmp)) = open_private_temp(cache_path, "zgidx") else {
-        return StreamBuildOutcome::Failed;
-    };
-    if raw_f.seek(SeekFrom::Start(words_off as u64)).is_err() {
-        drop(raw_f);
-        let _ = fs::remove_file(&tmp);
-        return StreamBuildOutcome::Failed;
-    }
-
-    let mut writer = BlockWordsWriter::new(raw_f, secret);
-    let mut built_metas: Vec<BuiltCommitMeta> = Vec::with_capacity(missing_walk_ordered.len());
-    let mut repo_flags: u32 = prev.map_or(0, |p| {
-        p.repo_flags
-            & !(REPO_FLAG_CLOCK_SKEW
-                | REPO_FLAG_HAD_COMMIT_GRAPH
-                | REPO_FLAG_MAIN_WALK_LINEAR
-                | REPO_FLAG_COMPLETE_DAG)
-    });
-    if odb.has_commit_graph() {
-        repo_flags |= REPO_FLAG_HAD_COMMIT_GRAPH;
-    }
-
-    let mut consume_one = |bc: BuiltCommit| -> bool {
-        let w_off = writer.total_words;
-        let nw = bc.words.len();
-        if (w_off as u64) >= (1u64 << 34)
-            || (nw as u64) >= (1u64 << 19)
-            || writer.push_words(&bc.words, false).is_none()
-        {
-            return false;
+fn build_commit_batches(
+    odb: &GitOdb,
+    (oids, allow_missing, chunk_sz): (&[Oid20], bool, usize),
+    (next_idx, abort, missing_obj): (&AtomicUsize, &AtomicBool, &AtomicBool),
+    mut emit_batch: impl FnMut(Vec<BuiltCommit>) -> bool,
+) {
+    while !abort.load(AtomicOrdering::Relaxed) {
+        let base = next_idx.fetch_add(chunk_sz, AtomicOrdering::Relaxed);
+        if base >= oids.len() {
+            break;
         }
-        repo_flags |= bc.repo_flag_bits;
-        built_metas.push(BuiltCommitMeta {
-            oid: bc.oid,
-            flags: bc.flags,
-            p0: bc.p0,
-            p1: bc.p1,
-            extra_parents: bc.extra_parents,
-            commit_time: bc.commit_time,
-            w_off,
-            nw,
-        });
+        let end = (base + chunk_sz).min(oids.len());
+        let (mut batch, mut batch_words, mut send_failed) =
+            (Vec::with_capacity(end - base), 0usize, false);
+        for &oid in &oids[base..end] {
+            if abort.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            let Some(bc) = build_single_commit_resilient(odb, oid, allow_missing) else {
+                missing_obj.store(true, AtomicOrdering::Relaxed);
+                abort.store(true, AtomicOrdering::Relaxed);
+                break;
+            };
+            batch_words = batch_words.saturating_add(bc.words.len());
+            batch.push(bc);
+            if batch_words >= 32_768 {
+                if !emit_batch(std::mem::take(&mut batch)) {
+                    send_failed = true;
+                    break;
+                }
+                batch_words = 0;
+            }
+        }
+        if send_failed || (!batch.is_empty() && !emit_batch(batch)) {
+            break;
+        }
+    }
+    shrink_builder_tls();
+}
+
+fn stage_with_retry(
+    (cache_path, common): (&Path, &Path),
+    prev: Option<&MappedIndex>,
+    inputs: (&[Oid20], &[Oid20], &Oid20),
+    (odb, cg_fp, shallow_fp): (&GitOdb, u32, u32),
+) -> Option<PathBuf> {
+    let run_once = |odb_r: &GitOdb, fp: u32, allow_miss: bool| -> Result<PathBuf, bool> {
+        if *inputs.2 == ZERO_OID || inputs.1.is_empty() {
+            return Err(false);
+        }
+        let secret = cache_secret_for_file(cache_path).ok_or(false)?;
+        let (raw_f, tmp) = open_private_temp(cache_path, "zgidx").map_err(|_| false)?;
+        write_into_temp(prev, inputs, (raw_f, secret), (odb_r, fp, shallow_fp, allow_miss))
+            .map(|()| tmp.clone())
+            .inspect_err(|_| drop(fs::remove_file(&tmp)))
+    };
+    match run_once(odb, cg_fp, false) {
+        Ok(tmp) => Some(tmp),
+        Err(true) if compute_shallow_fingerprint(common) == Some(shallow_fp) => {
+            let fresh = GitOdb::open(common)?;
+            run_once(&fresh, fresh.commit_graph_fingerprint()?, true).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+type StreamedWords = (File, u64, usize, usize, Vec<StagedCommit>, u32);
+
+fn stream_commit_words(
+    prev: Option<&MappedIndex>,
+    missing: &[Oid20],
+    (raw_f, secret): (File, [u8; 32]),
+    (odb, allow_miss): (&GitOdb, bool),
+) -> Result<StreamedWords, bool> {
+    const CLEAR_MASK: u32 = REPO_FLAG_CLOCK_SKEW
+        | REPO_FLAG_HAD_COMMIT_GRAPH
+        | REPO_FLAG_MAIN_WALK_LINEAR
+        | REPO_FLAG_COMPLETE_DAG;
+    let mut writer = BlockWordsWriter::new(raw_f, secret);
+    let mut staged = Vec::with_capacity(missing.len());
+    let mut repo_flags = prev.map_or(0, |p| p.repo_flags & !CLEAR_MASK)
+        | if odb.has_commit_graph() { REPO_FLAG_HAD_COMMIT_GRAPH } else { 0 };
+
+    let (next_idx, abort, missing_obj) =
+        (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+    let state = (&next_idx, &abort, &missing_obj);
+    let mut write_failed = false;
+    let mut consume_batch = |batch: Vec<BuiltCommit>| -> bool {
+        for bc in batch {
+            let (w_off, nw) = (writer.total_words, bc.words.len());
+            if (w_off as u64) >= (1u64 << 34)
+                || (nw as u64) >= (1u64 << 19)
+                || writer.push_words(&bc.words, false).is_none()
+            {
+                write_failed = true;
+                abort.store(true, AtomicOrdering::Relaxed);
+                return false;
+            }
+            repo_flags |= bc.repo_flag_bits;
+            let mw = pack_meta_word(w_off, nw, bc.flags);
+            staged.push(StagedCommit(bc.oid, mw, bc.p0, bc.p1, bc.extra_parents, bc.commit_time));
+        }
         true
     };
 
-    let want_workers = scoped_worker_count(missing_walk_ordered.len());
-    if want_workers <= 1 {
-        let mut missing_obj = false;
-        let mut write_failed = false;
-        for &oid in missing_walk_ordered {
-            let Some(bc) = build_single_commit_resilient(odb, oid, allow_missing_objects) else {
-                missing_obj = true;
-                break;
-            };
-            if !consume_one(bc) {
-                write_failed = true;
-                break;
-            }
-        }
-        shrink_builder_tls();
-        if missing_obj {
-            drop(writer);
-            let _ = fs::remove_file(&tmp);
-            return StreamBuildOutcome::MissingObject;
-        }
-        if write_failed {
-            drop(writer);
-            let _ = fs::remove_file(&tmp);
-            return StreamBuildOutcome::Failed;
-        }
+    let want_workers = scoped_worker_count(missing.len());
+    let spawned = if want_workers <= 1 {
+        0
     } else {
-        let next_idx = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        let missing_obj = AtomicBool::new(false);
-        let mut write_failed = false;
-        let chunk_sz =
-            (missing_walk_ordered.len() / (want_workers * 4)).clamp(BUILD_BATCH_SIZE, 128);
-
+        let chunk_sz = (missing.len() / (want_workers * 4)).clamp(BUILD_BATCH_SIZE, 128);
         std::thread::scope(|s| {
             let (tx, rx) = sync_channel::<Vec<BuiltCommit>>(BUILD_CHANNEL_BATCHES);
-            let mut spawned = 0usize;
-            for _ in 0..want_workers {
-                let tx_w = tx.clone();
-                let next_ref = &next_idx;
-                let abort_ref = &abort;
-                let missing_ref = &missing_obj;
-                let res = std::thread::Builder::new()
-                    .stack_size(2 * 1024 * 1024)
-                    .spawn_scoped(s, move || {
-                        while !abort_ref.load(AtomicOrdering::Relaxed) {
-                            let base = next_ref.fetch_add(chunk_sz, AtomicOrdering::Relaxed);
-                            if base >= missing_walk_ordered.len() {
-                                break;
-                            }
-                            let end = (base + chunk_sz).min(missing_walk_ordered.len());
-                            let mut batch = Vec::with_capacity(end - base);
-                            let mut batch_words = 0usize;
-                            let mut send_failed = false;
-                            for &oid in &missing_walk_ordered[base..end] {
-                                if abort_ref.load(AtomicOrdering::Relaxed) {
-                                    break;
-                                }
-                                match build_single_commit_resilient(odb, oid, allow_missing_objects)
-                                {
-                                    Some(bc) => {
-                                        batch_words = batch_words.saturating_add(bc.words.len());
-                                        batch.push(bc);
-                                        if batch_words >= 32_768 {
-                                            if tx_w.send(std::mem::take(&mut batch)).is_err() {
-                                                send_failed = true;
-                                                break;
-                                            }
-                                            batch_words = 0;
-                                        }
-                                    }
-                                    None => {
-                                        missing_ref.store(true, AtomicOrdering::Relaxed);
-                                        abort_ref.store(true, AtomicOrdering::Relaxed);
-                                        break;
-                                    }
-                                }
-                            }
-                            if send_failed || (!batch.is_empty() && tx_w.send(batch).is_err()) {
-                                break;
-                            }
-                        }
-                        shrink_builder_tls();
-                    });
-                if res.is_ok() {
-                    spawned += 1;
-                }
-            }
+            let n = (0..want_workers)
+                .filter(|_| {
+                    let tx_w = tx.clone();
+                    let worker = move || {
+                        build_commit_batches(odb, (missing, allow_miss, chunk_sz), state, |b| {
+                            tx_w.send(b).is_ok()
+                        });
+                    };
+                    std::thread::Builder::new()
+                        .stack_size(2 * 1024 * 1024)
+                        .spawn_scoped(s, worker)
+                        .is_ok()
+                })
+                .count();
             drop(tx);
-
-            if spawned == 0 {
-                for &oid in missing_walk_ordered {
-                    let Some(bc) = build_single_commit_resilient(odb, oid, allow_missing_objects)
-                    else {
-                        missing_obj.store(true, AtomicOrdering::Relaxed);
-                        break;
-                    };
-                    if !consume_one(bc) {
-                        write_failed = true;
-                        break;
-                    }
-                }
-                shrink_builder_tls();
-            } else {
+            if n > 0 {
                 while let Ok(batch) = rx.recv() {
-                    for bc in batch {
-                        if !consume_one(bc) {
-                            write_failed = true;
-                            abort.store(true, AtomicOrdering::Relaxed);
-                            break;
-                        }
-                    }
-                    if write_failed {
+                    if !consume_batch(batch) {
                         break;
                     }
                 }
-                drop(rx);
             }
-        });
-
-        if missing_obj.load(AtomicOrdering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(&tmp);
-            return StreamBuildOutcome::MissingObject;
-        }
-        if write_failed || built_metas.len() != missing_walk_ordered.len() {
-            drop(writer);
-            let _ = fs::remove_file(&tmp);
-            return StreamBuildOutcome::Failed;
-        }
-    }
-
-    let prev_word_base = writer.total_words;
-    if let Some(p) = prev
-        && writer.push_words(p.words_slice(), true).is_none()
-    {
-        drop(writer);
-        let _ = fs::remove_file(&tmp);
-        return StreamBuildOutcome::Failed;
-    }
-
-    let Some((mut file, words_tag, total_words)) = writer.finish() else {
-        let _ = fs::remove_file(&tmp);
-        return StreamBuildOutcome::Failed;
+            n
+        })
     };
-    if u32::try_from(total_words).is_err() {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return StreamBuildOutcome::Failed;
+    if spawned == 0 {
+        build_commit_batches(
+            odb,
+            (missing, allow_miss, missing.len().max(1)),
+            state,
+            consume_batch,
+        );
     }
+    if missing_obj.load(AtomicOrdering::Relaxed) {
+        return Err(true);
+    }
+    if write_failed || staged.len() != missing.len() {
+        return Err(false);
+    }
+    let prev_word_base = writer.total_words;
+    if prev.is_some_and(|p| writer.push_words(p.words_slice(), true).is_none()) {
+        return Err(false);
+    }
+    let (file, words_tag, total_words) = writer.finish().ok_or(false)?;
+    u32::try_from(total_words).map_err(|_| false)?;
+    Ok((file, words_tag, total_words, prev_word_base, staged, repo_flags))
+}
 
-    built_metas.sort_unstable_by_key(|c| c.oid);
-
-    let stage_tables_ok = (|| -> Option<()> {
-        let mut oids_bytes = Vec::with_capacity(num_commits * 20);
-        let mut meta_words = Vec::with_capacity(num_commits);
-        let mut prev_to_new = vec![NONE_CID; prev_len];
-
-        enum GraphSrc {
-            Prev(usize),
-            New(usize),
-        }
-        let mut sources = Vec::with_capacity(num_commits);
-
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < prev_len || j < built_metas.len() {
-            let take_prev = match (i < prev_len, j < built_metas.len()) {
-                (true, true) => prev.unwrap().oid_at(i) < built_metas[j].oid,
-                (true, false) => true,
-                _ => false,
-            };
-            let new_cid = meta_words.len() as u32;
-            if take_prev {
-                let p = prev.unwrap();
-                let (old_off, nw, fl) = p.meta_at(i);
-                let new_off = prev_word_base.checked_add(old_off)?;
-                if (new_off as u64) >= (1u64 << 34)
-                    || (nw as u64) >= (1u64 << 19)
-                    || old_off
-                        .checked_add(nw)
-                        .is_none_or(|e| e > p.bitset_words_len)
-                {
-                    return None;
-                }
-                prev_to_new[i] = new_cid;
-                oids_bytes.extend_from_slice(&p.oid_at(i));
-                meta_words.push((new_off as u64) | ((nw as u64) << 34) | ((fl as u64) << 53));
-                sources.push(GraphSrc::Prev(i));
-                i += 1;
-            } else {
-                let c = &built_metas[j];
-                if i < prev_len && prev.unwrap().oid_at(i) == c.oid {
-                    return None;
-                }
-                oids_bytes.extend_from_slice(&c.oid);
-                meta_words
-                    .push((c.w_off as u64) | ((c.nw as u64) << 34) | ((c.flags as u64) << 53));
-                sources.push(GraphSrc::New(j));
-                j += 1;
-            }
-        }
-        if meta_words.len() != num_commits {
-            return None;
-        }
-
-        let mut head_walk_indices = Vec::with_capacity(head_walk_oids.len());
-        for target in head_walk_oids {
-            head_walk_indices.push(bsearch_oid_table(&oids_bytes, num_commits, target)?);
-        }
-
-        let mut tables = vec![0u8; table_len];
-        tables[..oids_bytes.len()].copy_from_slice(&oids_bytes);
-        for (k, &m) in meta_words.iter().enumerate() {
-            let s = (meta_off - oids_off) + k * 8;
-            tables[s..s + 8].copy_from_slice(&m.to_le_bytes());
-        }
-        for (k, src) in sources.iter().enumerate() {
-            let (p0_raw, p1_raw, ts) = match *src {
-                GraphSrc::Prev(old_cid) => {
-                    let p = prev.unwrap();
-                    let (op0, op1, ots) = p.graph_at(old_cid);
-                    let had_unindexed_parent = (op0 & PARENT_UNINDEXED_BIT) != 0
-                        || ((op1 & PARENT_UNINDEXED_BIT) != 0
-                            && (op1 & !PARENT_UNINDEXED_BIT) == NONE_CID);
-                    if (refresh_ts || had_unindexed_parent)
-                        && let Some(meta) = odb.read_commit_meta_only(&p.oid_at(old_cid))
-                    {
-                        let p0_r = match meta.p0 {
-                            None => NONE_CID,
-                            Some(ref po) => bsearch_oid_table(&oids_bytes, num_commits, po)
-                                .unwrap_or(PARENT_UNINDEXED_BIT | NONE_CID),
-                        };
-                        let mut p1_r = match meta.p1 {
-                            None => NONE_CID,
-                            Some(ref po) => bsearch_oid_table(&oids_bytes, num_commits, po)
-                                .unwrap_or(PARENT_UNINDEXED_BIT | NONE_CID),
-                        };
-                        if meta.extra_parents {
-                            p1_r |= PARENT_UNINDEXED_BIT;
-                        }
-                        (p0_r, p1_r, meta.commit_time)
-                    } else {
-                        (
-                            remap_parent_cid(op0, &prev_to_new)?,
-                            remap_parent_cid(op1, &prev_to_new)?,
-                            ots,
-                        )
-                    }
-                }
-                GraphSrc::New(idx) => {
-                    let c = &built_metas[idx];
-                    let p0_r = match c.p0 {
-                        None => NONE_CID,
-                        Some(ref po) => bsearch_oid_table(&oids_bytes, num_commits, po)
-                            .unwrap_or(PARENT_UNINDEXED_BIT | NONE_CID),
-                    };
-                    let mut p1_r = match c.p1 {
-                        None => NONE_CID,
-                        Some(ref po) => bsearch_oid_table(&oids_bytes, num_commits, po)
-                            .unwrap_or(PARENT_UNINDEXED_BIT | NONE_CID),
-                    };
-                    if c.extra_parents {
-                        p1_r |= PARENT_UNINDEXED_BIT;
-                    }
-                    (p0_r, p1_r, c.commit_time)
-                }
-            };
-            let gs = (graph_off - oids_off) + k * 16;
-            tables[gs..gs + 4].copy_from_slice(&p0_raw.to_le_bytes());
-            tables[gs + 4..gs + 8].copy_from_slice(&p1_raw.to_le_bytes());
-            tables[gs + 8..gs + 16].copy_from_slice(&ts.to_le_bytes());
-        }
-        drop(sources);
-        drop(meta_words);
-        drop(prev_to_new);
-        drop(built_metas);
-
-        let g_base = graph_off - oids_off;
-        let ts_in_tables = |cid: usize| -> u64 { le_u64(&tables, g_base + cid * 16 + 8) };
-        let mut complete_dag = true;
-        let mut clock_skew = false;
-        for k in 0..num_commits {
-            let s = g_base + k * 16;
-            let p0_r = le_u32(&tables, s);
-            let p1_r = le_u32(&tables, s + 4);
-            let cts = le_u64(&tables, s + 8);
-            if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
-                complete_dag = false;
-            }
-            if cts > super::TS34_MASK {
-                clock_skew = true;
-            }
-            if !clock_skew {
-                let p0_skew = (p0_r & PARENT_UNINDEXED_BIT) != 0
-                    || (p0_r != NONE_CID && ts_in_tables(p0_r as usize) > cts);
-                let p1_cid = p1_r & !PARENT_UNINDEXED_BIT;
-                let p1_skew = if (p1_r & PARENT_UNINDEXED_BIT) == 0 {
-                    p1_cid != NONE_CID && ts_in_tables(p1_cid as usize) > cts
-                } else if p1_cid == NONE_CID {
-                    true
+fn compute_dag_generations_and_flags(
+    rest_tables: &mut [u8],
+    oids_bytes: &[u8],
+    g_rel: usize,
+    num_commits: usize,
+    odb: &GitOdb,
+) -> u32 {
+    let ts_at = |cid: usize| -> u64 { le_u64(rest_tables, g_rel + cid * 16 + 8) };
+    let (mut complete_dag, mut clock_skew) = (true, false);
+    for cid in 0..num_commits {
+        let s = g_rel + cid * 16;
+        let (p0_r, p1_r, cts) =
+            (le_u32(rest_tables, s), le_u32(rest_tables, s + 4), le_u64(rest_tables, s + 8));
+        complete_dag &= (p0_r & PARENT_UNINDEXED_BIT) == 0 && (p1_r & PARENT_UNINDEXED_BIT) == 0;
+        if !clock_skew {
+            let p0_skew = (p0_r & PARENT_UNINDEXED_BIT) != 0
+                || (p0_r != NONE_CID && ts_at(p0_r as usize) > cts);
+            let p1_cid = p1_r & !PARENT_UNINDEXED_BIT;
+            clock_skew = cts >= TS34_MASK
+                || p0_skew
+                || if (p1_r & PARENT_UNINDEXED_BIT) == 0 {
+                    p1_cid != NONE_CID && ts_at(p1_cid as usize) > cts
                 } else {
-                    let commit_oid: Oid20 = oids_bytes[k * 20..k * 20 + 20].try_into().unwrap();
-                    match odb.read_all_parents_and_tree(&commit_oid) {
-                        Some((_, parents)) => parents.iter().any(|po| {
-                            bsearch_oid_table(&oids_bytes, num_commits, po)
-                                .is_none_or(|pc| ts_in_tables(pc as usize) > cts)
-                        }),
-                        None => true,
+                    p1_cid == NONE_CID || {
+                        let oid: Oid20 = oids_bytes[cid * 20..cid * 20 + 20].try_into().unwrap();
+                        odb.read_all_parents_and_tree(&oid).is_none_or(|(_, ps)| {
+                            ps.iter().any(|po| {
+                                bsearch_oid_table(oids_bytes, num_commits, po)
+                                    .is_none_or(|pc| ts_at(pc as usize) > cts)
+                            })
+                        })
                     }
                 };
-                if p0_skew || p1_skew {
-                    clock_skew = true;
-                }
-            }
         }
-        if clock_skew {
-            repo_flags |= REPO_FLAG_CLOCK_SKEW;
-        }
-        if complete_dag {
-            repo_flags |= REPO_FLAG_COMPLETE_DAG;
-        }
-        drop(oids_bytes);
-
-        // Compute strict 30-bit topological generation numbers (`1..=GEN_MAX`; `0` if any
-        // ancestor has `PARENT_UNINDEXED_BIT`, cycle, or exceeds `GEN_MAX`) and pack into
-        // `((gen as u64) << 34) | (cts & TS34_MASK)` with zero extra disk bytes!
-        let mut gens = vec![0u32; num_commits];
-        let mut dfs_st = vec![0u8; num_commits];
-        let mut dfs_stack: Vec<(usize, bool)> = Vec::with_capacity(1024);
-        for root in 0..num_commits {
-            if dfs_st[root] != 0 {
-                continue;
-            }
-            dfs_stack.push((root, false));
-            while let Some((u, post)) = dfs_stack.pop() {
-                if !post {
-                    if dfs_st[u] != 0 {
-                        continue;
-                    }
-                    dfs_st[u] = 1;
-                    let s = g_base + u * 16;
-                    let p0_r = le_u32(&tables, s);
-                    let p1_r = le_u32(&tables, s + 4);
-                    if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
-                        gens[u] = 0;
-                        dfs_st[u] = 2;
-                        continue;
-                    }
-                    dfs_stack.push((u, true));
-                    for p in [p1_r, p0_r] {
-                        if p != NONE_CID {
-                            let pc = p as usize;
-                            if pc < num_commits && dfs_st[pc] == 0 {
-                                dfs_stack.push((pc, false));
-                            }
-                        }
-                    }
-                } else {
-                    let s = g_base + u * 16;
-                    let p0_r = le_u32(&tables, s);
-                    let p1_r = le_u32(&tables, s + 4);
-                    let mut max_pg = 0u32;
-                    let mut ok = true;
-                    for p in [p0_r, p1_r] {
-                        if p != NONE_CID {
-                            let pc = p as usize;
-                            if pc >= num_commits || dfs_st[pc] != 2 || gens[pc] == 0 {
-                                ok = false;
-                                break;
-                            }
-                            max_pg = max_pg.max(gens[pc]);
-                        }
-                    }
-                    gens[u] = if ok && max_pg < super::GEN_MAX {
-                        max_pg + 1
-                    } else {
-                        0
-                    };
-                    dfs_st[u] = 2;
-                }
-            }
-        }
-        drop(dfs_st);
-        drop(dfs_stack);
-        for (k, &g) in gens.iter().enumerate() {
-            let s = g_base + k * 16 + 8;
-            let cts = le_u64(&tables, s).min(super::TS34_MASK);
-            let packed = ((g as u64) << 34) | cts;
-            tables[s..s + 8].copy_from_slice(&packed.to_le_bytes());
-        }
-        drop(gens);
-        let head_walk_len = head_walk_indices.len();
-        let mut main_linear = head_walk_len > 0;
-        for (k, &cid) in head_walk_indices.iter().enumerate() {
-            let s = (walk_off - oids_off) + k * 4;
-            tables[s..s + 4].copy_from_slice(&cid.to_le_bytes());
-            if main_linear {
-                let gs = g_base + (cid as usize) * 16;
-                let p0_r = le_u32(&tables, gs);
-                let p1_r = le_u32(&tables, gs + 4);
-                let expected_p0 = head_walk_indices.get(k + 1).copied().unwrap_or(NONE_CID);
-                if p1_r != NONE_CID || p0_r != expected_p0 {
-                    main_linear = false;
-                }
-            }
-        }
-        if main_linear {
-            repo_flags |= REPO_FLAG_MAIN_WALK_LINEAR;
-        }
-        drop(head_walk_indices);
-
-        let core_tag = keyed_fast_hash64(&secret, &tables);
-        let hdr_tag = keyed_header_tag(
-            &secret,
-            HeaderTagFields {
-                format_version: FORMAT_VERSION,
-                nc: num_commits,
-                hw: head_walk_len,
-                bw: total_words,
-                head: head_oid,
-                core_tag,
-                words_tag,
-                cg_fp,
-                repo_flags,
-                shallow_fp,
-            },
-        );
-        let mut header = [0u8; HEADER_LEN];
-        header[0..8].copy_from_slice(MAGIC);
-        header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&(num_commits as u32).to_le_bytes());
-        header[16..20].copy_from_slice(&(head_walk_len as u32).to_le_bytes());
-        header[20..24].copy_from_slice(&(total_words as u32).to_le_bytes());
-        header[24..44].copy_from_slice(head_oid);
-        header[44..52].copy_from_slice(&hdr_tag.to_le_bytes());
-        header[52..60].copy_from_slice(&core_tag.to_le_bytes());
-        header[60..68].copy_from_slice(&words_tag.to_le_bytes());
-        header[68..72].copy_from_slice(&cg_fp.to_le_bytes());
-        header[72..76].copy_from_slice(&repo_flags.to_le_bytes());
-        header[76..80].copy_from_slice(&shallow_fp.to_le_bytes());
-
-        file.seek(SeekFrom::Start(0)).ok()?;
-        file.write_all(&header).ok()?;
-        file.write_all(&tables).ok()?;
-        sync_if_background(&file).ok()
-    })();
-
-    drop(file);
-    if stage_tables_ok.is_none() {
-        let _ = fs::remove_file(&tmp);
-        return StreamBuildOutcome::Failed;
     }
-    StreamBuildOutcome::Staged(tmp)
+
+    let (mut gens, mut dfs_st) = (vec![0u32; num_commits], vec![0u8; num_commits]);
+    let mut dfs_stack: Vec<(usize, bool)> = Vec::with_capacity(1024);
+    for root in 0..num_commits {
+        if dfs_st[root] != 0 {
+            continue;
+        }
+        dfs_stack.push((root, false));
+        while let Some((u, post)) = dfs_stack.pop() {
+            let s = g_rel + u * 16;
+            let (p0_r, p1_r) = (le_u32(rest_tables, s), le_u32(rest_tables, s + 4));
+            if !post {
+                if dfs_st[u] != 0 {
+                    continue;
+                }
+                if (p0_r & PARENT_UNINDEXED_BIT) != 0 || (p1_r & PARENT_UNINDEXED_BIT) != 0 {
+                    dfs_st[u] = 2;
+                    continue;
+                }
+                dfs_st[u] = 1;
+                dfs_stack.push((u, true));
+                for p in [p1_r, p0_r] {
+                    if p != NONE_CID && (p as usize) < num_commits && dfs_st[p as usize] == 0 {
+                        dfs_stack.push((p as usize, false));
+                    }
+                }
+            } else {
+                let max_pg =
+                    [p0_r, p1_r].into_iter().filter(|&p| p != NONE_CID).try_fold(0u32, |mx, p| {
+                        let pc = p as usize;
+                        gens.get(pc)
+                            .copied()
+                            .filter(|&g| dfs_st[pc] == 2 && g > 0)
+                            .map(|g| mx.max(g))
+                    });
+                gens[u] = max_pg.filter(|&m| m < GEN_MAX).map_or(0, |m| m + 1);
+                dfs_st[u] = 2;
+            }
+        }
+    }
+    for (cid, &g) in gens.iter().enumerate() {
+        let s = g_rel + cid * 16 + 8;
+        let packed = ((g as u64) << 34) | le_u64(rest_tables, s).min(TS34_MASK);
+        rest_tables[s..s + 8].copy_from_slice(&packed.to_le_bytes());
+    }
+    (if clock_skew { REPO_FLAG_CLOCK_SKEW } else { 0 })
+        | (if complete_dag { REPO_FLAG_COMPLETE_DAG } else { 0 })
+}
+
+fn write_into_temp(
+    prev: Option<&MappedIndex>,
+    (missing, head_walk, head_oid): (&[Oid20], &[Oid20], &Oid20),
+    (mut raw_f, secret): (File, [u8; 32]),
+    (odb, cg_fp, shallow_fp, allow_miss): (&GitOdb, u32, u32, bool),
+) -> Result<(), bool> {
+    let (refresh_ts, prev_len) =
+        (prev.is_some_and(|p| p.cg_fp != cg_fp), prev.map_or(0, |p| p.num_commits));
+    let num_commits = prev_len
+        .checked_add(missing.len())
+        .filter(|&n| n > 0 && n < NONE_CID as usize)
+        .ok_or(false)?;
+
+    let (meta_off, graph_off, walk_off, words_off) =
+        table_offsets(num_commits, head_walk.len()).ok_or(false)?;
+    let table_len = words_off.checked_sub(HEADER_LEN).ok_or(false)?;
+
+    raw_f.seek(SeekFrom::Start(words_off as u64)).map_err(|_| false)?;
+    let (mut file, words_tag, total_words, prev_word_base, mut staged, mut repo_flags) =
+        stream_commit_words(prev, missing, (raw_f, secret), (odb, allow_miss))?;
+    staged.sort_unstable_by_key(|c| c.0);
+
+    let mut tables = vec![0u8; table_len];
+    let (oids_part, rest_tables) = tables.split_at_mut(meta_off - HEADER_LEN);
+    let mut prev_to_new = vec![NONE_CID; prev_len];
+    let mut sources: Vec<Result<usize, usize>> = Vec::with_capacity(num_commits);
+
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < prev_len || j < staged.len() {
+        let take_prev =
+            i < prev_len && (j >= staged.len() || prev.unwrap().oid_at(i) < staged[j].0);
+        let (oid, mword, src) = if take_prev {
+            let p = prev.unwrap();
+            let (old_off, nw, fl) = p.meta_at(i);
+            let new_off = prev_word_base.checked_add(old_off).ok_or(false)?;
+            if (new_off as u64) >= (1u64 << 34)
+                || (nw as u64) >= (1u64 << 19)
+                || old_off.checked_add(nw).is_none_or(|e| e > p.bitset_words_len)
+            {
+                return Err(false);
+            }
+            prev_to_new[i] = k as u32;
+            i += 1;
+            (p.oid_at(i - 1), pack_meta_word(new_off, nw, fl), Ok(i - 1))
+        } else {
+            let c = &staged[j];
+            if i < prev_len && prev.unwrap().oid_at(i) == c.0 {
+                return Err(false);
+            }
+            j += 1;
+            (c.0, c.1, Err(j - 1))
+        };
+        oids_part[k * 20..k * 20 + 20].copy_from_slice(&oid);
+        rest_tables[k * 8..k * 8 + 8].copy_from_slice(&mword.to_le_bytes());
+        sources.push(src);
+        k += 1;
+    }
+    if k != num_commits {
+        return Err(false);
+    }
+
+    let oids_bytes = &oids_part[..num_commits * 20];
+    let head_walk_indices = head_walk
+        .iter()
+        .map(|t| bsearch_oid_table(oids_bytes, num_commits, t))
+        .collect::<Option<Vec<u32>>>()
+        .ok_or(false)?;
+
+    let g_rel = graph_off - meta_off;
+    let encode_parents = |p0: Option<Oid20>, p1: Option<Oid20>, extra: bool| -> (u32, u32) {
+        let res = |po: Option<Oid20>| match po {
+            None => NONE_CID,
+            Some(ref o) => bsearch_oid_table(oids_bytes, num_commits, o)
+                .unwrap_or(PARENT_UNINDEXED_BIT | NONE_CID),
+        };
+        (res(p0), res(p1) | if extra { PARENT_UNINDEXED_BIT } else { 0 })
+    };
+    let rmap = |r: u32| remap_parent_cid(r, &prev_to_new).ok_or(false);
+    for (idx, &src) in sources.iter().enumerate() {
+        let (p0_raw, p1_raw, ts) = match src {
+            Ok(old_cid) => {
+                let p = prev.unwrap();
+                let (op0, op1, ots) = p.graph_at(old_cid);
+                if (refresh_ts || has_unindexed_parent_edge(op0, op1))
+                    && let Some(m) = odb.read_commit_meta_only(&p.oid_at(old_cid))
+                {
+                    let (r0, r1) = encode_parents(m.p0, m.p1, m.extra_parents);
+                    (r0, r1, m.commit_time)
+                } else {
+                    (rmap(op0)?, rmap(op1)?, ots)
+                }
+            }
+            Err(bi) => {
+                let StagedCommit(_, _, p0, p1, extra, cts) = staged[bi];
+                let (r0, r1) = encode_parents(p0, p1, extra);
+                (r0, r1, cts)
+            }
+        };
+        let gs = g_rel + idx * 16;
+        rest_tables[gs..gs + 4].copy_from_slice(&p0_raw.to_le_bytes());
+        rest_tables[gs + 4..gs + 8].copy_from_slice(&p1_raw.to_le_bytes());
+        rest_tables[gs + 8..gs + 16].copy_from_slice(&ts.to_le_bytes());
+    }
+    drop((sources, prev_to_new, staged));
+
+    repo_flags |=
+        compute_dag_generations_and_flags(rest_tables, oids_bytes, g_rel, num_commits, odb);
+
+    let (head_walk_len, w_rel) = (head_walk_indices.len(), walk_off - meta_off);
+    let mut main_linear = head_walk_len > 0;
+    for (pos, &cid) in head_walk_indices.iter().enumerate() {
+        let s = w_rel + pos * 4;
+        rest_tables[s..s + 4].copy_from_slice(&cid.to_le_bytes());
+        if main_linear {
+            let gs = g_rel + (cid as usize) * 16;
+            let exp_p0 = head_walk_indices.get(pos + 1).copied().unwrap_or(NONE_CID);
+            main_linear &=
+                le_u32(rest_tables, gs + 4) == NONE_CID && le_u32(rest_tables, gs) == exp_p0;
+        }
+    }
+    repo_flags |= if main_linear { REPO_FLAG_MAIN_WALK_LINEAR } else { 0 };
+    drop(head_walk_indices);
+
+    let core_tag = keyed_fast_hash64(&secret, &tables);
+    let header = encode_zgidx_header(
+        &secret,
+        (num_commits, head_walk_len, total_words),
+        head_oid,
+        (core_tag, words_tag),
+        (cg_fp, repo_flags, shallow_fp),
+    );
+    file.seek(SeekFrom::Start(0)).map_err(|_| false)?;
+    file.write_all(&header).and_then(|()| file.write_all(&tables)).map_err(|_| false)?;
+    sync_if_background(&file).map_err(|_| false)
 }

@@ -10,6 +10,7 @@ mod reach;
 mod refs;
 mod repo;
 mod walk;
+mod walk_treesame;
 
 pub(crate) use self::{
     build::{
@@ -19,7 +20,7 @@ pub(crate) use self::{
     mapped::{MappedIndex, QueryPolicy},
     probe::PathSet,
     refs::is_valid_git_ref_name as refs_is_valid_git_ref_name,
-    repo::{RepoContext, history_overridden_loose},
+    repo::{RepoContext, history_overridden_loose, scan_dircache_bytes},
     walk::PathWalkResult,
 };
 
@@ -66,16 +67,63 @@ pub(super) const MAX_MERGE_CONTENT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const MAX_INDEXED_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_CHANGED_FILES_PER_COMMIT: usize = 262_144;
 
+use crate::{
+    auth::{HeaderTagFields, keyed_header_tag},
+    odb::Oid20,
+};
+
 #[inline]
 pub(super) const fn weighted_cand_words(nw: usize, fl: u16) -> usize {
-    if (fl & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_CONTENT_SAT)) != 0 {
-        if nw > 256 { nw } else { 256 }
-    } else {
-        nw
-    }
+    if (fl & (COMMIT_FLAG_SATURATED | COMMIT_FLAG_CONTENT_SAT)) != 0 && nw < 256 { 256 } else { nw }
 }
 
 #[inline]
 pub(super) fn checked_align8(x: usize) -> Option<usize> {
     x.checked_add(7).map(|v| v & !7)
+}
+
+pub(super) fn table_offsets(nc: usize, hw: usize) -> Option<(usize, usize, usize, usize)> {
+    let mo = checked_align8(HEADER_LEN.checked_add(nc.checked_mul(20)?)?)?;
+    let go = checked_align8(mo.checked_add(nc.checked_mul(8)?)?)?;
+    let wo = checked_align8(go.checked_add(nc.checked_mul(16)?)?)?;
+    let wdo = checked_align8(wo.checked_add(hw.checked_mul(4)?)?)?;
+    Some((mo, go, wo, wdo))
+}
+
+pub(super) fn header_tag(
+    secret: &[u8; 32],
+    (nc, hw, bw): (usize, usize, usize),
+    head: &Oid20,
+    (core_tag, words_tag): (u64, u64),
+    (cg_fp, repo_flags, shallow_fp): (u32, u32, u32),
+) -> u64 {
+    keyed_header_tag(
+        secret,
+        HeaderTagFields {
+            format_version: FORMAT_VERSION,
+            nc,
+            hw,
+            bw,
+            head,
+            core_tag,
+            words_tag,
+            cg_fp,
+            repo_flags,
+            shallow_fp,
+        },
+    )
+}
+
+#[inline]
+pub(super) fn bit_test(bits: &[u64], idx: usize) -> bool {
+    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+#[inline]
+pub(super) fn bit_set(bits: &mut [u64], idx: usize) -> bool {
+    let mask = 1u64 << (idx & 63);
+    let slot = &mut bits[idx >> 6];
+    let fresh = (*slot & mask) == 0;
+    *slot |= mask;
+    fresh
 }

@@ -16,22 +16,26 @@ use crate::{
     },
 };
 
-/// Embedded marker inside `.rodata` used to recognize another `zgit` binary (including large debug,
-/// Mach-O, or PE builds up to `16 MiB` via zero-copy `Mmap` scan) without loop recursion.
-/// Keep `black_box(&ZGIT_SELF_MARKER)` in `main()` so `lto = true, strip = true` retains `.rodata`.
+/// Embedded `.rodata` marker recognizing another `zgit` binary up to `16 MiB` (`black_box` in `main`).
 #[used]
 pub(crate) static ZGIT_SELF_MARKER: [u8; 16] = *b"ZGIT_SELF_9F4A2C";
 
 pub(crate) fn tag_seen_bins(seen_bins: &[PathBuf]) -> Option<OsString> {
-    env::join_paths(seen_bins).ok().map(|j| {
-        let mut tagged = OsString::from(format!("{}=", std::process::id()));
-        tagged.push(j);
-        tagged
-    })
+    let mut tagged = OsString::from(format!("{}=", std::process::id()));
+    tagged.push(env::join_paths(seen_bins).ok()?);
+    Some(tagged)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ppid: u32 = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().nth(1)?.parse().ok()?;
+    (ppid > 1).then_some(ppid)
 }
 
 #[cfg(target_os = "macos")]
 fn macos_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
+    use libc::{c_int, c_void};
     use std::os::unix::ffi::OsStringExt;
     #[repr(C)]
     #[derive(Default)]
@@ -51,43 +55,18 @@ fn macos_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
         pbsi_rfu: u32,
     }
     unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flavor: libc::c_int,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-        fn proc_pidpath(
-            pid: libc::c_int,
-            buffer: *mut libc::c_void,
-            buffersize: u32,
-        ) -> libc::c_int;
+        fn proc_pidinfo(p: c_int, flv: c_int, arg: u64, buf: *mut c_void, sz: c_int) -> c_int;
+        fn proc_pidpath(p: c_int, buf: *mut c_void, sz: u32) -> c_int;
     }
-    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
     let mut bsi = ProcBsdShortInfo::default();
-    let need = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
-    let got = unsafe {
-        proc_pidinfo(
-            pid as libc::c_int,
-            PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&mut bsi as *mut ProcBsdShortInfo).cast(),
-            need,
-        )
-    };
-    if got < need || bsi.pbsi_ppid <= 1 {
+    let need = std::mem::size_of::<ProcBsdShortInfo>() as c_int;
+    if unsafe { proc_pidinfo(pid as c_int, 13, 0, (&mut bsi as *mut _).cast(), need) } < need
+        || bsi.pbsi_ppid <= 1
+    {
         return None;
     }
-    let ppid = bsi.pbsi_ppid;
-    let mut path_buf = [0u8; 4096];
-    let plen = unsafe {
-        proc_pidpath(
-            ppid as libc::c_int,
-            path_buf.as_mut_ptr().cast(),
-            path_buf.len() as u32,
-        )
-    };
+    let (ppid, mut path_buf) = (bsi.pbsi_ppid, [0u8; 4096]);
+    let plen = unsafe { proc_pidpath(ppid as c_int, path_buf.as_mut_ptr().cast(), 4096) };
     let exe = (plen > 0 && (plen as usize) <= path_buf.len())
         .then(|| PathBuf::from(OsString::from_vec(path_buf[..plen as usize].to_vec())));
     Some((ppid, exe))
@@ -98,8 +77,6 @@ fn windows_ancestor_chain(start_pid: u32) -> Vec<(u32, Option<PathBuf>)> {
     use std::os::windows::ffi::OsStringExt;
     type Handle = *mut std::ffi::c_void;
     const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
     struct ProcessEntry32W {
@@ -117,65 +94,108 @@ fn windows_ancestor_chain(start_pid: u32) -> Vec<(u32, Option<PathBuf>)> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> Handle;
-        fn Process32FirstW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
-        fn QueryFullProcessImageNameW(
-            process: Handle,
-            flags: u32,
-            exe_name: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-        fn CloseHandle(object: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        fn Process32FirstW(snap: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(h: Handle, f: u32, buf: *mut u16, sz: *mut u32) -> i32;
+        fn CloseHandle(obj: Handle) -> i32;
     }
 
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let snap = unsafe { CreateToolhelp32Snapshot(0x2, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
         return Vec::new();
     }
     let mut parents = std::collections::HashMap::new();
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
     entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            parents.insert(entry.th32_process_id, entry.th32_parent_process_id);
-            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
-        }
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        parents.insert(entry.th32_process_id, entry.th32_parent_process_id);
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) };
     }
     unsafe {
         let _ = CloseHandle(snap);
     }
 
-    let mut out = Vec::with_capacity(8);
-    let mut p = start_pid;
+    let (mut out, mut p) = (Vec::with_capacity(8), start_pid);
     for _ in 0..8 {
-        let Some(&ppid) = parents.get(&p) else { break };
-        if ppid == 0 || ppid == p {
-            break;
-        }
+        let Some(&ppid) = parents.get(&p).filter(|&&pp| pp != 0 && pp != p) else { break };
         let exe = unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid);
+            let h = OpenProcess(0x1000, 0, ppid);
             if h.is_null() {
                 None
             } else {
-                let mut buf = [0u16; 2048];
-                let mut len = buf.len() as u32;
+                let (mut buf, mut len) = ([0u16; 2048], 2048u32);
                 let ok =
                     QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0;
                 let _ = CloseHandle(h);
-                ok.then(|| {
-                    PathBuf::from(OsString::from_wide(&buf[..(len as usize).min(buf.len())]))
-                })
+                ok.then(|| PathBuf::from(OsString::from_wide(&buf[..(len as usize).min(2048)])))
             }
         };
         out.push((ppid, exe));
         p = ppid;
     }
     out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[inline]
+fn is_git_exe_name(exe: &Path) -> bool {
+    exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "git" || n.starts_with("git-"))
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_git_exe_name(exe: &Path) -> bool {
+    exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        n.eq_ignore_ascii_case("git.exe")
+            || n.eq_ignore_ascii_case("git")
+            || n.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("git-"))
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[inline]
+fn hop_done(ppid: u32, exe: Option<&Path>, tag_pid: u32, me: Option<&Path>) -> Option<bool> {
+    if exe.is_some_and(|e| {
+        is_git_exe_name(e)
+            && !me.is_some_and(|m| same_file_identity(e, m))
+            && is_confirmed_stock_git(e)
+    }) {
+        Some(false)
+    } else if ppid == tag_pid {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn record_wrapper_exe(exe: PathBuf, me: Option<&Path>, seen: &mut Vec<PathBuf>) -> bool {
+    if !me.is_some_and(|m| same_file_identity(&exe, m)) && !is_likely_wrapper_binary(&exe, true) {
+        return false;
+    }
+    if !seen.iter().any(|s| same_file_identity(&exe, s)) {
+        seen.push(exe);
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn collect_argv_git_scripts<'a>(args: impl Iterator<Item = &'a [u8]>, seen: &mut Vec<PathBuf>) {
+    for arg in args {
+        let Ok(s) = std::str::from_utf8(arg) else { continue };
+        let ap = Path::new(s);
+        if ap.file_name().and_then(|n| n.to_str()) == Some("git")
+            && crate::sys::is_executable_file(ap)
+            && is_likely_wrapper_binary(ap, true)
+            && !seen.iter().any(|x| same_file_identity(ap, x))
+        {
+            seen.push(ap.to_path_buf());
+        }
+    }
 }
 
 pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
@@ -185,23 +205,10 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let self_exe = env::current_exe().ok();
-        for (ppid, exe_opt) in windows_ancestor_chain(cur) {
-            if let Some(exe) = exe_opt
-                && exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                    n.eq_ignore_ascii_case("git.exe")
-                        || n.eq_ignore_ascii_case("git")
-                        || n.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("git-"))
-                })
-                && !self_exe
-                    .as_deref()
-                    .is_some_and(|me| same_file_identity(&exe, me))
-                && is_confirmed_stock_git(&exe)
-            {
-                return false;
-            }
-            if ppid == tag_pid {
-                return true;
+        let me = env::current_exe().ok();
+        for (ppid, exe) in windows_ancestor_chain(cur) {
+            if let Some(done) = hop_done(ppid, exe.as_deref(), tag_pid, me.as_deref()) {
+                return done;
             }
         }
         false
@@ -214,38 +221,12 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
     {
         #[cfg(target_os = "linux")]
         {
-            let self_exe = env::current_exe().ok();
-            let mut p = cur;
+            let (me, mut p) = (env::current_exe().ok(), cur);
             for _ in 0..8 {
-                let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
-                    return false;
-                };
-                let Some(rparen) = stat.rfind(')') else {
-                    return false;
-                };
-                let Some(ppid_s) = stat[rparen + 2..].split_whitespace().nth(1) else {
-                    return false;
-                };
-                let Ok(ppid) = ppid_s.parse::<u32>() else {
-                    return false;
-                };
-                if ppid <= 1 {
-                    return false;
-                }
-                if let Ok(exe) = fs::read_link(format!("/proc/{ppid}/exe"))
-                    && exe
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n == "git" || n.starts_with("git-"))
-                    && !self_exe
-                        .as_deref()
-                        .is_some_and(|me| same_file_identity(&exe, me))
-                    && is_confirmed_stock_git(&exe)
-                {
-                    return false;
-                }
-                if ppid == tag_pid {
-                    return true;
+                let Some(ppid) = linux_parent_pid(p) else { return false };
+                let exe = fs::read_link(format!("/proc/{ppid}/exe")).ok();
+                if let Some(done) = hop_done(ppid, exe.as_deref(), tag_pid, me.as_deref()) {
+                    return done;
                 }
                 p = ppid;
             }
@@ -253,26 +234,13 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
         }
         #[cfg(target_os = "macos")]
         {
-            let self_exe = env::current_exe().ok();
-            let mut p = cur;
+            let (me, mut p) = (env::current_exe().ok(), cur);
             for _ in 0..8 {
-                let Some((ppid, exe_opt)) = macos_parent_and_exe(p) else {
+                let Some((ppid, exe)) = macos_parent_and_exe(p) else {
                     return p == cur && std::os::unix::process::parent_id() == tag_pid;
                 };
-                if let Some(exe) = exe_opt
-                    && exe
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n == "git" || n.starts_with("git-"))
-                    && !self_exe
-                        .as_deref()
-                        .is_some_and(|me| same_file_identity(&exe, me))
-                    && is_confirmed_stock_git(&exe)
-                {
-                    return false;
-                }
-                if ppid == tag_pid {
-                    return true;
+                if let Some(done) = hop_done(ppid, exe.as_deref(), tag_pid, me.as_deref()) {
+                    return done;
                 }
                 p = ppid;
             }
@@ -288,52 +256,16 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
 pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
     #[cfg(target_os = "linux")]
     {
-        let self_exe = env::current_exe().ok();
-        let mut p = std::process::id();
+        let (me, mut p) = (env::current_exe().ok(), std::process::id());
         for _ in 0..8 {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
-                break;
-            };
-            let Some(rparen) = stat.rfind(')') else { break };
-            let Some(ppid) = stat[rparen + 2..]
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                break;
-            };
-            if ppid <= 1 {
-                break;
-            }
+            let Some(ppid) = linux_parent_pid(p) else { break };
             if let Ok(exe) = fs::read_link(format!("/proc/{ppid}/exe")) {
-                let is_git_name = exe
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n == "git" || n.starts_with("git-"));
-                if is_git_name {
-                    if !self_exe
-                        .as_deref()
-                        .is_some_and(|me| same_file_identity(&exe, me))
-                        && !is_likely_wrapper_binary(&exe, true)
-                    {
+                if is_git_exe_name(&exe) {
+                    if !record_wrapper_exe(exe, me.as_deref(), seen) {
                         break;
                     }
-                    if !seen.iter().any(|s| same_file_identity(&exe, s)) {
-                        seen.push(exe);
-                    }
                 } else if let Ok(cmd) = fs::read(format!("/proc/{ppid}/cmdline")) {
-                    for arg in cmd.split(|&b| b == 0).skip(1).take(3) {
-                        if let Ok(s) = std::str::from_utf8(arg) {
-                            let ap = Path::new(s);
-                            if ap.file_name().and_then(|n| n.to_str()) == Some("git")
-                                && crate::sys::is_executable_file(ap)
-                                && is_likely_wrapper_binary(ap, true)
-                                && !seen.iter().any(|x| same_file_identity(ap, x))
-                            {
-                                seen.push(ap.to_path_buf());
-                            }
-                        }
-                    }
+                    collect_argv_git_scripts(cmd.split(|&b| b == 0).skip(1).take(3), seen);
                 }
             }
             p = ppid;
@@ -341,34 +273,16 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let self_exe = env::current_exe().ok();
-        let mut p = std::process::id();
+        let (me, mut p) = (env::current_exe().ok(), std::process::id());
         for _ in 0..8 {
-            let Some((ppid, exe_opt)) = macos_parent_and_exe(p) else {
-                break;
-            };
+            let Some((ppid, exe_opt)) = macos_parent_and_exe(p) else { break };
             if let Some(exe) = exe_opt {
-                let is_git_name = exe
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n == "git" || n.starts_with("git-"));
-                if is_git_name {
-                    if !self_exe
-                        .as_deref()
-                        .is_some_and(|me| same_file_identity(&exe, me))
-                        && !is_likely_wrapper_binary(&exe, true)
-                    {
+                if is_git_exe_name(&exe) {
+                    if !record_wrapper_exe(exe, me.as_deref(), seen) {
                         break;
                     }
-                    if !seen.iter().any(|s| same_file_identity(&exe, s)) {
-                        seen.push(exe);
-                    }
                 } else {
-                    for ap in macos_proc_argv_git_scripts(ppid) {
-                        if !seen.iter().any(|x| same_file_identity(&ap, x)) {
-                            seen.push(ap);
-                        }
-                    }
+                    macos_collect_proc_argv_git_scripts(ppid, seen);
                 }
             }
             p = ppid;
@@ -376,25 +290,13 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
     }
     #[cfg(windows)]
     {
-        let self_exe = env::current_exe().ok();
+        let me = env::current_exe().ok();
         for (_, exe_opt) in windows_ancestor_chain(std::process::id()) {
             if let Some(exe) = exe_opt
-                && exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                    n.eq_ignore_ascii_case("git.exe")
-                        || n.eq_ignore_ascii_case("git")
-                        || n.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("git-"))
-                })
+                && is_git_exe_name(&exe)
+                && !record_wrapper_exe(exe, me.as_deref(), seen)
             {
-                if !self_exe
-                    .as_deref()
-                    .is_some_and(|me| same_file_identity(&exe, me))
-                    && !is_likely_wrapper_binary(&exe, true)
-                {
-                    break;
-                }
-                if !seen.iter().any(|s| same_file_identity(&exe, s)) {
-                    seen.push(exe);
-                }
+                break;
             }
         }
     }
@@ -403,188 +305,129 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_proc_argv_git_scripts(ppid: u32) -> Vec<PathBuf> {
+fn macos_collect_proc_argv_git_scripts(ppid: u32, seen: &mut Vec<PathBuf>) {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, ppid as libc::c_int];
-    let mut size: libc::size_t = 0;
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || !(8..=262_144).contains(&size)
+    let (mut sz, null) = (0usize, std::ptr::null_mut());
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, null, &mut sz, null, 0) } != 0
+        || !(8..=262_144).contains(&sz)
     {
-        return Vec::new();
+        return;
     }
-    let mut buf = vec![0u8; size];
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || size < 8
+    let mut buf = vec![0u8; sz];
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut sz, null, 0) } != 0
+        || sz < 8
     {
-        return Vec::new();
+        return;
     }
-    buf.truncate(size);
+    buf.truncate(sz);
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if argc <= 1 {
-        return Vec::new();
+        return;
     }
     let rest = &buf[4..];
-    let Some(exec_nul) = rest.iter().position(|&b| b == 0) else {
-        return Vec::new();
-    };
-    let mut cur = exec_nul;
+    let Some(mut cur) = rest.iter().position(|&b| b == 0) else { return };
     while cur < rest.len() && rest[cur] == 0 {
         cur += 1;
     }
-    let mut out = Vec::new();
-    for arg in rest[cur..]
-        .split(|&b| b == 0)
-        .take((argc as usize).min(4))
-        .skip(1)
-    {
-        if let Ok(s) = std::str::from_utf8(arg) {
-            let ap = Path::new(s);
-            if ap.file_name().and_then(|n| n.to_str()) == Some("git")
-                && crate::sys::is_executable_file(ap)
-                && is_likely_wrapper_binary(ap, true)
-            {
-                out.push(ap.to_path_buf());
-            }
-        }
-    }
-    out
+    let argv = rest[cur..].split(|&b| b == 0).take((argc as usize).min(4)).skip(1);
+    collect_argv_git_scripts(argv, seen);
 }
 
 pub(crate) fn is_confirmed_stock_git(p: &Path) -> bool {
     let is_os_stock_git_str = |s: &str| -> bool {
-        s == "/usr/bin/git"
-            || s == "/Library/Developer/CommandLineTools/usr/bin/git"
-            || s == "/opt/homebrew/bin/git"
-            || s == "/usr/local/bin/git"
-            || (s.starts_with("/Applications/Xcode")
-                && s.ends_with(".app/Contents/Developer/usr/bin/git"))
+        matches!(
+            s,
+            "/usr/bin/git"
+                | "/Library/Developer/CommandLineTools/usr/bin/git"
+                | "/opt/homebrew/bin/git"
+                | "/usr/local/bin/git"
+        ) || (s.starts_with("/Applications/Xcode")
+            && s.ends_with(".app/Contents/Developer/usr/bin/git"))
             || (s.starts_with("/opt/homebrew/Cellar/git/") && s.ends_with("/bin/git"))
             || (s.starts_with("/usr/local/Cellar/git/") && s.ends_with("/bin/git"))
     };
-    #[cfg(target_os = "macos")]
-    let is_apple_system_xcrun_git = |cand: &Path| -> bool {
-        if cand != Path::new("/usr/bin/git") || is_likely_wrapper_binary(cand, false) {
-            return false;
+    let check_cand = |c: &Path, len: u64| -> bool {
+        #[cfg(target_os = "macos")]
+        if c == Path::new("/usr/bin/git")
+            && !is_likely_wrapper_binary(c, false)
+            && crate::sys::open_nonblocking_ro(c).is_ok_and(|mut f| {
+                let mut m = [0u8; 4];
+                f.read_exact(&mut m).is_ok()
+                    && matches!(
+                        m,
+                        [0xcf, 0xfa, 0xed, 0xfe]
+                            | [0xfe, 0xed, 0xfa, 0xcf]
+                            | [0xca, 0xfe, 0xba, 0xbe]
+                            | [0xbe, 0xba, 0xfe, 0xca]
+                    )
+            })
+        {
+            return true;
         }
-        let Ok(mut f) = crate::sys::open_nonblocking_ro(cand) else {
-            return false;
-        };
-        let mut magic = [0u8; 4];
-        f.read_exact(&mut magic).is_ok()
-            && matches!(
-                magic,
-                [0xcf, 0xfa, 0xed, 0xfe]
-                    | [0xfe, 0xed, 0xfa, 0xcf]
-                    | [0xca, 0xfe, 0xba, 0xbe]
-                    | [0xbe, 0xba, 0xfe, 0xca]
-            )
+        len >= 1_048_576 && !is_zgit_shim_binary(c)
     };
-    if let Some(s) = p.to_str()
-        && is_os_stock_git_str(s)
+    if p.to_str().is_some_and(is_os_stock_git_str)
         && let Ok(sm) = fs::symlink_metadata(p)
         && sm.is_file()
     {
-        #[cfg(target_os = "macos")]
-        if is_apple_system_xcrun_git(p) {
-            return true;
-        }
-        return sm.len() >= 1_048_576 && !is_zgit_shim_binary(p);
+        return check_cand(p, sm.len());
     }
     let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let Some(s) = canon.to_str() else {
-        return false;
-    };
-    #[cfg(target_os = "macos")]
-    if is_apple_system_xcrun_git(&canon) {
-        return true;
-    }
-    is_os_stock_git_str(s)
-        && fs::metadata(&canon).is_ok_and(|m| m.is_file() && m.len() >= 1_048_576)
-        && !is_zgit_shim_binary(&canon)
+    canon.to_str().is_some_and(is_os_stock_git_str)
+        && fs::metadata(&canon).is_ok_and(|m| m.is_file() && check_cand(&canon, m.len()))
 }
 
-/// Keyed `(dev, ino, size, mtime, ctime)` cache for verified non-wrapper stock `git` binaries
-/// (`256` 8-byte slots = `2 KiB` inside existing `cache_root_dir`), avoiding repeated `~5 MiB`
-/// `.rodata` scans of `/usr/bin/git` on every invocation while immediately invalidating on any
-/// upgrade, append, overwrite, `chmod`, or atomic rename.
+fn clean_bin_cache_slot(p: &Path, meta: &fs::Metadata, domain: u8) -> Option<(PathBuf, u64, u64)> {
+    let table = cache_root_dir().filter(|d| d.is_dir())?.join("stock-git-bins");
+    let secret = cache_secret_for_file(&table)?;
+    let mut raw = Vec::with_capacity(128);
+    raw.push(domain);
+    raw.extend_from_slice(p.as_os_str().as_encoded_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&meta.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for v in [meta.dev(), meta.ino()] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
+            raw.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let ts_ns = |r: std::io::Result<std::time::SystemTime>| {
+            r.ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
+        raw.extend_from_slice(&ts_ns(meta.modified()).to_le_bytes());
+        raw.extend_from_slice(&ts_ns(meta.created()).to_le_bytes());
+    }
+    let key = keyed_fast_hash64(&secret, &raw) | 1;
+    Some((table, key, (key % 256) * 8))
+}
+
+/// Keyed `(dev, ino, size, mtime, ctime)` cache (`256` 8-byte slots) for verified stock `git` bins.
 fn lookup_or_record_clean_git_bin(
     p: &Path,
     meta: &fs::Metadata,
     domain: u8,
     compute_is_wrapper: impl FnOnce() -> bool,
 ) -> bool {
-    const SLOTS: u64 = 256;
-    let cache_entry = (|| -> Option<(PathBuf, u64, u64)> {
-        let dir = cache_root_dir().filter(|d| d.is_dir())?;
-        let table = dir.join("stock-git-bins");
-        let secret = cache_secret_for_file(&table)?;
-        let mut raw = Vec::with_capacity(128);
-        raw.push(domain);
-        raw.extend_from_slice(p.as_os_str().as_encoded_bytes());
-        raw.push(0);
-        raw.extend_from_slice(&meta.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            raw.extend_from_slice(&meta.dev().to_le_bytes());
-            raw.extend_from_slice(&meta.ino().to_le_bytes());
-            raw.extend_from_slice(&meta.mtime().to_le_bytes());
-            raw.extend_from_slice(&meta.mtime_nsec().to_le_bytes());
-            raw.extend_from_slice(&meta.ctime().to_le_bytes());
-            raw.extend_from_slice(&meta.ctime_nsec().to_le_bytes());
-        }
-        #[cfg(not(unix))]
-        {
-            let mod_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let cre_ns = meta
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            raw.extend_from_slice(&mod_ns.to_le_bytes());
-            raw.extend_from_slice(&cre_ns.to_le_bytes());
-        }
-        let key = keyed_fast_hash64(&secret, &raw) | 1;
-        let at = (key % SLOTS) * 8;
-        Some((table, key, at))
-    })();
-
-    if let Some((ref table, key, at)) = cache_entry {
+    let slot = clean_bin_cache_slot(p, meta, domain);
+    if let Some((ref table, key, at)) = slot {
         let mut seen = [0u8; 8];
-        if let Some(f) = open_private_ro(table)
-            && read_exact_at_file(&f, &mut seen, at).is_ok()
-            && u64::from_le_bytes(seen) == key
-        {
+        if open_private_ro(table).is_some_and(|f| {
+            read_exact_at_file(&f, &mut seen, at).is_ok() && u64::from_le_bytes(seen) == key
+        }) {
             return false;
         }
     }
-
     let is_wrapper = compute_is_wrapper();
     if !is_wrapper
-        && let Some((table, key, at)) = cache_entry
+        && let Some((table, key, at)) = slot
         && let Ok(f) = open_private_rw(&table, false)
     {
         let _ = write_all_at_file(&f, &key.to_le_bytes(), at);
@@ -592,72 +435,53 @@ fn lookup_or_record_clean_git_bin(
     is_wrapper
 }
 
-/// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` via bounded streaming reads
-/// (avoiding `mmap` `SIGBUS` hazards if an external candidate binary is concurrently truncated).
+/// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` via bounded streaming reads.
 pub(crate) fn is_zgit_shim_binary(p: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(p) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() < 16 || meta.len() > 16 * 1024 * 1024 {
+    let Ok(meta) = fs::symlink_metadata(p) else { return false };
+    if !meta.file_type().is_file() || !(16..=16 * 1024 * 1024).contains(&meta.len()) {
         return false;
     }
     lookup_or_record_clean_git_bin(p, &meta, 1, || {
-        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
-            return false;
-        };
-        stream_contains_self_marker(&mut f, &[0u8; 0])
+        crate::sys::open_nonblocking_ro(p)
+            .is_ok_and(|mut f| stream_contains_self_marker(&mut f, &[]))
     })
 }
 
 fn stream_contains_self_marker(f: &mut fs::File, seed_tail: &[u8]) -> bool {
-    let mut chunk = [0u8; 64 * 1024];
-    let mut carry_len = seed_tail.len().min(16);
+    let (mut chunk, mut carry_len, mut total) = ([0u8; 64 * 1024], seed_tail.len().min(16), 0usize);
     if carry_len > 0 {
         chunk[..carry_len].copy_from_slice(&seed_tail[seed_tail.len() - carry_len..]);
     }
-    let mut total_read = 0usize;
-    loop {
-        if total_read > 16 * 1024 * 1024 {
-            return false;
-        }
+    while total <= 16 * 1024 * 1024 {
         match f.read(&mut chunk[carry_len..]) {
             Ok(0) => return false,
             Ok(n) => {
-                total_read += n;
-                let window = &chunk[..carry_len + n];
-                if contains_subslice(window, &ZGIT_SELF_MARKER) {
+                total += n;
+                let filled = carry_len + n;
+                if contains_subslice(&chunk[..filled], &ZGIT_SELF_MARKER) {
                     return true;
                 }
-                let next_carry = window.len().min(16);
-                let mut tmp = [0u8; 16];
-                tmp[..next_carry].copy_from_slice(&window[window.len() - next_carry..]);
-                chunk[..next_carry].copy_from_slice(&tmp[..next_carry]);
+                let next_carry = filled.min(16);
+                chunk.copy_within(filled - next_carry..filled, 0);
                 carry_len = next_carry;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
         }
     }
+    false
 }
 
 pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool {
-    let Ok(meta) = fs::metadata(p) else {
-        return false;
-    };
+    let Ok(meta) = fs::metadata(p) else { return false };
     if !meta.is_file() {
         return false;
     }
-    let domain = if from_path_search { 3u8 } else { 2u8 };
-    lookup_or_record_clean_git_bin(p, &meta, domain, || {
+    lookup_or_record_clean_git_bin(p, &meta, if from_path_search { 3 } else { 2 }, || {
         let file_len = meta.len();
-        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else {
-            return false;
-        };
-        // `ZGIT_SELF_MARKER` lives in `.rodata` (~53 KiB release ELF), while unstripped debug or
-        // PE/Mach-O builds up to 16 MiB may place `.rdata`/`__const` past 256 KiB.
+        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else { return false };
         let cap = file_len.min(256 * 1024) as usize;
-        let mut buf = vec![0u8; cap];
-        let mut filled = 0usize;
+        let (mut buf, mut filled) = (vec![0u8; cap], 0usize);
         while filled < cap {
             match f.read(&mut buf[filled..]) {
                 Ok(0) => break,
@@ -667,19 +491,12 @@ pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool
             }
         }
         let slice = &buf[..filled];
-        if (from_path_search && slice.starts_with(b"#!"))
+        (from_path_search && slice.starts_with(b"#!"))
             || contains_subslice(slice, &ZGIT_SELF_MARKER)
-        {
-            return true;
-        }
-        if file_len > 256 * 1024
-            && file_len <= 16 * 1024 * 1024
-            && filled >= 16
-            && stream_contains_self_marker(&mut f, &slice[filled - 16..])
-        {
-            return true;
-        }
-        file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit"))
+            || ((256 * 1024 + 1..=16 * 1024 * 1024).contains(&file_len)
+                && filled >= 16
+                && stream_contains_self_marker(&mut f, &slice[filled - 16..]))
+            || (file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit")))
     })
 }
 
@@ -700,12 +517,24 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
     false
 }
 
+#[cfg(unix)]
+#[inline]
+fn meta_is_exec(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.is_file() && (m.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn meta_is_exec(m: &fs::Metadata) -> bool {
+    m.is_file()
+}
+
 pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf, bool)> {
-    let bin_name = if cfg!(windows) { "git.exe" } else { "git" };
-    let bak_name = if cfg!(windows) {
-        "git.exe.bak-pre-zgit"
+    let (bin_name, bak_name) = if cfg!(windows) {
+        ("git.exe", "git.exe.bak-pre-zgit")
     } else {
-        "git.bak-pre-zgit"
+        ("git", "git.bak-pre-zgit")
     };
     let self_exe = env::current_exe().ok();
     #[cfg(unix)]
@@ -723,89 +552,45 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
         #[cfg(not(unix))]
         {
             let _ = m;
-            self_exe
-                .as_deref()
-                .is_some_and(|me| same_file_identity(c, me))
+            self_exe.as_deref().is_some_and(|me| same_file_identity(c, me))
         }
     };
-    let meta_is_exec = |m: &fs::Metadata| -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            m.is_file() && (m.permissions().mode() & 0o111) != 0
-        }
-        #[cfg(not(unix))]
-        {
-            m.is_file()
-        }
-    };
-    let skipped_with_meta = |c: &Path, m: &fs::Metadata| -> bool {
+    let skipped = |c: &Path, m: &fs::Metadata| -> bool {
         if is_self_meta(m, c) {
             return true;
         }
-        if seen_bins.is_empty() {
-            return false;
-        }
-        let count = seen_bins
-            .iter()
-            .filter(|s| same_file_identity(c, s))
-            .count();
-        if count == 0 {
-            return false;
-        }
-        // `#!` wrappers & `zgit` copies skip after 1 hop; unconfirmed compiled binaries allow 1
-        // re-entry (so Nix/Homebrew/Conda `git` hooks calling `zgit` still use the user's `git`)
-        // and skip on >=2 returns (breaking any compiled launcher loop, even >=1 MiB).
-        count
-            >= if is_likely_wrapper_binary(c, true) {
-                1
-            } else {
-                2
-            }
+        let count = seen_bins.iter().filter(|s| same_file_identity(c, s)).count();
+        count > 0 && count >= if is_likely_wrapper_binary(c, true) { 1 } else { 2 }
     };
 
     if let Some(p) = env::var_os("ZGIT_GIT_BIN").map(PathBuf::from)
-        && let Ok(m) = fs::metadata(&p)
-        && meta_is_exec(&m)
-        && !skipped_with_meta(&p, &m)
+        && fs::metadata(&p).is_ok_and(|m| meta_is_exec(&m) && !skipped(&p, &m))
     {
         return Some((p, false));
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(bin_name);
-            let Ok(m) = fs::metadata(&cand) else { continue };
-            if !meta_is_exec(&m) {
-                continue;
-            }
-            if !skipped_with_meta(&cand, &m) {
+            let Ok(m) = fs::metadata(&cand).ok().filter(meta_is_exec).ok_or(()) else { continue };
+            if !skipped(&cand, &m) {
                 return Some((cand, true));
             }
-            // Our shim took this place on PATH: the git it replaced is the one the user chose.
             if is_self_meta(&m, &cand) {
-                let replaced = dir.join(bak_name);
-                if let Ok(rm) = fs::metadata(&replaced)
-                    && meta_is_exec(&rm)
-                    && !skipped_with_meta(&replaced, &rm)
-                    && !is_likely_wrapper_binary(&replaced, false)
-                {
-                    return Some((replaced, true));
+                let bak = dir.join(bak_name);
+                if fs::metadata(&bak).is_ok_and(|rm| {
+                    meta_is_exec(&rm)
+                        && !skipped(&bak, &rm)
+                        && !is_likely_wrapper_binary(&bak, false)
+                }) {
+                    return Some((bak, true));
                 }
             }
         }
     }
     #[cfg(unix)]
-    for fb in [
-        "/usr/bin/git",
-        "/bin/git",
-        "/usr/local/bin/git",
-        "/opt/homebrew/bin/git",
-    ] {
+    for fb in ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"] {
         let p = Path::new(fb);
-        if let Ok(m) = fs::metadata(p)
-            && meta_is_exec(&m)
-            && !skipped_with_meta(p, &m)
-        {
+        if fs::metadata(p).is_ok_and(|m| meta_is_exec(&m) && !skipped(p, &m)) {
             return Some((p.to_path_buf(), false));
         }
     }

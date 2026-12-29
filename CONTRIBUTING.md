@@ -20,7 +20,7 @@ cargo build --locked --release
 CARGO_BIN_EXE_zgit="$PWD/target/release/zgit" cargo test --locked
 ```
 
-When touching `src/cli.rs`, `src/index/`, `src/plumbing/`, `src/log_engine.rs`, `src/render.rs`, or `src/needle.rs`, also verify differential parity on a real repository:
+When touching `src/cli/`, `src/index/`, `src/odb/`, `src/plumbing/`, `src/log_engine/`, `src/guard/`, `src/render.rs`, or `src/needle.rs`, also verify differential parity on a real repository:
 
 ```bash
 ./target/release/zgit -C /path/to/repo --verify log --oneline -S some_symbol

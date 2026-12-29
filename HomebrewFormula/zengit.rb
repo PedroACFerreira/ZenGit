@@ -1,17 +1,46 @@
 class Zengit < Formula
   desc "Drop-in read-only Git accelerator for git log -S/-G and coding agents"
   homepage "https://github.com/PedroACFerreira/ZenGit"
-  license any_of: ["MIT", "Unlicense"]
-  head "https://github.com/PedroACFerreira/ZenGit.git", branch: "main"
-
-  url "https://github.com/PedroACFerreira/ZenGit/archive/refs/tags/v0.1.3.tar.gz"
-  sha256 "393e31f2cf7ca28ae521e5e7118c8316395162ac48b5d5c078a7cf0f5ded45d6"
   version "0.1.3"
+  license any_of: ["MIT", "Unlicense"]
 
-  depends_on "rust" => :build
+  depends_on "git"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "18c14e62fa8cae7a01f9d6c0e0d76efc2e18f7d1b8b318fed43b50f20af85df1"
+    end
+    on_intel do
+      url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "286d85cd691dbd813e90a8a8ad795c5b2b69252d46dd3d6aa7e1f054aba3d9f4"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "bb9f6312559ccefe8fb7dc84795f2a58cbe7e5ad5ab9e6045b0b67bb795e87fb"
+    end
+    on_intel do
+      url "https://github.com/PedroACFerreira/ZenGit/releases/download/v#{version}/zengit-#{version}-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "24fb841891713ff0424ffd2aaec2d9f79de984c80b2514c418d12ebd07add10c"
+    end
+  end
+
+  head do
+    url "https://github.com/PedroACFerreira/ZenGit.git", branch: "main"
+    depends_on "rust" => :build
+  end
 
   def install
-    system "cargo", "install", *std_cargo_args
+    if build.head?
+      system "cargo", "install", *std_cargo_args
+    else
+      zgit_bin = (buildpath/"zgit").exist? ? buildpath/"zgit" : Dir[buildpath/"*/zgit"].first
+      odie "zgit binary not found in release archive" unless zgit_bin
+      bin.install zgit_bin
+    end
   end
 
   test do

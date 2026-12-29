@@ -60,130 +60,101 @@ impl PickaxeKind {
 pub const fn tag_gram(domain: u8, payload: u32) -> TaggedGram {
     ((domain as u64) << 32) | (payload as u64)
 }
-
 #[inline]
 pub const fn ascii_lower_byte(b: u8) -> u8 {
     if b.is_ascii_uppercase() { b + 32 } else { b }
 }
-
 #[inline]
 pub const fn pack_gram4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
-    (ascii_lower_byte(b0) as u32)
-        | ((ascii_lower_byte(b1) as u32) << 8)
-        | ((ascii_lower_byte(b2) as u32) << 16)
-        | ((ascii_lower_byte(b3) as u32) << 24)
+    pack_gram3(b0, b1, b2) | ((ascii_lower_byte(b3) as u32) << 24)
 }
-
 #[inline]
 pub const fn pack_gram3(b0: u8, b1: u8, b2: u8) -> u32 {
-    (ascii_lower_byte(b0) as u32)
-        | ((ascii_lower_byte(b1) as u32) << 8)
-        | ((ascii_lower_byte(b2) as u32) << 16)
+    pack_gram2(b0, b1) | ((ascii_lower_byte(b2) as u32) << 16)
 }
-
 #[inline]
 pub const fn pack_gram2(b0: u8, b1: u8) -> u32 {
     (ascii_lower_byte(b0) as u32) | ((ascii_lower_byte(b1) as u32) << 8)
 }
 
-pub fn grams_of_slice_dom(bytes: &[u8], allow_short_line: bool) -> Vec<TaggedGram> {
-    let mut out: Vec<TaggedGram> = if bytes.len() >= 4 {
-        let mut v: Vec<TaggedGram> = bytes
-            .windows(4)
-            .map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3])))
-            .collect();
-        if allow_short_line && (4..=7).contains(&bytes.len()) && !bytes.contains(&b'\n') {
-            v.extend(
-                bytes
-                    .windows(3)
-                    .map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))),
-            );
-        }
-        v
-    } else if allow_short_line && bytes.len() == 3 {
-        vec![tag_gram(
-            DOM_LINE_G3,
-            pack_gram3(bytes[0], bytes[1], bytes[2]),
-        )]
-    } else if allow_short_line && bytes.len() == 2 {
-        vec![tag_gram(DOM_LINE_G2, pack_gram2(bytes[0], bytes[1]))]
-    } else {
-        return Vec::new();
-    };
-    out.sort_unstable();
-    out.dedup();
-    out
+#[inline]
+fn dedup_sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
-pub fn compile_needle(
-    raw: &[u8],
-    kind: PickaxeKind,
-    ignore_case: bool,
-    allow_line_domain: bool,
-) -> NeedlePlan {
-    if raw.is_empty() || (ignore_case && (raw.iter().any(|&b| b >= 0x80) || is_turkic_locale())) {
+fn push_content_grams(r: &[u8], allow_short: bool, no_nl: bool, out: &mut Vec<TaggedGram>) {
+    if r.len() >= 4 {
+        out.extend(
+            r.windows(4).map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3]))),
+        );
+        if allow_short && (4..=7).contains(&r.len()) && !r.contains(&b'\n') {
+            out.extend(r.windows(3).map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))));
+        }
+    } else if allow_short && (!no_nl || !r.contains(&b'\n')) {
+        if r.len() == 3 {
+            out.push(tag_gram(DOM_LINE_G3, pack_gram3(r[0], r[1], r[2])));
+        } else if r.len() == 2 {
+            out.push(tag_gram(DOM_LINE_G2, pack_gram2(r[0], r[1])));
+        }
+    }
+}
+
+pub fn grams_of_slice_dom(bytes: &[u8], allow_short_line: bool) -> Vec<TaggedGram> {
+    let mut out = Vec::new();
+    push_content_grams(bytes, allow_short_line, false, &mut out);
+    dedup_sorted(out)
+}
+
+pub fn compile_needle(raw: &[u8], kind: PickaxeKind, icase: bool, allow_line: bool) -> NeedlePlan {
+    if raw.is_empty()
+        || (kind.is_regex() && raw.contains(&b'\n'))
+        || (icase && (!raw.is_ascii() || is_turkic_locale()))
+    {
         return NeedlePlan::Unindexed;
     }
     match kind {
-        PickaxeKind::LiteralS => compile_literal_s(raw, allow_line_domain),
-        PickaxeKind::RegexS if !raw.contains(&b'\n') => {
-            compile_ere(raw, true, true, allow_line_domain)
-        }
-        PickaxeKind::GrepG if !raw.contains(&b'\n') => compile_ere(raw, true, false, false),
-        _ => NeedlePlan::Unindexed,
+        PickaxeKind::LiteralS => compile_literal_s(raw, allow_line),
+        PickaxeKind::RegexS => posix_content_plan(raw, true, true, false, allow_line),
+        PickaxeKind::GrepG => posix_content_plan(raw, true, false, false, false),
     }
 }
 
 fn is_turkic_locale() -> bool {
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Some(v) = std::env::var_os(var).filter(|s| !s.is_empty()) {
-            let b = v.as_encoded_bytes();
-            let prefix_2 = b.len() >= 2
-                && (b[..2].eq_ignore_ascii_case(b"tr") || b[..2].eq_ignore_ascii_case(b"az"));
-            let prefix_crh = b.len() >= 3
-                && b[..3].eq_ignore_ascii_case(b"crh")
-                && b.get(3).is_none_or(|c| matches!(c, b'_' | b'.' | b'@'));
-            let prefix_turkish = b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"turkish");
-            let has_iqtelif = b.windows(8).any(|w| w.eq_ignore_ascii_case(b"@iqtelif"));
-            return prefix_2 || prefix_crh || prefix_turkish || has_iqtelif;
-        }
-    }
-    false
+    let Some(v) = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|s| !s.is_empty()))
+    else {
+        return false;
+    };
+    let b = v.as_encoded_bytes();
+    (b.len() >= 2 && (b[..2].eq_ignore_ascii_case(b"tr") || b[..2].eq_ignore_ascii_case(b"az")))
+        || (b.len() >= 3
+            && b[..3].eq_ignore_ascii_case(b"crh")
+            && b.get(3).is_none_or(|c| b"_.@".contains(c)))
+        || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"turkish"))
+        || b.windows(8).any(|w| w.eq_ignore_ascii_case(b"@iqtelif"))
+}
+
+fn single_clause_plan(gs: Vec<TaggedGram>) -> NeedlePlan {
+    if gs.is_empty() { NeedlePlan::Unindexed } else { NeedlePlan::Indexed(vec![gs]) }
 }
 
 fn compile_literal_s(raw: &[u8], allow_line_domain: bool) -> NeedlePlan {
-    if !raw.contains(&b'\n') {
-        let gs = grams_of_slice_dom(raw, allow_line_domain);
-        return if gs.is_empty() {
-            NeedlePlan::Unindexed
-        } else {
-            NeedlePlan::Indexed(vec![gs])
-        };
+    let nls: Vec<usize> =
+        raw.iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i)).collect();
+    if nls.is_empty() {
+        return single_clause_plan(grams_of_slice_dom(raw, allow_line_domain));
     }
-
-    let parts: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
-    if parts.len() <= 2 {
-        let gs = grams_of_slice_dom(raw, false);
-        return if gs.is_empty() {
-            NeedlePlan::Unindexed
-        } else {
-            NeedlePlan::Indexed(vec![gs])
-        };
+    if nls.len() == 1 {
+        return single_clause_plan(grams_of_slice_dom(raw, false));
     }
-
-    let mut branches = Vec::with_capacity(parts.len() - 1);
-    for i in 0..(parts.len() - 1) {
-        let mut pair = Vec::with_capacity(parts[i].len() + parts[i + 1].len() + 3);
-        if i > 0 {
-            pair.push(b'\n');
-        }
-        pair.extend_from_slice(parts[i]);
-        pair.push(b'\n');
-        pair.extend_from_slice(parts[i + 1]);
-        if i + 1 < parts.len() - 1 {
-            pair.push(b'\n');
-        }
-        let gs = grams_of_slice_dom(&pair, false);
+    let mut branches = Vec::with_capacity(nls.len());
+    for i in 0..nls.len() {
+        let start = if i == 0 { 0 } else { nls[i - 1] };
+        let end = if i + 1 < nls.len() { nls[i + 1] + 1 } else { raw.len() };
+        let gs = grams_of_slice_dom(&raw[start..end], false);
         if gs.is_empty() {
             return NeedlePlan::Unindexed;
         }
@@ -193,22 +164,42 @@ fn compile_literal_s(raw: &[u8], allow_line_domain: bool) -> NeedlePlan {
 }
 
 const MAX_BRANCHES: usize = 8;
+const MAX_REGEX_GROUP_DEPTH: u16 = 64;
 
 #[derive(Clone)]
 struct Branch {
     runs: Vec<Vec<u8>>,
-    exact_empty: bool,
-    open_left: bool,
-    open_right: bool,
+    exact: bool,
+    ol: bool,
+    or: bool,
 }
 
 impl Branch {
-    fn unknown() -> Self {
-        Self {
-            runs: Vec::new(),
-            exact_empty: false,
-            open_left: false,
-            open_right: false,
+    fn join(a: &Self, b: &Self) -> Self {
+        if a.exact {
+            return b.clone();
+        }
+        if b.exact {
+            return a.clone();
+        }
+        match (a.runs.is_empty(), b.runs.is_empty()) {
+            (true, true) => Self { runs: Vec::new(), exact: false, ol: false, or: false },
+            (true, false) => Self { runs: b.runs.clone(), exact: false, ol: false, or: b.or },
+            (false, true) => Self { runs: a.runs.clone(), exact: false, ol: a.ol, or: false },
+            (false, false) => {
+                let mut runs = Vec::with_capacity(a.runs.len() + b.runs.len());
+                if a.or && b.ol {
+                    runs.extend_from_slice(&a.runs[..a.runs.len() - 1]);
+                    let mut merged = a.runs.last().unwrap().clone();
+                    merged.extend_from_slice(&b.runs[0]);
+                    runs.push(merged);
+                    runs.extend_from_slice(&b.runs[1..]);
+                } else {
+                    runs.extend_from_slice(&a.runs);
+                    runs.extend_from_slice(&b.runs);
+                }
+                Self { runs, exact: false, ol: a.ol, or: b.or }
+            }
         }
     }
 }
@@ -218,147 +209,39 @@ struct EreSummary(Vec<Branch>);
 
 impl EreSummary {
     fn unknown() -> Self {
-        Self(vec![Branch::unknown()])
+        Self(vec![Branch { runs: Vec::new(), exact: false, ol: false, or: false }])
     }
-
     fn empty_exact() -> Self {
-        Self(vec![Branch {
-            runs: Vec::new(),
-            exact_empty: true,
-            open_left: true,
-            open_right: true,
-        }])
+        Self(vec![Branch { runs: Vec::new(), exact: true, ol: true, or: true }])
     }
-
+    fn run(bytes: Vec<u8>) -> Self {
+        Self(vec![Branch { runs: vec![bytes], exact: false, ol: true, or: true }])
+    }
     fn single_byte(b: u8) -> Self {
-        Self(vec![Branch {
-            runs: vec![vec![b]],
-            exact_empty: false,
-            open_left: true,
-            open_right: true,
-        }])
+        Self::run(vec![b])
     }
-
     fn score(&self) -> usize {
-        self.0
-            .iter()
-            .map(|br| br.runs.iter().map(Vec::len).max().unwrap_or(0))
-            .min()
-            .unwrap_or(0)
+        self.0.iter().map(|br| br.runs.iter().map(Vec::len).max().unwrap_or(0)).min().unwrap_or(0)
     }
-
-    fn break_exact(&mut self) {
+    fn broken(mut self) -> Self {
         for br in &mut self.0 {
-            if !br.exact_empty {
-                br.open_right = false;
+            if !br.exact {
+                br.or = false;
             }
         }
+        self
     }
-
     fn concat(mut self, mut rhs: Self) -> Self {
         if self.0.len() * rhs.0.len() > MAX_BRANCHES {
-            return if self.score() >= rhs.score() {
-                for br in &mut self.0 {
-                    br.exact_empty = false;
-                    br.open_right = false;
-                }
-                self
-            } else {
-                for br in &mut rhs.0 {
-                    br.exact_empty = false;
-                    br.open_left = false;
-                }
-                rhs
-            };
-        }
-        if let ([a], [b]) = (&mut self.0[..], &mut rhs.0[..]) {
-            if a.exact_empty {
-                return rhs;
-            }
-            if b.exact_empty {
+            if self.score() >= rhs.score() {
+                self.0.iter_mut().for_each(|br| (br.exact, br.or) = (false, false));
                 return self;
             }
-            match (a.runs.is_empty(), b.runs.is_empty()) {
-                (true, true) => {
-                    *a = Branch::unknown();
-                }
-                (true, false) => {
-                    a.runs = std::mem::take(&mut b.runs);
-                    a.exact_empty = false;
-                    a.open_left = false;
-                    a.open_right = b.open_right;
-                }
-                (false, true) => {
-                    a.exact_empty = false;
-                    a.open_right = false;
-                }
-                (false, false) => {
-                    let mut b_iter = b.runs.drain(..);
-                    if a.open_right
-                        && b.open_left
-                        && let Some(last_a) = a.runs.last_mut()
-                        && let Some(first_b) = b_iter.next()
-                    {
-                        last_a.extend_from_slice(&first_b);
-                    }
-                    a.runs.extend(b_iter);
-                    a.exact_empty = false;
-                    a.open_right = b.open_right;
-                }
-            }
-            return self;
+            rhs.0.iter_mut().for_each(|br| (br.exact, br.ol) = (false, false));
+            return rhs;
         }
-        let mut out = Vec::with_capacity(self.0.len() * rhs.0.len());
-        for a in &self.0 {
-            for b in &rhs.0 {
-                if a.exact_empty {
-                    out.push(b.clone());
-                } else if b.exact_empty {
-                    out.push(a.clone());
-                } else {
-                    match (a.runs.is_empty(), b.runs.is_empty()) {
-                        (true, true) => out.push(Branch::unknown()),
-                        (true, false) => out.push(Branch {
-                            runs: b.runs.clone(),
-                            exact_empty: false,
-                            open_left: false,
-                            open_right: b.open_right,
-                        }),
-                        (false, true) => out.push(Branch {
-                            runs: a.runs.clone(),
-                            exact_empty: false,
-                            open_left: a.open_left,
-                            open_right: false,
-                        }),
-                        (false, false) => {
-                            let mut runs = Vec::with_capacity(a.runs.len() + b.runs.len());
-                            if a.open_right && b.open_left {
-                                runs.extend_from_slice(&a.runs[..a.runs.len() - 1]);
-                                let mut merged = Vec::with_capacity(
-                                    a.runs.last().unwrap().len() + b.runs[0].len(),
-                                );
-                                merged.extend_from_slice(a.runs.last().unwrap());
-                                merged.extend_from_slice(&b.runs[0]);
-                                runs.push(merged);
-                                runs.extend_from_slice(&b.runs[1..]);
-                            } else {
-                                runs.extend_from_slice(&a.runs);
-                                runs.extend_from_slice(&b.runs);
-                            }
-                            out.push(Branch {
-                                runs,
-                                exact_empty: false,
-                                open_left: a.open_left,
-                                open_right: b.open_right,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Self(out)
+        Self(self.0.iter().flat_map(|a| rhs.0.iter().map(move |b| Branch::join(a, b))).collect())
     }
-
     fn alt(mut self, rhs: Self) -> Self {
         if self.0.len() + rhs.0.len() > MAX_BRANCHES {
             return Self::unknown();
@@ -368,17 +251,59 @@ impl EreSummary {
     }
 }
 
-const MAX_REGEX_GROUP_DEPTH: u16 = 64;
+fn parse_brace_bounds(
+    src: &[u8],
+    start: usize,
+    pcre: bool,
+    bre: bool,
+    meta: bool,
+) -> Option<(usize, usize)> {
+    let take_while = |mut k: usize, pred: fn(&u8) -> bool| {
+        while src.get(k).is_some_and(pred) {
+            k += 1;
+        }
+        k
+    };
+    let ws = |k: usize| if pcre { take_while(k, |c| matches!(c, b' ' | b'\t')) } else { k };
+    let d0 = ws(start);
+    let d1 = take_while(d0, u8::is_ascii_digit);
+    let has_min = d1 > d0;
+    if meta && !has_min {
+        return None;
+    }
+    let min_rep: usize =
+        if has_min { std::str::from_utf8(&src[d0..d1]).ok()?.parse().ok()? } else { 0 };
+    let mut i = ws(d1);
+    let mut has_max = false;
+    if src.get(i) == Some(&b',') {
+        let m0 = ws(i + 1);
+        let m1 = take_while(m0, u8::is_ascii_digit);
+        has_max = m1 > m0;
+        if has_max && !pcre {
+            let max_rep: usize = std::str::from_utf8(&src[m0..m1]).ok()?.parse().ok()?;
+            if has_min && max_rep < min_rep {
+                return None;
+            }
+        }
+        i = ws(m1);
+    }
+    if !has_min && !has_max {
+        return None;
+    }
+    let end = if bre {
+        (src.get(i..i + 2) == Some(b"\\}")).then_some(i + 2)?
+    } else {
+        (src.get(i) == Some(&b'}')).then_some(i + 1)?
+    };
+    Some((min_rep, end))
+}
 
-/// Unified dialect-aware POSIX BRE (`ere = false`) / POSIX ERE (`ere = true`) parser for
-/// `-S --pickaxe-regex` (`allow_wildcards = false`), `-G`, `--grep`/`--author`/`--committer`,
-/// and `git grep` snapshot Bloom pruning.
 struct PosixRegexParser<'a> {
     src: &'a [u8],
     pos: usize,
     ere: bool,
-    allow_wildcards: bool,
-    forbid_newline_wildcards: bool,
+    wild: bool,
+    no_nl: bool,
     is_meta: bool,
     aborted: bool,
     depth: u16,
@@ -386,79 +311,33 @@ struct PosixRegexParser<'a> {
 
 impl<'a> PosixRegexParser<'a> {
     #[inline]
-    fn at_alt(&self) -> Option<usize> {
-        if self.ere {
-            (self.src.get(self.pos) == Some(&b'|')).then_some(1)
-        } else {
-            (self.src.get(self.pos..self.pos + 2) == Some(b"\\|")).then_some(2)
-        }
+    fn abort(&mut self) -> EreSummary {
+        self.aborted = true;
+        EreSummary::unknown()
     }
 
     #[inline]
-    fn at_close_group(&self) -> Option<usize> {
+    fn at_delim(&self, ch: u8, esc: &[u8; 2]) -> Option<usize> {
         if self.ere {
-            (self.src.get(self.pos) == Some(&b')')).then_some(1)
+            (self.src.get(self.pos) == Some(&ch)).then_some(1)
         } else {
-            (self.src.get(self.pos..self.pos + 2) == Some(b"\\)")).then_some(2)
+            (self.src.get(self.pos..self.pos + 2) == Some(esc.as_slice())).then_some(2)
         }
     }
 
-    fn parse_brace_quant(&self) -> Option<(usize, usize)> {
-        let mut i = self.pos + if self.ere { 1 } else { 2 };
-        let s_min = i;
-        while i < self.src.len() && self.src[i].is_ascii_digit() {
-            i += 1;
-        }
-        let has_min = i > s_min;
-        if self.is_meta && !has_min {
-            return None;
-        }
-        let min_rep: usize = if has_min {
-            std::str::from_utf8(&self.src[s_min..i])
-                .ok()?
-                .parse()
-                .ok()?
-        } else {
-            0
-        };
-        let mut has_max = false;
-        if self.src.get(i) == Some(&b',') {
-            i += 1;
-            let s_max = i;
-            while i < self.src.len() && self.src[i].is_ascii_digit() {
-                i += 1;
-            }
-            has_max = i > s_max;
-            if has_max {
-                let max_rep: usize = std::str::from_utf8(&self.src[s_max..i])
-                    .ok()?
-                    .parse()
-                    .ok()?;
-                if has_min && max_rep < min_rep {
-                    return None;
-                }
-            }
-        } else if !has_min {
-            return None;
-        }
-        if !has_min && !has_max {
-            return None;
-        }
-        if self.ere {
-            (self.src.get(i) == Some(&b'}')).then_some((min_rep, i + 1))
-        } else {
-            (self.src.get(i..i + 2) == Some(b"\\}")).then_some((min_rep, i + 2))
+    fn skip_utf8_cont(&mut self) {
+        while self.pos < self.src.len() && (self.src[self.pos] & 0xc0) == 0x80 {
+            self.pos += 1;
         }
     }
 
     fn parse_alt(&mut self, in_group: bool) -> EreSummary {
         let mut acc = self.parse_concat(in_group);
         while !self.aborted
-            && let Some(adv) = self.at_alt()
+            && let Some(adv) = self.at_delim(b'|', b"\\|")
         {
             self.pos += adv;
-            let rhs = self.parse_concat(in_group);
-            acc = acc.alt(rhs);
+            acc = acc.alt(self.parse_concat(in_group));
         }
         acc
     }
@@ -466,14 +345,13 @@ impl<'a> PosixRegexParser<'a> {
     fn parse_concat(&mut self, in_group: bool) -> EreSummary {
         let mut acc = EreSummary::empty_exact();
         while !self.aborted && self.pos < self.src.len() {
-            if self.at_alt().is_some()
+            if self.at_delim(b'|', b"\\|").is_some()
                 || ((in_group || !self.is_meta) && self.ere && self.src[self.pos] == b')')
-                || (in_group && !self.ere && self.at_close_group().is_some())
+                || (in_group && !self.ere && self.at_delim(b')', b"\\)").is_some())
             {
                 break;
             }
-            let atom = self.parse_quantified();
-            acc = acc.concat(atom);
+            acc = acc.concat(self.parse_quantified());
         }
         acc
     }
@@ -481,392 +359,192 @@ impl<'a> PosixRegexParser<'a> {
     fn parse_quantified(&mut self) -> EreSummary {
         let mut atom = self.parse_atom();
         while !self.aborted && self.pos < self.src.len() {
-            match self.src.get(self.pos..) {
-                Some([b'*', ..]) => {
-                    self.pos += 1;
-                    atom = EreSummary::unknown();
-                }
-                Some([b'?', ..]) if self.ere => {
-                    self.pos += 1;
-                    atom = EreSummary::unknown();
-                }
-                Some([b'\\', b'?', ..]) if !self.ere => {
-                    self.pos += 2;
-                    atom = EreSummary::unknown();
-                }
-                Some([b'+', ..]) if self.ere => {
-                    self.pos += 1;
-                    atom.break_exact();
-                }
-                Some([b'\\', b'+', ..]) if !self.ere => {
-                    self.pos += 2;
-                    atom.break_exact();
-                }
-                Some([b'{', ..]) if self.ere => match self.parse_brace_quant() {
-                    Some((min_rep, after)) => {
-                        self.pos = after;
-                        if min_rep == 0 || self.is_meta {
-                            atom = EreSummary::unknown();
-                        } else {
-                            atom.break_exact();
-                        }
-                    }
-                    None => {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                },
-                Some([b'\\', b'{', ..]) if !self.ere => match self.parse_brace_quant() {
-                    Some((_, after)) => {
-                        self.pos = after;
-                        atom = EreSummary::unknown();
-                    }
-                    None => {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                },
-                _ => break,
+            if self.src[self.pos] == b'*' {
+                (self.pos, atom) = (self.pos + 1, EreSummary::unknown());
+            } else if let Some(adv) = self.at_delim(b'?', b"\\?") {
+                (self.pos, atom) = (self.pos + adv, EreSummary::unknown());
+            } else if let Some(adv) = self.at_delim(b'+', b"\\+") {
+                (self.pos, atom) = (self.pos + adv, atom.broken());
+            } else if let Some(adv) = self.at_delim(b'{', b"\\{") {
+                let Some((min, after)) =
+                    parse_brace_bounds(self.src, self.pos + adv, false, !self.ere, self.is_meta)
+                else {
+                    return self.abort();
+                };
+                self.pos = after;
+                atom = if !self.ere || min == 0 || self.is_meta {
+                    EreSummary::unknown()
+                } else {
+                    atom.broken()
+                };
+            } else {
+                break;
             }
         }
         atom
     }
 
+    fn parse_subpattern(&mut self) -> EreSummary {
+        self.depth += 1;
+        let inner = self.parse_alt(true);
+        self.depth -= 1;
+        match self.at_delim(b')', b"\\)") {
+            Some(adv) => (self.pos += adv, inner).1,
+            None => self.abort(),
+        }
+    }
+
     fn parse_atom(&mut self) -> EreSummary {
-        let Some(&b) = self.src.get(self.pos) else {
-            return EreSummary::empty_exact();
-        };
+        let Some(&b) = self.src.get(self.pos) else { return EreSummary::empty_exact() };
+        if let Some(adv) = self.at_delim(b'(', b"\\(") {
+            self.pos += adv;
+            if self.depth >= MAX_REGEX_GROUP_DEPTH
+                || (self.ere && self.is_meta && self.src.get(self.pos) == Some(&b'?'))
+            {
+                return self.abort();
+            }
+            return self.parse_subpattern();
+        }
+        if b == b'[' {
+            return self.parse_bracket();
+        }
+        if b == b'\\' {
+            let Some(&esc) = self.src.get(self.pos + 1) else { return self.abort() };
+            if (!self.ere && b"){}|+?".contains(&esc))
+                || (self.is_meta && esc.is_ascii_digit())
+                || matches!(esc, b'1'..=b'9')
+            {
+                return self.abort();
+            }
+            self.pos += 2;
+            if b".[]\\^$*/".contains(&esc) || (self.ere && b"+?{}()|".contains(&esc)) {
+                let lit = if self.is_meta { ascii_lower_byte(esc) } else { esc };
+                return EreSummary::single_byte(lit);
+            }
+            self.aborted |= if self.no_nl { !b"bB<>wd".contains(&esc) } else { !self.wild };
+            return EreSummary::unknown();
+        }
+        self.pos += 1;
         match b {
-            b'(' if self.ere => {
-                if self.depth >= MAX_REGEX_GROUP_DEPTH {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                self.pos += 1;
-                if self.is_meta && self.src.get(self.pos) == Some(&b'?') {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                self.depth += 1;
-                let inner = self.parse_alt(true);
-                self.depth -= 1;
-                if let Some(adv) = self.at_close_group() {
-                    self.pos += adv;
-                    inner
-                } else {
-                    self.aborted = true;
-                    EreSummary::unknown()
-                }
+            b')' | b'*' | b'+' | b'?' | b'{' if self.ere => self.abort(),
+            b'*' => EreSummary::unknown(),
+            b'^' | b'$' if !self.is_meta => EreSummary::empty_exact(),
+            b'^' | b'$' => EreSummary::unknown(),
+            b'.' => (self.aborted |= !self.wild, EreSummary::unknown()).1,
+            _ if !self.is_meta && b < 0x80 => EreSummary::single_byte(b),
+            _ if !self.is_meta => (self.skip_utf8_cont(), EreSummary::unknown()).1,
+            0x20..=0x7e => EreSummary::single_byte(ascii_lower_byte(b)),
+            0x80.. => {
+                let start = self.pos - 1;
+                self.skip_utf8_cont();
+                EreSummary::run(self.src[start..self.pos].to_vec())
             }
-            b')' if self.ere => {
-                self.aborted = true;
-                EreSummary::unknown()
-            }
-            b'^' | b'$' => {
-                self.pos += 1;
-                if self.is_meta {
-                    EreSummary::unknown()
-                } else {
-                    EreSummary::empty_exact()
-                }
-            }
-            b'.' => {
-                self.pos += 1;
-                self.aborted |= !self.allow_wildcards;
-                EreSummary::unknown()
-            }
-            b'[' => self.parse_bracket(),
-            b'*' | b'+' | b'?' | b'{' if self.ere => {
-                self.aborted = true;
-                EreSummary::unknown()
-            }
-            b'*' if !self.ere => {
-                self.pos += 1;
-                EreSummary::unknown()
-            }
-            b'\\' => {
-                if !self.ere && self.src.get(self.pos..self.pos + 2) == Some(b"\\(") {
-                    if self.depth >= MAX_REGEX_GROUP_DEPTH {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                    self.pos += 2;
-                    self.depth += 1;
-                    let inner = self.parse_alt(true);
-                    self.depth -= 1;
-                    if let Some(adv) = self.at_close_group() {
-                        self.pos += adv;
-                        return inner;
-                    }
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                let Some(&esc) = self.src.get(self.pos + 1) else {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                };
-                if !self.ere && matches!(esc, b')' | b'{' | b'}' | b'|' | b'+' | b'?') {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                if (self.is_meta && esc.is_ascii_digit()) || matches!(esc, b'1'..=b'9') {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                let is_lit_esc = if self.ere {
-                    matches!(
-                        esc,
-                        b'.' | b'['
-                            | b']'
-                            | b'\\'
-                            | b'^'
-                            | b'$'
-                            | b'*'
-                            | b'+'
-                            | b'?'
-                            | b'{'
-                            | b'}'
-                            | b'('
-                            | b')'
-                            | b'|'
-                            | b'/'
-                    )
-                } else {
-                    matches!(esc, b'.' | b'[' | b']' | b'\\' | b'^' | b'$' | b'*' | b'/')
-                };
-                self.pos += 2;
-                if is_lit_esc {
-                    if self.is_meta {
-                        EreSummary::single_byte(ascii_lower_byte(esc))
-                    } else {
-                        EreSummary::single_byte(esc)
-                    }
-                } else if self.forbid_newline_wildcards {
-                    if !matches!(esc, b'b' | b'B' | b'<' | b'>' | b'w' | b'd') {
-                        self.aborted = true;
-                    }
-                    EreSummary::unknown()
-                } else {
-                    self.aborted |= !self.allow_wildcards;
-                    EreSummary::unknown()
-                }
-            }
-            _ if !self.is_meta => {
-                self.pos += 1;
-                if b >= 0x80 {
-                    while self.pos < self.src.len() && (self.src[self.pos] & 0xC0) == 0x80 {
-                        self.pos += 1;
-                    }
-                    EreSummary::unknown()
-                } else {
-                    EreSummary::single_byte(b)
-                }
-            }
-            c if (0x20..=0x7e).contains(&c) => {
-                self.pos += 1;
-                EreSummary::single_byte(ascii_lower_byte(c))
-            }
-            c if c >= 0x80 => {
-                let start = self.pos;
-                self.pos += 1;
-                while self.pos < self.src.len() && (self.src[self.pos] & 0xc0) == 0x80 {
-                    self.pos += 1;
-                }
-                EreSummary(vec![Branch {
-                    runs: vec![self.src[start..self.pos].to_vec()],
-                    exact_empty: false,
-                    open_left: true,
-                    open_right: true,
-                }])
-            }
-            _ => {
-                self.pos += 1;
-                EreSummary::unknown()
-            }
+            _ => EreSummary::unknown(),
         }
     }
 
     fn parse_bracket(&mut self) -> EreSummary {
+        const SAFE_NL: &[&[u8]] = &[
+            b"alnum", b"alpha", b"blank", b"digit", b"graph", b"lower", b"print", b"punct",
+            b"upper", b"xdigit",
+        ];
         self.pos += 1;
-        if !self.allow_wildcards {
-            self.aborted = true;
-            return EreSummary::unknown();
-        }
         let negated = self.src.get(self.pos) == Some(&b'^');
-        if negated {
-            if self.forbid_newline_wildcards {
-                self.aborted = true;
-                return EreSummary::unknown();
-            }
-            self.pos += 1;
+        if !self.wild || (negated && self.no_nl) {
+            return self.abort();
         }
-        let mut small: Option<Vec<u8>> = (!self.is_meta && !negated).then(|| Vec::with_capacity(4));
+        self.pos += usize::from(negated);
+        let mut small = (!self.is_meta && !negated).then(|| Vec::with_capacity(4));
         if self.src.get(self.pos) == Some(&b']') {
-            if let Some(ref mut chs) = small {
+            if let Some(chs) = &mut small {
                 chs.push(b']');
             }
             self.pos += 1;
         }
         while self.pos < self.src.len() {
             if self.src[self.pos] == b'['
-                && self
-                    .src
-                    .get(self.pos + 1)
-                    .is_some_and(|c| matches!(c, b':' | b'.' | b'='))
+                && let Some(&delim @ (b':' | b'.' | b'=')) = self.src.get(self.pos + 1)
             {
                 small = None;
-                let delim = self.src[self.pos + 1];
-                let cls_start = self.pos + 2;
-                self.pos += 2;
-                let mut closed = false;
-                while self.pos + 1 < self.src.len() {
-                    if self.src[self.pos] == delim && self.src[self.pos + 1] == b']' {
-                        let cls_name = &self.src[cls_start..self.pos];
-                        if self.forbid_newline_wildcards
-                            && (delim != b':'
-                                || !matches!(
-                                    cls_name,
-                                    b"alnum"
-                                        | b"alpha"
-                                        | b"blank"
-                                        | b"digit"
-                                        | b"graph"
-                                        | b"lower"
-                                        | b"print"
-                                        | b"punct"
-                                        | b"upper"
-                                        | b"xdigit"
-                                ))
-                        {
-                            self.aborted = true;
-                            return EreSummary::unknown();
-                        }
-                        self.pos += 2;
-                        closed = true;
-                        break;
-                    }
-                    self.pos += 1;
+                let cs = self.pos + 2;
+                let Some(end) = self.src[cs..].windows(2).position(|w| w == [delim, b']']) else {
+                    return self.abort();
+                };
+                if self.no_nl && (delim != b':' || !SAFE_NL.contains(&&self.src[cs..cs + end])) {
+                    return self.abort();
                 }
-                if !closed {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
+                self.pos = cs + end + 2;
                 continue;
             }
             let c = self.src[self.pos];
             if c == b']' {
                 self.pos += 1;
-                if let Some(mut chs) = small.filter(|v| !v.is_empty() && v.len() <= 4) {
-                    for x in &mut chs {
-                        *x = ascii_lower_byte(*x);
-                    }
-                    chs.sort_unstable();
-                    chs.dedup();
-                    return EreSummary(
-                        chs.into_iter()
-                            .map(|b| Branch {
-                                runs: vec![vec![b]],
-                                exact_empty: false,
-                                open_left: true,
-                                open_right: true,
-                            })
-                            .collect(),
-                    );
-                }
-                return EreSummary::unknown();
+                let Some(chs) = small.filter(|v| (1..=4).contains(&v.len())) else {
+                    return EreSummary::unknown();
+                };
+                let uniq = dedup_sorted(chs.into_iter().map(ascii_lower_byte).collect());
+                return EreSummary(
+                    uniq.into_iter()
+                        .map(|b| Branch { runs: vec![vec![b]], exact: false, ol: true, or: true })
+                        .collect(),
+                );
             }
-            if self.forbid_newline_wildcards
+            if self.no_nl
                 && (c < 0x20
                     || c == b'\\'
                     || (self.src.get(self.pos + 1) == Some(&b'-')
                         && self.src.get(self.pos + 2).is_some_and(|&hi| hi < 0x20)))
             {
-                self.aborted = true;
-                return EreSummary::unknown();
+                return self.abort();
             }
-            if c == b'-' || c == b'\\' || c >= 0x80 || self.src.get(self.pos + 1) == Some(&b'-') {
-                small = None;
-            } else if let Some(ref mut chs) = small {
-                if chs.len() < 4 {
-                    chs.push(c);
-                } else {
-                    small = None;
-                }
+            let keep =
+                c != b'-' && c != b'\\' && c < 0x80 && self.src.get(self.pos + 1) != Some(&b'-');
+            match small.as_mut().filter(|v| keep && v.len() < 4) {
+                Some(chs) => chs.push(c),
+                None => small = None,
             }
             self.pos += 1;
         }
-        self.aborted = true;
-        EreSummary::unknown()
+        self.abort()
     }
 }
 
-fn summary_to_plan(
-    summary: EreSummary,
-    mut emit_run: impl FnMut(&[u8], &mut Vec<TaggedGram>),
-) -> NeedlePlan {
-    if summary.0.is_empty() {
+fn summary_to_plan(s: EreSummary, mut emit: impl FnMut(&[u8], &mut Vec<TaggedGram>)) -> NeedlePlan {
+    if s.0.is_empty() {
         return NeedlePlan::Unindexed;
     }
-    let mut branches = Vec::with_capacity(summary.0.len());
-    for br in summary.0 {
+    let mut branches = Vec::with_capacity(s.0.len());
+    for br in s.0 {
         let mut gs = Vec::new();
-        for r in &br.runs {
-            emit_run(r, &mut gs);
-        }
-        gs.sort_unstable();
-        gs.dedup();
+        br.runs.iter().for_each(|r| emit(r, &mut gs));
+        let gs = dedup_sorted(gs);
         if gs.is_empty() {
             return NeedlePlan::Unindexed;
         }
         branches.push(gs);
     }
-    branches.sort_unstable();
-    branches.dedup();
-    NeedlePlan::Indexed(branches)
+    NeedlePlan::Indexed(dedup_sorted(branches))
 }
 
-fn summary_to_content_plan(summary: EreSummary, allow_line_domain: bool) -> NeedlePlan {
-    summary_to_plan(summary, |r, gs| {
-        if r.len() >= 4 {
-            gs.extend(
-                r.windows(4)
-                    .map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3]))),
-            );
-            if allow_line_domain && (4..=7).contains(&r.len()) && !r.contains(&b'\n') {
-                gs.extend(
-                    r.windows(3)
-                        .map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))),
-                );
-            }
-        } else if allow_line_domain && r.len() == 3 && !r.contains(&b'\n') {
-            gs.push(tag_gram(DOM_LINE_G3, pack_gram3(r[0], r[1], r[2])));
-        } else if allow_line_domain && r.len() == 2 && !r.contains(&b'\n') {
-            gs.push(tag_gram(DOM_LINE_G2, pack_gram2(r[0], r[1])));
-        }
-    })
-}
-
-fn compile_ere(
-    raw: &[u8],
-    allow_wildcards: bool,
-    forbid_newline_wildcards: bool,
-    allow_line_domain: bool,
-) -> NeedlePlan {
+fn parse_posix(raw: &[u8], ere: bool, wild: bool, no_nl: bool, meta: bool) -> Option<EreSummary> {
     let mut p = PosixRegexParser {
         src: raw,
         pos: 0,
-        ere: true,
-        allow_wildcards,
-        forbid_newline_wildcards,
-        is_meta: false,
+        ere,
+        wild,
+        no_nl,
+        is_meta: meta,
         aborted: false,
         depth: 0,
     };
     let summary = p.parse_alt(false);
-    if p.aborted || p.pos != raw.len() {
-        return NeedlePlan::Unindexed;
-    }
-    summary_to_content_plan(summary, allow_line_domain)
+    (!p.aborted && p.pos == raw.len()).then_some(summary)
+}
+
+fn posix_content_plan(raw: &[u8], ere: bool, no_nl: bool, meta: bool, short: bool) -> NeedlePlan {
+    parse_posix(raw, ere, true, no_nl, meta).map_or(NeedlePlan::Unindexed, |s| {
+        summary_to_plan(s, |r, gs| push_content_grams(r, short, true, gs))
+    })
 }
 
 fn meta_trigrams_strided(run: &[u8]) -> Vec<TaggedGram> {
@@ -878,20 +556,35 @@ fn meta_trigrams_strided(run: &[u8]) -> Vec<TaggedGram> {
     let mut out = Vec::with_capacity(total.min(26));
     let mut idx = 0usize;
     while idx < total {
-        out.push(tag_gram(
-            DOM_META_G3,
-            pack_gram3(run[idx], run[idx + 1], run[idx + 2]),
-        ));
+        out.push(tag_gram(DOM_META_G3, pack_gram3(run[idx], run[idx + 1], run[idx + 2])));
         idx += step;
     }
     let last = total - 1;
-    out.push(tag_gram(
-        DOM_META_G3,
-        pack_gram3(run[last], run[last + 1], run[last + 2]),
-    ));
-    out.sort_unstable();
-    out.dedup();
-    out
+    out.push(tag_gram(DOM_META_G3, pack_gram3(run[last], run[last + 1], run[last + 2])));
+    dedup_sorted(out)
+}
+
+fn reject_raw_or_icase(raw: &[u8], ignore_case: bool) -> bool {
+    raw.is_empty()
+        || raw.contains(&0)
+        || raw.contains(&b'\n')
+        || (ignore_case && (!raw.is_ascii() || is_turkic_locale()))
+}
+
+fn fixed_plan(raw: &[u8], gs: Vec<TaggedGram>) -> (NeedlePlan, bool) {
+    if raw.windows(2).any(|w| w == b"\\E") {
+        (NeedlePlan::Unindexed, false)
+    } else {
+        (single_clause_plan(gs), false)
+    }
+}
+
+fn run_pcre_plan(raw: &[u8], emit: impl FnMut(&[u8], &mut Vec<TaggedGram>)) -> (NeedlePlan, bool) {
+    let (summary_opt, inline_icase) = parse_pcre_summary(raw);
+    if inline_icase && (!raw.is_ascii() || is_turkic_locale()) {
+        return (NeedlePlan::Unindexed, true);
+    }
+    (summary_opt.map_or(NeedlePlan::Unindexed, |s| summary_to_plan(s, emit)), inline_icase)
 }
 
 pub fn compile_single_meta_pattern_ext(
@@ -899,58 +592,20 @@ pub fn compile_single_meta_pattern_ext(
     mode: MetaPatternMode,
     ignore_case: bool,
 ) -> (NeedlePlan, bool) {
-    if raw.is_empty()
-        || raw.contains(&0)
-        || raw.contains(&b'\n')
-        || (ignore_case && (!raw.is_ascii() || is_turkic_locale()))
-    {
+    if reject_raw_or_icase(raw, ignore_case) {
         return (NeedlePlan::Unindexed, false);
     }
     match mode {
-        MetaPatternMode::Fixed => {
-            if raw.windows(2).any(|w| w == b"\\E") {
-                return (NeedlePlan::Unindexed, false);
-            }
-            let gs = meta_trigrams_strided(raw);
-            if gs.is_empty() {
-                (NeedlePlan::Unindexed, false)
-            } else {
-                (NeedlePlan::Indexed(vec![gs]), false)
-            }
-        }
+        MetaPatternMode::Fixed => fixed_plan(raw, meta_trigrams_strided(raw)),
         MetaPatternMode::Bre | MetaPatternMode::Ere => {
-            let mut p = PosixRegexParser {
-                src: raw,
-                pos: 0,
-                ere: matches!(mode, MetaPatternMode::Ere),
-                allow_wildcards: true,
-                forbid_newline_wildcards: false,
-                is_meta: true,
-                aborted: false,
-                depth: 0,
-            };
-            let summary = p.parse_alt(false);
-            if p.aborted || p.pos != raw.len() {
-                return (NeedlePlan::Unindexed, false);
-            }
-            (
-                summary_to_plan(summary, |r, gs| gs.extend(meta_trigrams_strided(r))),
-                false,
-            )
+            let ere = matches!(mode, MetaPatternMode::Ere);
+            let plan = parse_posix(raw, ere, true, false, true)
+                .map_or(NeedlePlan::Unindexed, |s| {
+                    summary_to_plan(s, |r, gs| gs.extend(meta_trigrams_strided(r)))
+                });
+            (plan, false)
         }
-        MetaPatternMode::Pcre => {
-            let (summary_opt, inline_icase) = parse_pcre_summary(raw);
-            if inline_icase && (!raw.is_ascii() || is_turkic_locale()) {
-                return (NeedlePlan::Unindexed, true);
-            }
-            let Some(summary) = summary_opt else {
-                return (NeedlePlan::Unindexed, inline_icase);
-            };
-            (
-                summary_to_plan(summary, |r, gs| gs.extend(meta_trigrams_strided(r))),
-                inline_icase,
-            )
-        }
+        MetaPatternMode::Pcre => run_pcre_plan(raw, |r, gs| gs.extend(meta_trigrams_strided(r))),
     }
 }
 
@@ -959,24 +614,10 @@ pub fn compile_pcre_pickaxe(
     ignore_case: bool,
     allow_line_domain: bool,
 ) -> (NeedlePlan, bool) {
-    if raw.is_empty()
-        || raw.contains(&0)
-        || raw.contains(&b'\n')
-        || (ignore_case && (!raw.is_ascii() || is_turkic_locale()))
-    {
+    if reject_raw_or_icase(raw, ignore_case) {
         return (NeedlePlan::Unindexed, false);
     }
-    let (summary_opt, inline_icase) = parse_pcre_summary(raw);
-    if inline_icase && (!raw.is_ascii() || is_turkic_locale()) {
-        return (NeedlePlan::Unindexed, true);
-    }
-    let Some(summary) = summary_opt else {
-        return (NeedlePlan::Unindexed, inline_icase);
-    };
-    (
-        summary_to_content_plan(summary, allow_line_domain),
-        inline_icase,
-    )
+    run_pcre_plan(raw, |r, gs| push_content_grams(r, allow_line_domain, true, gs))
 }
 
 /// Compiles a `git grep` pattern (`mode`: `0|1` BRE, `2` ERE, `3` Fixed `-F`, `4` PCRE `-P`)
@@ -986,44 +627,14 @@ pub fn compile_snapshot_grep_pattern(
     mode: u8,
     ignore_case: bool,
 ) -> (NeedlePlan, bool) {
-    if raw.is_empty()
-        || raw.contains(&0)
-        || raw.contains(&b'\n')
-        || (ignore_case && (!raw.is_ascii() || is_turkic_locale()))
-    {
+    if reject_raw_or_icase(raw, ignore_case) {
         return (NeedlePlan::Unindexed, false);
     }
     match mode {
-        3 => {
-            if raw.windows(2).any(|w| w == b"\\E") {
-                return (NeedlePlan::Unindexed, false);
-            }
-            let gs = grams_of_slice_dom(raw, false);
-            if gs.is_empty() {
-                (NeedlePlan::Unindexed, false)
-            } else {
-                (NeedlePlan::Indexed(vec![gs]), false)
-            }
-        }
+        3 => fixed_plan(raw, grams_of_slice_dom(raw, false)),
         4 => compile_pcre_pickaxe(raw, ignore_case, false),
-        2 => (compile_ere(raw, true, false, false), false),
-        _ => {
-            let mut p = PosixRegexParser {
-                src: raw,
-                pos: 0,
-                ere: false,
-                allow_wildcards: true,
-                forbid_newline_wildcards: false,
-                is_meta: true,
-                aborted: false,
-                depth: 0,
-            };
-            let summary = p.parse_alt(false);
-            if p.aborted || p.pos != raw.len() {
-                return (NeedlePlan::Unindexed, false);
-            }
-            (summary_to_content_plan(summary, false), false)
-        }
+        2 => (posix_content_plan(raw, true, false, false, false), false),
+        _ => (posix_content_plan(raw, false, false, true, false), false),
     }
 }
 
@@ -1036,50 +647,67 @@ struct PcreParser<'a> {
 }
 
 fn parse_pcre_summary(raw: &[u8]) -> (Option<EreSummary>, bool) {
+    const SAFE_VERBS: [&[u8]; 4] = [b"(*UTF)", b"(*UTF8)", b"(*UCP)", b"(*LF)"];
     let mut pos = 0usize;
     while raw[pos..].starts_with(b"(*") {
-        let rest = &raw[pos..];
-        const SAFE_VERBS: [&[u8]; 4] = [b"(*UTF)", b"(*UTF8)", b"(*UCP)", b"(*LF)"];
-        match SAFE_VERBS.iter().copied().find(|v| rest.starts_with(v)) {
+        match SAFE_VERBS.iter().copied().find(|v| raw[pos..].starts_with(v)) {
             Some(v) => pos += v.len(),
             None => return (None, true),
         }
     }
-    let mut p = PcreParser {
-        src: raw,
-        pos,
-        aborted: false,
-        saw_inline_icase: false,
-        depth: 0,
-    };
+    let mut p = PcreParser { src: raw, pos, aborted: false, saw_inline_icase: false, depth: 0 };
     let summary = p.parse_alt(false);
-    if p.aborted || p.pos != raw.len() || summary.0.is_empty() {
-        (None, p.saw_inline_icase)
-    } else {
-        (Some(summary), p.saw_inline_icase)
-    }
+    let ok = !p.aborted && p.pos == raw.len() && !summary.0.is_empty();
+    (ok.then_some(summary), p.saw_inline_icase)
 }
 
 impl<'a> PcreParser<'a> {
-    /// Transparently consumes PCRE2 lexical no-ops (`(?#...)`, empty `\Q\E`, and stray `\E`)
-    /// so any following quantifier attaches to the preceding repeatable item just as PCRE2 does.
+    #[inline]
+    fn abort(&mut self) -> EreSummary {
+        self.aborted = true;
+        EreSummary::unknown()
+    }
+
+    fn skip_empty_qe(&mut self) {
+        while self.src[self.pos..].starts_with(b"\\Q\\E")
+            || self.src[self.pos..].starts_with(b"\\E")
+        {
+            self.pos += if self.src[self.pos + 1] == b'Q' { 4 } else { 2 };
+        }
+    }
+
+    fn skip_escaped_raw(&mut self) {
+        let q_end = || {
+            self.src[self.pos + 2..]
+                .windows(2)
+                .position(|w| w == b"\\E")
+                .map_or(self.src.len(), |r| r + 4)
+        };
+        let n = match self.src.get(self.pos + 1) {
+            Some(b'Q') => q_end(),
+            Some(b'c') => 3,
+            _ => 2,
+        };
+        self.pos = self.pos.saturating_add(n).min(self.src.len());
+    }
+
+    fn skip_brace(&mut self, strict: bool) {
+        match self.src[self.pos + 1..].iter().position(|&c| c == b'}') {
+            Some(rel) => self.pos += rel + 2,
+            None if strict => self.aborted = true,
+            None => self.pos = self.src.len(),
+        }
+    }
+
     fn skip_pcre_lexical_noops(&mut self) {
-        while !self.aborted && self.pos < self.src.len() {
-            let rest = &self.src[self.pos..];
-            if rest.starts_with(b"(?#") {
-                self.pos += 3;
-                if let Some(rel) = self.src[self.pos..].iter().position(|&c| c == b')') {
-                    self.pos += rel + 1;
-                } else {
-                    self.aborted = true;
-                    break;
-                }
-            } else if rest.starts_with(b"\\Q\\E") {
-                self.pos += 4;
-            } else if rest.starts_with(b"\\E") {
-                self.pos += 2;
-            } else {
+        while !self.aborted {
+            self.skip_empty_qe();
+            if !self.src[self.pos..].starts_with(b"(?#") {
                 break;
+            }
+            match self.src[self.pos + 3..].iter().position(|&c| c == b')') {
+                Some(rel) => self.pos += rel + 4,
+                None => self.aborted = true,
             }
         }
     }
@@ -1088,8 +716,7 @@ impl<'a> PcreParser<'a> {
         let mut acc = self.parse_concat(in_group);
         while !self.aborted && self.src.get(self.pos) == Some(&b'|') {
             self.pos += 1;
-            let rhs = self.parse_concat(in_group);
-            acc = acc.alt(rhs);
+            acc = acc.alt(self.parse_concat(in_group));
         }
         acc
     }
@@ -1098,19 +725,14 @@ impl<'a> PcreParser<'a> {
         let mut acc = EreSummary::empty_exact();
         while !self.aborted {
             self.skip_pcre_lexical_noops();
-            if self.aborted || self.pos >= self.src.len() {
-                break;
-            }
-            let b = self.src[self.pos];
+            let Some(&b) = self.src.get(self.pos).filter(|_| !self.aborted) else { break };
             if b == b'|' || (in_group && b == b')') {
                 break;
             }
-            if !in_group && b == b')' {
-                self.aborted = true;
-                return EreSummary::unknown();
+            if b == b')' {
+                return self.abort();
             }
-            let atom = self.parse_quantified();
-            acc = acc.concat(atom);
+            acc = acc.concat(self.parse_quantified());
         }
         acc
     }
@@ -1119,153 +741,57 @@ impl<'a> PcreParser<'a> {
         let mut atom = self.parse_atom();
         while !self.aborted {
             self.skip_pcre_lexical_noops();
-            if self.aborted || self.pos >= self.src.len() {
-                break;
-            }
-            match self.src[self.pos] {
-                b'*' | b'?' => {
-                    self.pos += 1;
-                    if matches!(self.src.get(self.pos), Some(b'?' | b'+')) {
-                        self.pos += 1;
-                    }
-                    atom = EreSummary::unknown();
-                }
-                b'+' => {
-                    self.pos += 1;
-                    if matches!(self.src.get(self.pos), Some(b'?' | b'+')) {
-                        self.pos += 1;
-                    }
-                    for br in &mut atom.0 {
-                        br.open_right = false;
-                    }
-                }
-                b'{' => {
-                    if let Some((end_pos, min_rep)) = self.try_parse_brace_quant() {
-                        self.pos = end_pos;
-                        if matches!(self.src.get(self.pos), Some(b'?' | b'+')) {
-                            self.pos += 1;
-                        }
-                        if min_rep == 0 {
-                            atom = EreSummary::unknown();
-                        } else {
-                            for br in &mut atom.0 {
-                                br.open_right = false;
-                            }
-                        }
-                    } else {
-                        if self
+            let Some(&q) = self.src.get(self.pos).filter(|_| !self.aborted) else { break };
+            let (next_pos, min_rep) = match q {
+                b'*' | b'?' => (self.pos + 1, 0),
+                b'+' => (self.pos + 1, 1),
+                b'{' => match parse_brace_bounds(self.src, self.pos + 1, true, false, false) {
+                    Some((min, end)) => (end, min),
+                    None => {
+                        self.aborted |= self
                             .src
                             .get(self.pos + 1)
-                            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'0'..=b'9' | b','))
-                        {
-                            self.aborted = true;
-                        }
+                            .is_some_and(|c| b" \t0123456789,".contains(c));
                         break;
                     }
-                }
+                },
                 _ => break,
-            }
+            };
+            self.pos = next_pos + usize::from(matches!(self.src.get(next_pos), Some(b'?' | b'+')));
+            atom = if min_rep == 0 { EreSummary::unknown() } else { atom.broken() };
         }
         atom
-    }
-
-    fn try_parse_brace_quant(&self) -> Option<(usize, usize)> {
-        let skip_ws = |mut idx: usize| -> usize {
-            while self.src.get(idx).is_some_and(|c| matches!(c, b' ' | b'\t')) {
-                idx += 1;
-            }
-            idx
-        };
-        let mut i = skip_ws(self.pos + 1);
-        let d_start = i;
-        while self.src.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        let has_min = i > d_start;
-        let min_rep = if has_min {
-            std::str::from_utf8(&self.src[d_start..i])
-                .ok()?
-                .parse::<usize>()
-                .ok()?
-        } else {
-            0
-        };
-        i = skip_ws(i);
-        let mut has_max = false;
-        if self.src.get(i) == Some(&b',') {
-            i = skip_ws(i + 1);
-            let m_start = i;
-            while self.src.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-            has_max = i > m_start;
-            i = skip_ws(i);
-        } else if !has_min {
-            return None;
-        }
-        ((has_min || has_max) && self.src.get(i) == Some(&b'}')).then_some((i + 1, min_rep))
     }
 
     fn skip_balanced_parens(&mut self) -> bool {
         let mut depth = 1usize;
         while self.pos < self.src.len() {
             match self.src[self.pos] {
-                b'\\' => {
-                    if self.src.get(self.pos + 1) == Some(&b'Q') {
-                        self.pos += 2;
-                        while self.pos < self.src.len() {
-                            if self.src.get(self.pos..self.pos + 2) == Some(b"\\E") {
-                                self.pos += 2;
-                                break;
-                            }
-                            self.pos += 1;
-                        }
-                    } else if self.src.get(self.pos + 1) == Some(&b'c') {
-                        self.pos = (self.pos + 3).min(self.src.len());
-                    } else {
-                        self.pos = (self.pos + 2).min(self.src.len());
-                    }
-                }
+                b'\\' => self.skip_escaped_raw(),
                 b'[' => {
                     if !self.skip_char_class() {
                         return false;
                     }
                 }
-                b'(' => {
-                    if self.src.get(self.pos..self.pos + 2) == Some(b"(*") {
+                b'(' if self.src[self.pos..].starts_with(b"(*") => return false,
+                b'(' if self.src[self.pos..].starts_with(b"(?#") => {
+                    let Some(rel) = self.src[self.pos + 3..].iter().position(|&c| c == b')') else {
                         return false;
-                    }
-                    if self.src.get(self.pos..self.pos + 3) == Some(b"(?#") {
-                        self.pos += 3;
-                        while self.pos < self.src.len() && self.src[self.pos] != b')' {
-                            self.pos += 1;
-                        }
-                        if self.pos < self.src.len() {
-                            self.pos += 1;
-                        } else {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if self.src.get(self.pos..self.pos + 2) == Some(b"(?") {
-                        let rest = &self.src[self.pos + 2..];
-                        if rest.starts_with(b"C") || rest.starts_with(b"*") {
-                            return false;
-                        }
-                        let hdr_end = rest
-                            .iter()
-                            .position(|&c| c == b':' || c == b')')
-                            .unwrap_or(rest.len());
-                        if rest[..hdr_end].contains(&b'x') {
+                    };
+                    self.pos += rel + 4;
+                }
+                b'(' => {
+                    if let Some(r) = self.src[self.pos..].strip_prefix(b"(?") {
+                        let end =
+                            r.iter().position(|&c| matches!(c, b':' | b')')).unwrap_or(r.len());
+                        if matches!(r.first(), Some(b'C' | b'*')) || r[..end].contains(&b'x') {
                             return false;
                         }
                     }
-                    depth += 1;
-                    self.pos += 1;
+                    (depth, self.pos) = (depth + 1, self.pos + 1);
                 }
                 b')' => {
-                    depth -= 1;
-                    self.pos += 1;
+                    (depth, self.pos) = (depth - 1, self.pos + 1);
                     if depth == 0 {
                         return true;
                     }
@@ -1277,390 +803,183 @@ impl<'a> PcreParser<'a> {
     }
 
     fn skip_char_class(&mut self) -> bool {
-        if matches!(
-            self.src.get(self.pos..self.pos + 7),
-            Some(b"[[:<:]]" | b"[[:>:]]")
-        ) {
+        if matches!(self.src.get(self.pos..self.pos + 7), Some(b"[[:<:]]" | b"[[:>:]]")) {
             self.pos += 7;
             return true;
         }
         self.pos += 1;
-        loop {
-            if self.src.get(self.pos..self.pos + 4) == Some(b"\\Q\\E") {
-                self.pos += 4;
-            } else if self.src.get(self.pos..self.pos + 2) == Some(b"\\E") {
-                self.pos += 2;
-            } else {
-                break;
-            }
-        }
-        if self.src.get(self.pos) == Some(&b'^') {
-            self.pos += 1;
-        }
-        loop {
-            if self.src.get(self.pos..self.pos + 4) == Some(b"\\Q\\E") {
-                self.pos += 4;
-            } else if self.src.get(self.pos..self.pos + 2) == Some(b"\\E") {
-                self.pos += 2;
-            } else {
-                break;
-            }
-        }
-        if self.src.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-        }
+        self.skip_empty_qe();
+        self.pos += usize::from(self.src.get(self.pos) == Some(&b'^'));
+        self.skip_empty_qe();
+        self.pos += usize::from(self.src.get(self.pos) == Some(&b']'));
         while self.pos < self.src.len() {
             if self.src.get(self.pos..self.pos + 2) == Some(b"[:") {
-                let mut k = self.pos + 2;
-                if self.src.get(k) == Some(&b'^') {
-                    k += 1;
-                }
-                let name_start = k;
+                let mut k = self.pos + 2 + usize::from(self.src.get(self.pos + 2) == Some(&b'^'));
+                let ns = k;
                 while self.src.get(k).is_some_and(u8::is_ascii_alphabetic) {
                     k += 1;
                 }
-                if k > name_start && self.src.get(k..k + 2) == Some(b":]") {
+                if k > ns && self.src.get(k..k + 2) == Some(b":]") {
                     self.pos = k + 2;
                     continue;
                 }
             }
-            if self.src.get(self.pos..self.pos + 2) == Some(b"\\Q") {
-                self.pos += 2;
-                while self.pos < self.src.len() {
-                    if self.src.get(self.pos..self.pos + 2) == Some(b"\\E") {
-                        self.pos += 2;
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                continue;
+            match self.src[self.pos] {
+                b'\\' => self.skip_escaped_raw(),
+                b']' => return (self.pos += 1, true).1,
+                _ => self.pos += 1,
             }
-            if self.src.get(self.pos..self.pos + 2) == Some(b"\\c") {
-                self.pos = (self.pos + 3).min(self.src.len());
-                continue;
-            }
-            if self.src[self.pos] == b'\\' {
-                self.pos = (self.pos + 2).min(self.src.len());
-                continue;
-            }
-            if self.src[self.pos] == b']' {
-                self.pos += 1;
-                return true;
-            }
-            self.pos += 1;
         }
         false
     }
 
+    fn parse_subpattern_close(&mut self) -> EreSummary {
+        self.depth += 1;
+        let inner = self.parse_alt(true);
+        self.depth -= 1;
+        if self.src.get(self.pos) == Some(&b')') { (self.pos += 1, inner).1 } else { self.abort() }
+    }
+
+    fn parse_group(&mut self) -> EreSummary {
+        const OPAQUE: &[&[u8]] = &[b"=", b"!", b"<=", b"<!", b"(", b"&", b"R", b"0", b"P>", b"*"];
+        if self.depth >= MAX_REGEX_GROUP_DEPTH || self.src.get(self.pos + 1) == Some(&b'*') {
+            return self.abort();
+        }
+        self.pos += 1;
+        if self.src.get(self.pos) != Some(&b'?') {
+            return self.parse_subpattern_close();
+        }
+        self.pos += 1;
+        let rest = &self.src[self.pos..];
+        if matches!(rest.first(), Some(b':' | b'>')) {
+            return (self.pos += 1, self.parse_subpattern_close()).1;
+        }
+        if OPAQUE.iter().any(|p| rest.starts_with(p)) {
+            self.aborted |= !self.skip_balanced_parens();
+            return EreSummary::unknown();
+        }
+        let named = rest.strip_prefix(b"P<").map(|_| (2, b'>')).or_else(|| {
+            matches!(rest.first(), Some(b'<' | b'\''))
+                .then(|| (1, if rest[0] == b'\'' { b'\'' } else { b'>' }))
+        });
+        if let Some((adv, close)) = named {
+            self.pos += adv;
+            let Some(rel) = self.src[self.pos..].iter().position(|&c| c == close) else {
+                return self.abort();
+            };
+            self.pos += rel + 1;
+            return self.parse_subpattern_close();
+        }
+        let mut neg = false;
+        while let Some(&fc) = self.src.get(self.pos) {
+            if fc == b')' || fc == b':' {
+                break;
+            } else if fc == b'-' {
+                (neg, self.pos) = (true, self.pos + 1);
+            } else if b"imsUJunr^".contains(&fc) {
+                self.saw_inline_icase |= fc == b'i' && !neg;
+                self.pos += 1;
+            } else {
+                return self.abort();
+            }
+        }
+        match self.src.get(self.pos) {
+            Some(b')') => (self.pos += 1, EreSummary::empty_exact()).1,
+            Some(b':') => (self.pos += 1, self.parse_subpattern_close()).1,
+            _ => self.abort(),
+        }
+    }
+
     fn parse_atom(&mut self) -> EreSummary {
-        let Some(&b) = self.src.get(self.pos) else {
-            return EreSummary::empty_exact();
-        };
+        let Some(&b) = self.src.get(self.pos) else { return EreSummary::empty_exact() };
         match b {
-            b'*' | b'+' | b'?' => {
-                // Unescaped quantifier at atom start (e.g. `(?#hi)?abc`): invalid PCRE2 syntax.
-                self.aborted = true;
-                EreSummary::unknown()
-            }
-            b'^' | b'$' => {
-                self.pos += 1;
-                EreSummary::unknown()
-            }
-            b'.' | b'{' => {
-                self.pos += 1;
-                EreSummary::unknown()
-            }
-            b'[' => {
-                if !self.skip_char_class() {
-                    self.aborted = true;
-                }
-                EreSummary::unknown()
-            }
-            b'(' => {
-                if self.depth >= MAX_REGEX_GROUP_DEPTH {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                self.pos += 1;
-                if self.src.get(self.pos) == Some(&b'*') {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                if self.src.get(self.pos) != Some(&b'?') {
-                    self.depth += 1;
-                    let inner = self.parse_alt(true);
-                    self.depth -= 1;
-                    if self.src.get(self.pos) == Some(&b')') {
-                        self.pos += 1;
-                        return inner;
-                    }
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                self.pos += 1; // after `(?`
-                let rest = &self.src[self.pos..];
-                if rest.starts_with(b":") || rest.starts_with(b">") {
-                    self.pos += 1;
-                    self.depth += 1;
-                    let inner = self.parse_alt(true);
-                    self.depth -= 1;
-                    if self.src.get(self.pos) == Some(&b')') {
-                        self.pos += 1;
-                        return inner;
-                    }
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                if rest.starts_with(b"=")
-                    || rest.starts_with(b"!")
-                    || rest.starts_with(b"<=")
-                    || rest.starts_with(b"<!")
-                    || rest.starts_with(b"(")
-                    || rest.starts_with(b"&")
-                    || rest.starts_with(b"R")
-                    || rest.starts_with(b"0")
-                    || rest.starts_with(b"P>")
-                    || rest.starts_with(b"*")
-                {
-                    if !self.skip_balanced_parens() {
-                        self.aborted = true;
-                    }
-                    return EreSummary::unknown();
-                }
-                if rest.starts_with(b"<") || rest.starts_with(b"'") || rest.starts_with(b"P<") {
-                    let close_ch = if rest.starts_with(b"'") { b'\'' } else { b'>' };
-                    self.pos += if rest.starts_with(b"P<") { 2 } else { 1 };
-                    while self.pos < self.src.len() && self.src[self.pos] != close_ch {
-                        self.pos += 1;
-                    }
-                    if self.src.get(self.pos) != Some(&close_ch) {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                    self.pos += 1;
-                    self.depth += 1;
-                    let inner = self.parse_alt(true);
-                    self.depth -= 1;
-                    if self.src.get(self.pos) == Some(&b')') {
-                        self.pos += 1;
-                        return inner;
-                    }
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                }
-                // Inline mode flags: `(?imsUJu-...)` or `(?ims:...)`
-                let mut neg = false;
-                while let Some(&fc) = self.src.get(self.pos) {
-                    if fc == b')' || fc == b':' {
-                        break;
-                    }
-                    if fc == b'-' {
-                        neg = true;
-                        self.pos += 1;
-                        continue;
-                    }
-                    if fc == b'x' && !neg {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                    if fc == b'i' && !neg {
-                        self.saw_inline_icase = true;
-                    }
-                    if matches!(
-                        fc,
-                        b'i' | b'm' | b's' | b'U' | b'J' | b'u' | b'n' | b'r' | b'^'
-                    ) {
-                        self.pos += 1;
+            b'[' => return (self.aborted |= !self.skip_char_class(), EreSummary::unknown()).1,
+            b'(' => return self.parse_group(),
+            b'\\' => return self.parse_escape(),
+            _ => self.pos += 1,
+        }
+        match b {
+            b'*' | b'+' | b'?' => self.abort(),
+            b'^' | b'$' | b'.' | b'{' => EreSummary::unknown(),
+            1..=0x7f => EreSummary::single_byte(ascii_lower_byte(b)),
+            _ => EreSummary::unknown(),
+        }
+    }
+
+    fn parse_escape(&mut self) -> EreSummary {
+        let Some(&esc) = self.src.get(self.pos + 1) else { return self.abort() };
+        self.pos += 2;
+        match esc {
+            b'Q' => {
+                let end = self.src[self.pos..].windows(2).position(|w| w == b"\\E");
+                let body = &self.src[self.pos..end.map_or(self.src.len(), |r| self.pos + r)];
+                self.pos = end.map_or(self.src.len(), |r| self.pos + r + 2);
+                body.iter().fold(EreSummary::empty_exact(), |acc, &ch| {
+                    acc.concat(if (1..0x80).contains(&ch) {
+                        EreSummary::single_byte(ascii_lower_byte(ch))
                     } else {
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                }
-                match self.src.get(self.pos) {
-                    Some(b')') => {
-                        self.pos += 1;
-                        EreSummary::empty_exact()
-                    }
-                    Some(b':') => {
-                        self.pos += 1;
-                        self.depth += 1;
-                        let inner = self.parse_alt(true);
-                        self.depth -= 1;
-                        if self.src.get(self.pos) == Some(&b')') {
-                            self.pos += 1;
-                            inner
-                        } else {
-                            self.aborted = true;
-                            EreSummary::unknown()
-                        }
-                    }
-                    _ => {
-                        self.aborted = true;
                         EreSummary::unknown()
-                    }
-                }
+                    })
+                })
             }
-            b'\\' => {
-                let Some(&esc) = self.src.get(self.pos + 1) else {
-                    self.aborted = true;
-                    return EreSummary::unknown();
-                };
-                if esc == b'Q' {
-                    self.pos += 2;
-                    let mut acc = EreSummary::empty_exact();
-                    while self.pos < self.src.len() {
-                        if self.src.get(self.pos..self.pos + 2) == Some(b"\\E") {
-                            self.pos += 2;
-                            break;
-                        }
-                        let ch = self.src[self.pos];
-                        self.pos += 1;
-                        let seg = if ch > 0 && ch < 0x80 {
-                            EreSummary::single_byte(ascii_lower_byte(ch))
-                        } else {
-                            EreSummary::unknown()
-                        };
-                        acc = acc.concat(seg);
-                    }
-                    return acc;
+            b'x' if self.src.get(self.pos) == Some(&b'{') => {
+                self.skip_brace(false);
+                EreSummary::unknown()
+            }
+            b'x' => {
+                let mut n = 0;
+                while n < 2 && self.src.get(self.pos + n).is_some_and(u8::is_ascii_hexdigit) {
+                    n += 1;
                 }
-                let lit_opt = match esc {
-                    b'n' => Some(b'\n'),
-                    b'r' => Some(b'\r'),
-                    b't' => Some(b'\t'),
-                    b'f' => Some(0x0c),
-                    b'a' => Some(0x07),
-                    b'e' => Some(0x1b),
-                    b'x' => {
-                        if self.src.get(self.pos + 2) == Some(&b'{') {
-                            self.pos += 3;
-                            while self.pos < self.src.len() && self.src[self.pos] != b'}' {
-                                self.pos += 1;
-                            }
-                            self.pos = (self.pos + 1).min(self.src.len());
-                            return EreSummary::unknown();
-                        }
-                        let mut hex_len = 0usize;
-                        if self
-                            .src
-                            .get(self.pos + 2)
-                            .is_some_and(u8::is_ascii_hexdigit)
-                        {
-                            hex_len += 1;
-                            if self
-                                .src
-                                .get(self.pos + 3)
-                                .is_some_and(u8::is_ascii_hexdigit)
-                            {
-                                hex_len += 1;
-                            }
-                        }
-                        if hex_len > 0 {
-                            let s = std::str::from_utf8(
-                                &self.src[self.pos + 2..self.pos + 2 + hex_len],
-                            )
-                            .unwrap_or("0");
-                            let v = u8::from_str_radix(s, 16).unwrap_or(0);
-                            self.pos += 2 + hex_len;
-                            return if (1..0x80).contains(&v) {
-                                EreSummary::single_byte(ascii_lower_byte(v))
-                            } else {
-                                EreSummary::unknown()
-                            };
-                        }
-                        // Bare `\x` with no hex digits in PCRE2 matches NUL (`\0`).
-                        self.pos += 2;
-                        return EreSummary::unknown();
-                    }
-                    b'0' => {
-                        // `\0` or octal `\0[0-7]{1,2}` in PCRE2 (`\040` == `' '`): consume trailing
-                        // octal digits so they are never emitted as false literal characters.
-                        self.pos += 2;
-                        for _ in 0..2 {
-                            if self
-                                .src
-                                .get(self.pos)
-                                .is_some_and(|c| (b'0'..=b'7').contains(c))
-                            {
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        return EreSummary::unknown();
-                    }
-                    b'1'..=b'9' | b'g' | b'k' => {
-                        // Backreference or multi-digit octal escape (`\101` vs `\1` + `'01'`):
-                        // punt cleanly so capture-count-dependent PCRE2 disambiguation is delegated.
-                        self.aborted = true;
-                        return EreSummary::unknown();
-                    }
-                    b'p' | b'P' => {
-                        self.pos += 2;
-                        if self.src.get(self.pos) == Some(&b'{') {
-                            self.pos += 1;
-                            while self.pos < self.src.len() && self.src[self.pos] != b'}' {
-                                self.pos += 1;
-                            }
-                            self.pos = (self.pos + 1).min(self.src.len());
-                        } else if self.pos < self.src.len() {
-                            // Unbraced single-letter Unicode category (`\pL`, `\PN`).
-                            self.pos += 1;
-                        } else {
-                            self.aborted = true;
-                        }
-                        return EreSummary::unknown();
-                    }
-                    b'o' => {
-                        self.pos += 2;
-                        if self.src.get(self.pos) == Some(&b'{') {
-                            self.pos += 1;
-                            if let Some(rel) = self.src[self.pos..].iter().position(|&c| c == b'}')
-                            {
-                                self.pos += rel + 1;
-                            } else {
-                                self.aborted = true;
-                            }
-                        } else {
-                            self.aborted = true;
-                        }
-                        return EreSummary::unknown();
-                    }
-                    b'N' => {
-                        self.pos += 2;
-                        if self.src.get(self.pos) == Some(&b'{') {
-                            self.pos += 1;
-                            if let Some(rel) = self.src[self.pos..].iter().position(|&c| c == b'}')
-                            {
-                                self.pos += rel + 1;
-                            } else {
-                                self.aborted = true;
-                            }
-                        }
-                        return EreSummary::unknown();
-                    }
-                    b'c' => {
-                        self.pos = (self.pos + 3).min(self.src.len());
-                        return EreSummary::unknown();
-                    }
-                    c if c.is_ascii_alphanumeric() => None,
-                    c if c > 0 && c < 0x80 => Some(ascii_lower_byte(c)),
-                    _ => None,
-                };
-                self.pos += 2;
-                match lit_opt {
-                    Some(lb) => EreSummary::single_byte(lb),
+                let hex = std::str::from_utf8(&self.src[self.pos..self.pos + n]).unwrap_or("");
+                self.pos += n;
+                match (n > 0)
+                    .then(|| u8::from_str_radix(hex, 16).unwrap_or(0))
+                    .filter(|v| (1..0x80).contains(v))
+                {
+                    Some(b) => EreSummary::single_byte(ascii_lower_byte(b)),
                     None => EreSummary::unknown(),
                 }
             }
-            c if c > 0 && c < 0x80 => {
-                self.pos += 1;
-                EreSummary::single_byte(ascii_lower_byte(c))
-            }
-            _ => {
-                self.pos += 1;
+            b'0' => {
+                for _ in 0..2 {
+                    self.pos += usize::from(
+                        self.src.get(self.pos).is_some_and(|c| (b'0'..=b'7').contains(c)),
+                    );
+                }
                 EreSummary::unknown()
             }
+            b'1'..=b'9' | b'g' | b'k' => self.abort(),
+            b'p' | b'P' => {
+                if self.src.get(self.pos) == Some(&b'{') {
+                    self.skip_brace(false);
+                } else if self.pos < self.src.len() {
+                    self.pos += 1;
+                } else {
+                    self.aborted = true;
+                }
+                EreSummary::unknown()
+            }
+            b'o' | b'N' => {
+                if self.src.get(self.pos) == Some(&b'{') {
+                    self.skip_brace(true);
+                } else {
+                    self.aborted |= esc == b'o';
+                }
+                EreSummary::unknown()
+            }
+            b'c' => (self.pos = (self.pos + 1).min(self.src.len()), EreSummary::unknown()).1,
+            _ => b"n\nr\rt\tf\x0ca\x07e\x1b"
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|p| p[0] == esc)
+                .map(|p| p[1])
+                .or_else(|| {
+                    (!esc.is_ascii_alphanumeric() && (1..0x80).contains(&esc))
+                        .then(|| ascii_lower_byte(esc))
+                })
+                .map_or_else(EreSummary::unknown, EreSummary::single_byte),
         }
     }
 }
@@ -1668,40 +987,26 @@ impl<'a> PcreParser<'a> {
 pub fn conjunct_needle_plans(lhs: NeedlePlan, rhs: NeedlePlan) -> NeedlePlan {
     match (lhs, rhs) {
         (NeedlePlan::Unindexed, other) | (other, NeedlePlan::Unindexed) => other,
-        (NeedlePlan::Indexed(a), NeedlePlan::Indexed(b)) => {
-            if a.len() * b.len() > 16 {
-                return NeedlePlan::Indexed(a);
-            }
-            let mut out = Vec::with_capacity(a.len() * b.len());
-            for ba in &a {
-                for bb in &b {
-                    let mut merged = Vec::with_capacity(ba.len() + bb.len());
-                    merged.extend_from_slice(ba);
-                    merged.extend_from_slice(bb);
-                    merged.sort_unstable();
-                    merged.dedup();
-                    out.push(merged);
-                }
-            }
-            out.sort_unstable();
-            out.dedup();
-            NeedlePlan::Indexed(out)
+        (NeedlePlan::Indexed(a), NeedlePlan::Indexed(b)) if a.len() * b.len() > 16 => {
+            NeedlePlan::Indexed(a)
         }
+        (NeedlePlan::Indexed(a), NeedlePlan::Indexed(b)) => NeedlePlan::Indexed(dedup_sorted(
+            a.iter()
+                .flat_map(|ba| {
+                    b.iter().map(move |bb| dedup_sorted([ba.as_slice(), bb.as_slice()].concat()))
+                })
+                .collect(),
+        )),
     }
 }
 
 pub fn disjunct_needle_plans(lhs: NeedlePlan, rhs: NeedlePlan) -> NeedlePlan {
     match (lhs, rhs) {
-        (NeedlePlan::Unindexed, _) | (_, NeedlePlan::Unindexed) => NeedlePlan::Unindexed,
-        (NeedlePlan::Indexed(mut a), NeedlePlan::Indexed(b)) => {
-            if a.len() + b.len() > 16 {
-                return NeedlePlan::Unindexed;
-            }
+        (NeedlePlan::Indexed(mut a), NeedlePlan::Indexed(b)) if a.len() + b.len() <= 16 => {
             a.extend(b);
-            a.sort_unstable();
-            a.dedup();
-            NeedlePlan::Indexed(a)
+            NeedlePlan::Indexed(dedup_sorted(a))
         }
+        _ => NeedlePlan::Unindexed,
     }
 }
 
@@ -1711,44 +1016,37 @@ pub fn compile_meta_group_ext(
     ignore_case: bool,
     all_match: bool,
 ) -> (NeedlePlan, bool) {
-    if patterns.is_empty() {
-        return (NeedlePlan::Unindexed, false);
-    }
-    let mut saw_icase = false;
-    let mut iter = patterns.iter().map(|p| {
-        let (pl, ic) = compile_single_meta_pattern_ext(p, mode, ignore_case);
-        saw_icase |= ic;
-        pl
-    });
-    let Some(mut acc) = iter.next() else {
-        return (NeedlePlan::Unindexed, saw_icase);
-    };
-    for next in iter {
-        acc = if all_match {
-            conjunct_needle_plans(acc, next)
-        } else {
-            disjunct_needle_plans(acc, next)
-        };
-    }
-    (acc, saw_icase)
+    let mut icase = false;
+    let combine = if all_match { conjunct_needle_plans } else { disjunct_needle_plans };
+    let acc = patterns
+        .iter()
+        .map(|p| {
+            let (pl, ic) = compile_single_meta_pattern_ext(p, mode, ignore_case);
+            icase |= ic;
+            pl
+        })
+        .reduce(combine)
+        .unwrap_or(NeedlePlan::Unindexed);
+    (acc, icase)
 }
 
 #[inline]
-const fn splitmix64_const(x: u64) -> u64 {
-    crate::auth::mix64(x.wrapping_add(0x9e37_79b9_7f4a_7c15))
-}
-
-#[inline]
-pub const fn diff_meta_kind_grams4(kind: u8) -> [TaggedGram; 4] {
-    let seed = (kind as u64).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ 0xa5a5_5a5a_f00d_cafe;
-    let h1 = splitmix64_const(seed);
-    let h2 = splitmix64_const(h1);
+const fn expand_diff_meta_grams4(seed: u64) -> [TaggedGram; 4] {
+    let h1 = crate::auth::mix64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let h2 = crate::auth::mix64(h1.wrapping_add(0x9e37_79b9_7f4a_7c15));
     [
         tag_gram(DOM_DIFF_META, h1 as u32),
         tag_gram(DOM_DIFF_META, (h1 >> 32) as u32),
         tag_gram(DOM_DIFF_META, h2 as u32),
         tag_gram(DOM_DIFF_META, (h2 >> 32) as u32),
     ]
+}
+
+#[inline]
+pub const fn diff_meta_kind_grams4(kind: u8) -> [TaggedGram; 4] {
+    expand_diff_meta_grams4(
+        (kind as u64).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ 0xa5a5_5a5a_f00d_cafe,
+    )
 }
 
 #[inline]
@@ -1757,14 +1055,7 @@ pub fn diff_meta_path_grams4(kind: u8, path: &[u8]) -> [TaggedGram; 4] {
     for &b in path {
         h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let h1 = splitmix64_const(h ^ (path.len() as u64));
-    let h2 = splitmix64_const(h1);
-    [
-        tag_gram(DOM_DIFF_META, h1 as u32),
-        tag_gram(DOM_DIFF_META, (h1 >> 32) as u32),
-        tag_gram(DOM_DIFF_META, h2 as u32),
-        tag_gram(DOM_DIFF_META, (h2 >> 32) as u32),
-    ]
+    expand_diff_meta_grams4(h ^ (path.len() as u64))
 }
 
 pub const DIFF_FILTER_BIT_A: u16 = 1 << 0;
@@ -1780,72 +1071,28 @@ pub const DIFF_FILTER_BIT_AON: u16 = 1 << 9;
 pub const DIFF_FILTER_STATUS_MASK: u16 = (1 << 9) - 1;
 pub const DIFF_FILTER_ALL_MASK: u16 = (1 << 10) - 1;
 
+#[inline]
+fn diff_filter_flag(b: u8) -> Option<(u16, bool)> {
+    if b == b'*' {
+        return Some((DIFF_FILTER_BIT_AON, true));
+    }
+    let idx = b"ACDMRTUXB".iter().position(|&c| c == b.to_ascii_uppercase())?;
+    Some((1u16 << idx, b.is_ascii_uppercase()))
+}
+
 /// Exact Git `diff.c` (`parse_diff_filter_opt` + `diff_setup_done`) effective bitmask evaluator.
-/// Empty `--diff-filter=` is a no-op (leaving prior flags intact). Returns `Ok((mask, is_neg_only))`
-/// where `is_neg_only` flags lowercase-only filters (`filter_pos == 0 && filter_not != 0`, which
-/// Git `2.36..=2.50` ignored on `git log` unless another diff option enabled `revs->diff`), or
-/// `Err(())` on any unknown filter class or multi-flag mixed-case combination where Git `< 2.36`
-/// and Git `>= 2.36` differ (routing cleanly to guarded stock-`git` passthrough).
 pub fn eval_git_diff_filter_mask(specs: &[Vec<u8>]) -> Result<(u16, bool), ()> {
-    let mut filter: u16 = 0;
-    let mut filter_not: u16 = 0;
-    let mut legacy_filter: u16 = 0;
-    for s in specs {
-        if s.is_empty() {
-            continue;
-        }
-        let mut spec_has_lower = false;
-        for &b in s {
-            let (bit, is_upper) = match b {
-                b'A' => (DIFF_FILTER_BIT_A, true),
-                b'a' => (DIFF_FILTER_BIT_A, false),
-                b'C' => (DIFF_FILTER_BIT_C, true),
-                b'c' => (DIFF_FILTER_BIT_C, false),
-                b'D' => (DIFF_FILTER_BIT_D, true),
-                b'd' => (DIFF_FILTER_BIT_D, false),
-                b'M' => (DIFF_FILTER_BIT_M, true),
-                b'm' => (DIFF_FILTER_BIT_M, false),
-                b'R' => (DIFF_FILTER_BIT_R, true),
-                b'r' => (DIFF_FILTER_BIT_R, false),
-                b'T' => (DIFF_FILTER_BIT_T, true),
-                b't' => (DIFF_FILTER_BIT_T, false),
-                b'U' => (DIFF_FILTER_BIT_U, true),
-                b'u' => (DIFF_FILTER_BIT_U, false),
-                b'X' => (DIFF_FILTER_BIT_X, true),
-                b'x' => (DIFF_FILTER_BIT_X, false),
-                b'B' => (DIFF_FILTER_BIT_B, true),
-                b'b' => (DIFF_FILTER_BIT_B, false),
-                b'*' => (DIFF_FILTER_BIT_AON, true),
-                _ => return Err(()),
-            };
-            if is_upper {
-                filter |= bit;
-            } else {
-                filter_not |= bit;
-                spec_has_lower = true;
-            }
-        }
-        if spec_has_lower && legacy_filter == 0 {
-            legacy_filter = DIFF_FILTER_ALL_MASK;
+    let (mut filter, mut filter_not, mut legacy) = (0u16, 0u16, 0u16);
+    for s in specs.iter().filter(|s| !s.is_empty()) {
+        if legacy == 0 && s.iter().any(u8::is_ascii_lowercase) {
+            legacy = DIFF_FILTER_ALL_MASK;
         }
         for &b in s {
-            let (bit, is_upper) = match b {
-                b'A' | b'a' => (DIFF_FILTER_BIT_A, b.is_ascii_uppercase()),
-                b'C' | b'c' => (DIFF_FILTER_BIT_C, b.is_ascii_uppercase()),
-                b'D' | b'd' => (DIFF_FILTER_BIT_D, b.is_ascii_uppercase()),
-                b'M' | b'm' => (DIFF_FILTER_BIT_M, b.is_ascii_uppercase()),
-                b'R' | b'r' => (DIFF_FILTER_BIT_R, b.is_ascii_uppercase()),
-                b'T' | b't' => (DIFF_FILTER_BIT_T, b.is_ascii_uppercase()),
-                b'U' | b'u' => (DIFF_FILTER_BIT_U, b.is_ascii_uppercase()),
-                b'X' | b'x' => (DIFF_FILTER_BIT_X, b.is_ascii_uppercase()),
-                b'B' | b'b' => (DIFF_FILTER_BIT_B, b.is_ascii_uppercase()),
-                b'*' => (DIFF_FILTER_BIT_AON, true),
-                _ => unreachable!(),
-            };
-            if is_upper {
-                legacy_filter |= bit;
+            let (bit, upper) = diff_filter_flag(b).ok_or(())?;
+            if upper {
+                (filter, legacy) = (filter | bit, legacy | bit);
             } else {
-                legacy_filter &= !bit;
+                (filter_not, legacy) = (filter_not | bit, legacy & !bit);
             }
         }
     }
@@ -1854,10 +1101,7 @@ pub fn eval_git_diff_filter_mask(specs: &[Vec<u8>]) -> Result<(u16, bool), ()> {
         filter = DIFF_FILTER_ALL_MASK;
     }
     filter &= !filter_not;
-    if filter != legacy_filter {
-        return Err(());
-    }
-    Ok((filter, is_neg_only))
+    (filter == legacy).then_some((filter, is_neg_only)).ok_or(())
 }
 
 /// Compiles an evaluated Git `--diff-filter` mask (plus optional exact normalized single/few
@@ -1867,76 +1111,42 @@ pub fn compile_diff_filter_plan(
     has_reverse_diff: bool,
     exact_paths: Option<&[(Vec<u8>, bool)]>,
 ) -> NeedlePlan {
-    // Commit-to-commit tree diffs never produce `U` (Unmerged) or `X` (Unknown), and `-B`
-    // (`--break-rewrites`, the only source of `B`) sets `force_index_off = true`.
-    let status = mask
-        & (DIFF_FILTER_STATUS_MASK & !(DIFF_FILTER_BIT_U | DIFF_FILTER_BIT_X | DIFF_FILTER_BIT_B));
-    let has_aon = (mask & DIFF_FILTER_BIT_AON) != 0;
-    let acdmrt = DIFF_FILTER_BIT_A
-        | DIFF_FILTER_BIT_C
-        | DIFF_FILTER_BIT_D
-        | DIFF_FILTER_BIT_M
-        | DIFF_FILTER_BIT_R
-        | DIFF_FILTER_BIT_T;
-    if mask == 0 || has_reverse_diff || status == 0 || (status & acdmrt) == acdmrt {
+    let acdmrt =
+        DIFF_FILTER_STATUS_MASK & !(DIFF_FILTER_BIT_U | DIFF_FILTER_BIT_X | DIFF_FILTER_BIT_B);
+    let status = mask & acdmrt;
+    if mask == 0 || has_reverse_diff || status == 0 || status == acdmrt {
         return NeedlePlan::Unindexed;
     }
-
-    if !has_aon
-        && (status == DIFF_FILTER_BIT_A || status == DIFF_FILTER_BIT_D)
-        && let Some(paths) = exact_paths
-        && !paths.is_empty()
-        && paths.len() <= 4
+    if (mask & DIFF_FILTER_BIT_AON) == 0
+        && matches!(status, DIFF_FILTER_BIT_A | DIFF_FILTER_BIT_D)
+        && let Some(paths) = exact_paths.filter(|p| (1..=4).contains(&p.len()))
     {
-        let (f_kind, d_kind) = if status == DIFF_FILTER_BIT_A {
+        let (fk, dk) = if status == DIFF_FILTER_BIT_A {
             (DIFF_META_PATH_ADD, DIFF_META_DIR_ADD)
         } else {
             (DIFF_META_PATH_DEL, DIFF_META_DIR_DEL)
         };
-        let mut branches = Vec::with_capacity(paths.len() * 2);
-        for (joined, _dir_only) in paths {
-            let mut dg = diff_meta_path_grams4(d_kind, joined).to_vec();
-            dg.sort_unstable();
-            dg.dedup();
-            branches.push(dg);
-            // Always include leaf `f_kind` grams even when `dir_only` is true (`submod/`):
-            // Git matches trailing-slash pathspecs against `0o160000` submodule gitlinks, which
-            // are leaf tree entries indexed under `DIFF_META_PATH_ADD`/`DIFF_META_PATH_DEL`.
-            let mut fg = diff_meta_path_grams4(f_kind, joined).to_vec();
-            fg.sort_unstable();
-            fg.dedup();
-            branches.push(fg);
-        }
-        branches.sort_unstable();
-        branches.dedup();
+        let branches: Vec<_> = paths
+            .iter()
+            .flat_map(|(j, _)| [dk, fk].map(|k| dedup_sorted(diff_meta_path_grams4(k, j).to_vec())))
+            .collect();
+        let branches = dedup_sorted(branches);
         if branches.len() <= 8 {
             return NeedlePlan::Indexed(branches);
         }
     }
-
-    let mut branches: Vec<Vec<TaggedGram>> = Vec::new();
-    let mut push_kind = |k: u8| {
-        let mut gs = diff_meta_kind_grams4(k).to_vec();
-        gs.sort_unstable();
-        gs.dedup();
-        branches.push(gs);
-    };
-    if (status & (DIFF_FILTER_BIT_A | DIFF_FILTER_BIT_C)) != 0 {
-        push_kind(DIFF_META_KIND_ADD);
-    }
-    if (status & DIFF_FILTER_BIT_D) != 0 {
-        push_kind(DIFF_META_KIND_DEL);
-    }
-    if (status & DIFF_FILTER_BIT_M) != 0 {
-        push_kind(DIFF_META_KIND_MOD);
-    }
-    if (status & DIFF_FILTER_BIT_R) != 0 {
-        push_kind(DIFF_META_KIND_RENAME);
-    }
-    if (status & DIFF_FILTER_BIT_T) != 0 {
-        push_kind(DIFF_META_KIND_TYPE);
-    }
-    branches.sort_unstable();
-    branches.dedup();
-    NeedlePlan::Indexed(branches)
+    let kinds = [
+        (DIFF_FILTER_BIT_A | DIFF_FILTER_BIT_C, DIFF_META_KIND_ADD),
+        (DIFF_FILTER_BIT_D, DIFF_META_KIND_DEL),
+        (DIFF_FILTER_BIT_M, DIFF_META_KIND_MOD),
+        (DIFF_FILTER_BIT_R, DIFF_META_KIND_RENAME),
+        (DIFF_FILTER_BIT_T, DIFF_META_KIND_TYPE),
+    ];
+    NeedlePlan::Indexed(dedup_sorted(
+        kinds
+            .into_iter()
+            .filter(|(b, _)| (status & b) != 0)
+            .map(|(_, k)| dedup_sorted(diff_meta_kind_grams4(k).to_vec()))
+            .collect(),
+    ))
 }

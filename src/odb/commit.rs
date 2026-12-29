@@ -1,0 +1,576 @@
+//! Raw commit header/ident/timestamp parser, `HexOid`, `format_raw_commit_pretty` renderer,
+//! and 64-hop cycle-checked annotated tag peeling.
+
+use std::{fs::File, path::Path};
+
+use flate2::FlushDecompress;
+
+use super::{
+    GitOdb, MAX_OBJECT_BYTES, ObjKind, Oid20, ReadObjOutcome, TLS_CACHE, format_hex_oid, hex_val,
+    loose_obj_path, parse_hex_oid, read_up_to,
+};
+
+/// Stack-allocated 40-character lowercase ASCII hex OID (`Deref<Target = str>` + `AsRef<OsStr>`).
+#[derive(Clone, Copy)]
+pub struct HexOid([u8; 40]);
+
+impl HexOid {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl std::ops::Deref for HexOid {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for HexOid {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for HexOid {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for HexOid {
+    #[inline]
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(self.as_str())
+    }
+}
+
+impl std::fmt::Display for HexOid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[inline]
+pub fn hex_oid(oid: &Oid20) -> HexOid {
+    HexOid(format_hex_oid(oid))
+}
+
+pub fn serialize_oids_hex_lines(oids: &[Oid20]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(oids.len() * 41);
+    for oid in oids {
+        payload.extend_from_slice(&format_hex_oid(oid));
+        payload.push(b'\n');
+    }
+    payload
+}
+
+pub fn parse_oid_lines_strict(bytes: &[u8]) -> Option<Vec<Oid20>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let body = bytes.strip_suffix(b"\n")?;
+    let mut out = Vec::with_capacity(bytes.len() / 41);
+    for line in body.split(|&b| b == b'\n') {
+        out.push(parse_hex_oid(line.strip_suffix(b"\r").unwrap_or(line))?);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedCommit {
+    pub tree: Oid20,
+    pub first_parent: Option<Oid20>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FullCommitMeta {
+    pub tree: Oid20,
+    pub p0: Option<Oid20>,
+    pub p1: Option<Oid20>,
+    pub extra_parents: bool,
+    pub commit_time: u64,
+}
+
+pub enum CommitMetaText {
+    Ok { text: Vec<u8>, custom_encoding: bool },
+    Saturated,
+    Missing,
+}
+
+#[inline]
+fn parse_tag_target_oid(body: &[u8]) -> Option<Oid20> {
+    let rest = body.strip_prefix(b"object ")?;
+    (rest.get(40) == Some(&b'\n')).then(|| parse_hex_oid(&rest[..40]))?
+}
+
+fn split_strict_ident(raw: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let lt = raw.iter().position(|&b| b == b'<')?;
+    if lt == 0 || raw[lt - 1] != b' ' {
+        return None;
+    }
+    let name = &raw[..lt - 1];
+    if name.last().is_some_and(u8::is_ascii_whitespace)
+        || name.contains(&b'<')
+        || name.contains(&b'>')
+    {
+        return None;
+    }
+    let gt_rel = raw[lt + 1..].iter().position(|&b| b == b'>')?;
+    let email = &raw[lt + 1..lt + 1 + gt_rel];
+    if email.contains(&b'<') {
+        return None;
+    }
+    let rest = raw.get(lt + 1 + gt_rel + 1..)?.strip_prefix(b" ")?;
+    let sp = rest.iter().position(|&b| b == b' ')?;
+    let (ts, tz) = (&rest[..sp], &rest[sp + 1..]);
+    if ts.is_empty()
+        || ts.len() > 12
+        || !ts.iter().all(u8::is_ascii_digit)
+        || (ts.len() > 1 && ts[0] == b'0')
+        || tz.len() != 5
+        || !matches!(tz[0], b'+' | b'-')
+        || !tz[1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    Some((name, email, ts))
+}
+
+fn parse_commit_msg_parts(msg: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    if msg.contains(&b'\r') || msg.starts_with(b"\n") {
+        return None;
+    }
+    if msg.is_empty() {
+        return Some((b"", b"", b""));
+    }
+    if !msg.ends_with(b"\n") {
+        return None;
+    }
+    let nl0 = msg.iter().position(|&b| b == b'\n')?;
+    let s = &msg[..nl0];
+    if s.ends_with(b" ") || s.ends_with(b"\t") {
+        return None;
+    }
+    if nl0 + 1 == msg.len() {
+        Some((s, b"", msg))
+    } else if msg.get(nl0 + 1) == Some(&b'\n') && msg.get(nl0 + 2) != Some(&b'\n') {
+        let body = &msg[nl0 + 2..];
+        if body
+            .split(|&b| b == b'\n')
+            .next()
+            .is_some_and(|l| !l.is_empty() && l.trim_ascii().is_empty())
+        {
+            return None;
+        }
+        Some((s, body, msg))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_lower_hex40(s: &[u8]) -> Option<[u8; 40]> {
+    (s.len() == 40 && s.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .then(|| s.try_into().ok())?
+}
+
+pub fn format_raw_commit_pretty(
+    commit_oid: &Oid20,
+    raw: &[u8],
+    pattern: &[u8],
+    use_terminator: bool,
+    allow_parents: bool,
+    allow_ident_names: bool,
+) -> Option<Vec<u8>> {
+    if pattern.is_empty() {
+        return Some(Vec::new());
+    }
+    if raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+        return None;
+    }
+    let sep = raw.windows(2).position(|w| w == b"\n\n")?;
+    let (hdr, msg) = (&raw[..sep], &raw[sep + 2..]);
+
+    let mut tree_hex: Option<[u8; 40]> = None;
+    let mut parents_hex: Vec<[u8; 40]> = Vec::new();
+    let (mut author_parts, mut committer_parts) = (None, None);
+    let mut in_skip_multiline = false;
+    for line in hdr.split(|&b| b == b'\n') {
+        if in_skip_multiline {
+            if line.starts_with(b" ") {
+                continue;
+            }
+            in_skip_multiline = false;
+        }
+        if let Some(t) = line.strip_prefix(b"tree ") {
+            if tree_hex.is_some() {
+                return None;
+            }
+            tree_hex = Some(parse_lower_hex40(t)?);
+        } else if let Some(p) = line.strip_prefix(b"parent ") {
+            parents_hex.push(parse_lower_hex40(p)?);
+        } else if let Some(a) = line.strip_prefix(b"author ") {
+            if author_parts.is_some() {
+                return None;
+            }
+            author_parts = Some(split_strict_ident(a)?);
+        } else if let Some(c) = line.strip_prefix(b"committer ") {
+            if committer_parts.is_some() {
+                return None;
+            }
+            committer_parts = Some(split_strict_ident(c)?);
+        } else if let Some(enc) = line.strip_prefix(b"encoding ") {
+            if !enc.trim_ascii().eq_ignore_ascii_case(b"utf-8") {
+                return None;
+            }
+        } else if line.starts_with(b"gpgsig ")
+            || line.starts_with(b"gpgsig-sha256 ")
+            || line.starts_with(b"mergetag ")
+        {
+            in_skip_multiline = true;
+        } else {
+            return None;
+        }
+    }
+    let tree_hex = tree_hex?;
+    let (an, ae, at) = author_parts?;
+    let (cn, ce, ct) = committer_parts?;
+    let mut msg_parts: Option<(&[u8], &[u8], &[u8])> = None;
+
+    let mut out = Vec::with_capacity(pattern.len().saturating_add(64));
+    let mut i = 0usize;
+    while i < pattern.len() {
+        if pattern[i] != b'%' {
+            out.push(pattern[i]);
+            i += 1;
+            continue;
+        }
+        match *pattern.get(i + 1)? {
+            b'%' => out.push(b'%'),
+            b'n' => out.push(b'\n'),
+            b'H' => out.extend_from_slice(&format_hex_oid(commit_oid)),
+            b'T' => out.extend_from_slice(&tree_hex),
+            b'P' => {
+                if !allow_parents {
+                    return None;
+                }
+                for (pi, ph) in parents_hex.iter().enumerate() {
+                    if pi > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(ph);
+                }
+            }
+            code @ (b's' | b'b' | b'B') => {
+                let (s, b, rb) = match msg_parts {
+                    Some(p) => p,
+                    None => *msg_parts.insert(parse_commit_msg_parts(msg)?),
+                };
+                out.extend_from_slice(match code {
+                    b's' => s,
+                    b'b' => b,
+                    _ => rb,
+                });
+            }
+            who @ (b'a' | b'c') => {
+                let (n, e, t) = if who == b'a' { (an, ae, at) } else { (cn, ce, ct) };
+                match *pattern.get(i + 2)? {
+                    b'n' if allow_ident_names => out.extend_from_slice(n),
+                    b'e' if allow_ident_names => out.extend_from_slice(e),
+                    b't' => out.extend_from_slice(t),
+                    _ => return None,
+                }
+                i += 3;
+                continue;
+            }
+            b'x' => {
+                let (h1, h2) = (*pattern.get(i + 2)?, *pattern.get(i + 3)?);
+                out.push((hex_val(h1)? << 4) | hex_val(h2)?);
+                i += 4;
+                continue;
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    if use_terminator {
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
+impl GitOdb {
+    pub fn read_commit(&self, oid: &Oid20) -> Option<ParsedCommit> {
+        let meta = self.read_commit_meta_only(oid)?;
+        Some(ParsedCommit { tree: meta.tree, first_parent: meta.p0 })
+    }
+
+    /// Resolves only the root `tree` OID of `oid` in ~40ns via `commit-graph` `CDAT` when covered,
+    /// falling back to commit object inflation otherwise.
+    pub fn read_tree_oid_fast(&self, oid: &Oid20) -> Option<Oid20> {
+        for cg in &self.commit_graphs {
+            if let Some((meta, _)) = cg.lookup_full(oid) {
+                return Some(meta.tree);
+            }
+        }
+        Some(self.read_commit(oid)?.tree)
+    }
+
+    /// Peels annotated tag objects (packed or loose) up to 64 hops and extracts the root `tree` OID.
+    pub fn peel_to_tree_oid(&self, start_oid: &Oid20) -> Option<Oid20> {
+        let (mut cur, mut tag_hops) = (*start_oid, 0usize);
+        loop {
+            for cg in &self.commit_graphs {
+                if let Some((meta, _)) = cg.lookup_full(&cur) {
+                    return Some(meta.tree);
+                }
+            }
+            let (kind, buf) = self.read_object(&cur)?;
+            match kind {
+                ObjKind::Commit => return Some(parse_commit_full(&buf)?.tree),
+                ObjKind::Tree => return Some(cur),
+                ObjKind::Tag if tag_hops < 64 => {
+                    tag_hops += 1;
+                    cur = parse_tag_target_oid(&buf)?;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Peels annotated tag objects (packed or loose) with a 64-hop exact cycle guard.
+    pub fn peel_any_tag(&self, start_oid: &Oid20) -> Option<Oid20> {
+        let mut cur = *start_oid;
+        let mut seen: Vec<Oid20> = Vec::with_capacity(8);
+        for _ in 0..64usize {
+            for cg in &self.commit_graphs {
+                if cg.lookup_full(&cur).is_some() {
+                    return Some(cur);
+                }
+            }
+            let (kind, buf) = self.read_object(&cur)?;
+            if kind != ObjKind::Tag {
+                return Some(cur);
+            }
+            if seen.contains(&cur) {
+                return None;
+            }
+            seen.push(cur);
+            cur = parse_tag_target_oid(&buf)?;
+        }
+        None
+    }
+
+    /// Extracts `author`, `committer`, and commit message body (separated by NUL so 3-grams never
+    /// bleed across fields) for `DOM_META_G3` indexing, flagging non-UTF-8 `encoding` headers.
+    pub fn read_commit_meta_text(&self, oid: &Oid20) -> CommitMetaText {
+        let buf = match self.read_object_bounded(oid, MAX_OBJECT_BYTES) {
+            ReadObjOutcome::Data(ObjKind::Commit, b) => b,
+            ReadObjOutcome::Data(_, _) | ReadObjOutcome::Missing => return CommitMetaText::Missing,
+            ReadObjOutcome::Oversize => return CommitMetaText::Saturated,
+        };
+        if buf.len() > 256 * 1024 {
+            return CommitMetaText::Saturated;
+        }
+        let mut out = Vec::with_capacity(buf.len());
+        let (mut custom_encoding, mut pos) = (false, 0usize);
+        while pos < buf.len() {
+            let nl = buf[pos..].iter().position(|&c| c == b'\n').map_or(buf.len(), |d| pos + d);
+            let line = &buf[pos..nl];
+            pos = (nl + 1).min(buf.len());
+            if line.is_empty() {
+                break;
+            }
+            if line.starts_with(b" ") {
+                continue;
+            }
+            if let Some(rest) =
+                line.strip_prefix(b"author ").or_else(|| line.strip_prefix(b"committer "))
+            {
+                out.extend_from_slice(rest);
+                out.push(0);
+            } else if let Some(enc) = line.strip_prefix(b"encoding ") {
+                let e = enc.trim_ascii();
+                if !e.is_empty()
+                    && !["utf-8", "utf8", "us-ascii", "ascii"]
+                        .iter()
+                        .any(|k| e.eq_ignore_ascii_case(k.as_bytes()))
+                {
+                    custom_encoding = true;
+                }
+            }
+        }
+        if pos < buf.len() {
+            out.extend_from_slice(&buf[pos..]);
+        }
+        CommitMetaText::Ok { text: out, custom_encoding }
+    }
+
+    /// Resolves `(tree, all_parents)` from raw commit object headers (used for `>= 3`-parent octopus merges).
+    pub fn read_all_parents_and_tree(&self, oid: &Oid20) -> Option<(Oid20, Vec<Oid20>)> {
+        let is_shallow = self.is_shallow_boundary(oid);
+        let (kind, buf) = self.read_object(oid)?;
+        if kind != ObjKind::Commit {
+            return None;
+        }
+        let (mut tree, mut parents) = (None, Vec::with_capacity(4));
+        for line in buf.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(hex) = line.strip_prefix(b"tree ") {
+                tree = parse_hex_oid(hex);
+            } else if !is_shallow && let Some(hex) = line.strip_prefix(b"parent ") {
+                parents.push(parse_hex_oid(hex)?);
+            }
+        }
+        Some((tree?, parents))
+    }
+
+    /// Resolves commit DAG parent + timestamp metadata without requiring tree objects to exist.
+    pub fn read_commit_meta_only(&self, oid: &Oid20) -> Option<FullCommitMeta> {
+        let is_shallow = self.is_shallow_boundary(oid);
+        for cg in &self.commit_graphs {
+            if let Some((mut meta, _)) = cg.lookup_full(oid) {
+                if is_shallow {
+                    (meta.p0, meta.p1, meta.extra_parents) = (None, None, false);
+                }
+                return Some(meta);
+            }
+        }
+        let (kind, buf) = self.read_object(oid)?;
+        let mut meta = (kind == ObjKind::Commit).then(|| parse_commit_full(&buf))??;
+        if is_shallow {
+            (meta.p0, meta.p1, meta.extra_parents) = (None, None, false);
+        }
+        Some(meta)
+    }
+
+    /// Resolves full parent & committer-timestamp metadata plus `first_parent_tree` in ~40ns via
+    /// `commit-graph` when covered, falling back to ODB inflation for uncovered commits.
+    pub fn read_commit_full(&self, oid: &Oid20) -> Option<(FullCommitMeta, Option<Oid20>)> {
+        let is_shallow = self.is_shallow_boundary(oid);
+        for cg in &self.commit_graphs {
+            if let Some((mut meta, p0_t)) = cg.lookup_full(oid) {
+                if is_shallow {
+                    (meta.p0, meta.p1, meta.extra_parents) = (None, None, false);
+                    return Some((meta, None));
+                }
+                return Some((meta, p0_t));
+            }
+        }
+        let (kind, buf) = self.read_object(oid)?;
+        let mut meta = (kind == ObjKind::Commit).then(|| parse_commit_full(&buf))??;
+        if is_shallow {
+            (meta.p0, meta.p1, meta.extra_parents) = (None, None, false);
+            return Some((meta, None));
+        }
+        let p0_tree = match meta.p0 {
+            Some(p0) => Some(self.read_commit(&p0)?.tree),
+            None => None,
+        };
+        Some((meta, p0_tree))
+    }
+}
+
+pub fn peel_loose_tag_oid(common_git_dir: &Path, start_oid: &Oid20) -> Oid20 {
+    peel_tag_oid_with_odb(common_git_dir, start_oid, &mut None)
+}
+
+pub fn peel_tag_oid_with_odb(
+    common_git_dir: &Path,
+    start_oid: &Oid20,
+    odb_slot: &mut Option<Option<GitOdb>>,
+) -> Oid20 {
+    let mut cur = *start_oid;
+    let obj_root = common_git_dir.join("objects");
+    for _ in 0..8 {
+        let Ok(mut f) = File::open(loose_obj_path(&obj_root, &cur)) else {
+            let odb_opt = odb_slot.get_or_insert_with(|| GitOdb::open_fast(common_git_dir));
+            if let Some(odb) = odb_opt.as_ref()
+                && let Some(peeled) = odb.peel_any_tag(&cur)
+            {
+                return peeled;
+            }
+            break;
+        };
+        let mut raw = [0u8; 512];
+        let Some(n_in) = read_up_to(&mut f, &mut raw).filter(|&n| n > 0) else { break };
+        let mut buf = [0u8; 128];
+        let got = TLS_CACHE.with(|c| {
+            let mut tc = c.borrow_mut();
+            tc.decomp.reset(true);
+            let _ = tc.decomp.decompress(&raw[..n_in], &mut buf, FlushDecompress::None);
+            (tc.decomp.total_out() as usize).min(buf.len())
+        });
+        let Some(nul) = buf[..got].iter().position(|&b| b == 0) else { break };
+        if !buf[..nul].starts_with(b"tag ") {
+            break;
+        }
+        let Some(next_oid) = parse_tag_target_oid(&buf[nul + 1..got]) else { break };
+        cur = next_oid;
+    }
+    cur
+}
+
+fn parse_commit_full(buf: &[u8]) -> Option<FullCommitMeta> {
+    let (mut tree, mut p0, mut p1, mut parents, mut commit_time) = (None, None, None, 0usize, 0u64);
+    for line in buf.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix(b"tree ") {
+            tree = parse_hex_oid(hex);
+        } else if let Some(hex) = line.strip_prefix(b"parent ")
+            && let Some(p) = parse_hex_oid(hex)
+        {
+            if parents == 0 {
+                p0 = Some(p);
+            } else if parents == 1 {
+                p1 = Some(p);
+            }
+            parents += 1;
+        } else if let Some(rest) = line.strip_prefix(b"committer ")
+            && let Some(gt) = rest.iter().rposition(|&b| b == b'>')
+        {
+            let ts_part = rest[gt + 1..].trim_ascii().split(|&b| b == b' ').next().unwrap_or(b"");
+            commit_time = parse_git_timestamp_strtoumax(ts_part);
+        }
+    }
+    Some(FullCommitMeta { tree: tree?, p0, p1, extra_parents: parents > 2, commit_time })
+}
+
+/// Matches Git's `parse_timestamp` (`strtoumax` base-10): unsigned saturation to `u64::MAX` on
+/// overflow, and two's-complement wrapping negation (`0u64.wrapping_sub(mag)`) on leading `'-'`.
+fn parse_git_timestamp_strtoumax(ts_part: &[u8]) -> u64 {
+    let s = ts_part.trim_ascii();
+    let (neg, digits) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        Some(_) => (false, s),
+        None => return 0,
+    };
+    let (mut acc, mut any, mut overflow) = (0u64, false, false);
+    for &b in digits.iter().take_while(|b| b.is_ascii_digit()) {
+        any = true;
+        match acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u64)) {
+            Some(v) => acc = v,
+            None => overflow = true,
+        }
+    }
+    if !any {
+        0
+    } else if overflow {
+        u64::MAX
+    } else if neg {
+        0u64.wrapping_sub(acc)
+    } else {
+        acc
+    }
+}

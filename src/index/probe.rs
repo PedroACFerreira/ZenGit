@@ -1,7 +1,11 @@
 //! Compiled `ZGITIDX1` Bloom query probes (`QueryGram`, `CompiledProbe`, `PathSet`) and
 //! minimum-cost fallback probe selection (`CheapProbeTracker`).
 
-use std::{env, ffi::OsString, path::Path};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Component, Path},
+};
 
 use crate::{
     auth::{fast_hash64, mix64},
@@ -20,6 +24,11 @@ pub(super) const SHORT_DUAL_BIT: u64 = 1u64 << 35;
 pub(super) struct QueryGram {
     pub h32: u64,
     pub mask: u64,
+}
+
+#[inline]
+pub(super) const fn is_short_gram(g: TaggedGram) -> bool {
+    matches!((g >> 32) as u8, DOM_LINE_G2 | DOM_LINE_G3)
 }
 
 #[inline]
@@ -53,9 +62,8 @@ pub(super) struct CompiledProbe {
 fn expand_branch_grams(br: &[TaggedGram]) -> Vec<QueryGram> {
     let mut out = Vec::with_capacity(br.len() + 2);
     for &g in br {
-        let dom = (g >> 32) as u8;
         out.push(compile_query_gram(g));
-        if dom == DOM_LINE_G2 || dom == DOM_LINE_G3 {
+        if is_short_gram(g) {
             out.push(compile_query_gram(g | SHORT_DUAL_BIT));
         }
     }
@@ -63,44 +71,25 @@ fn expand_branch_grams(br: &[TaggedGram]) -> Vec<QueryGram> {
 }
 
 pub(super) fn compile_probe(plan: &NeedlePlan) -> Option<CompiledProbe> {
-    match plan {
-        NeedlePlan::Indexed(brs) => {
-            let uses_short = brs.iter().flatten().any(|&g| {
-                let dom = (g >> 32) as u8;
-                dom == DOM_LINE_G2 || dom == DOM_LINE_G3
-            });
-            let branches = brs.iter().map(|br| expand_branch_grams(br)).collect();
-            let long_only_branches = if uses_short {
-                let mut lb = Vec::with_capacity(brs.len());
-                let mut all_non_empty = true;
-                for br in brs {
-                    let long_gs: Vec<QueryGram> = br
+    let NeedlePlan::Indexed(brs) = plan else { return None };
+    let uses_short = brs.iter().flatten().copied().any(is_short_gram);
+    let branches = brs.iter().map(|br| expand_branch_grams(br)).collect();
+    let long_only_branches = uses_short
+        .then(|| {
+            brs.iter()
+                .map(|br| {
+                    let v: Vec<_> = br
                         .iter()
                         .copied()
-                        .filter(|&g| {
-                            let dom = (g >> 32) as u8;
-                            dom != DOM_LINE_G2 && dom != DOM_LINE_G3
-                        })
+                        .filter(|&g| !is_short_gram(g))
                         .map(compile_query_gram)
                         .collect();
-                    if long_gs.is_empty() {
-                        all_non_empty = false;
-                        break;
-                    }
-                    lb.push(long_gs);
-                }
-                all_non_empty.then_some(lb)
-            } else {
-                None
-            };
-            Some(CompiledProbe {
-                branches,
-                long_only_branches,
-                uses_short,
-            })
-        }
-        NeedlePlan::Unindexed => None,
-    }
+                    (!v.is_empty()).then_some(v)
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    Some(CompiledProbe { branches, long_only_branches, uses_short })
 }
 
 #[derive(Clone, Debug)]
@@ -131,10 +120,7 @@ impl PathSet {
             repo.git_dir.file_name().is_some_and(|n| n == ".git")
         } else {
             repo.common_git_dir.file_name().is_some_and(|n| n == ".git")
-                && repo
-                    .git_dir
-                    .parent()
-                    .is_some_and(|p| p == repo.common_git_dir.join("worktrees"))
+                && repo.git_dir.parent().is_some_and(|p| p == repo.common_git_dir.join("worktrees"))
         };
         if pathspecs.is_empty()
             || repo.cfg.is_bare
@@ -142,43 +128,39 @@ impl PathSet {
             || !valid_git_layout
             || repo.work_base.starts_with(&repo.git_dir)
             || repo.work_base.starts_with(&repo.common_git_dir)
+            || global_args.iter().any(|a| {
+                let b = a.as_encoded_bytes();
+                b.ends_with(b"-pathspecs")
+                    || b == b"--bare"
+                    || b.starts_with(b"--work-tree")
+                    || b.starts_with(b"--git-dir")
+                    || b.starts_with(b"--separate-git-dir")
+            })
+            || [
+                "GIT_LITERAL_PATHSPECS",
+                "GIT_GLOB_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS",
+                "GIT_ICASE_PATHSPECS",
+                "GIT_WORK_TREE",
+                "GIT_DIR",
+            ]
+            .into_iter()
+            .any(|v| env::var_os(v).is_some())
         {
             return None;
-        }
-        for a in global_args {
-            let b = a.as_encoded_bytes();
-            if b.ends_with(b"-pathspecs")
-                || b == b"--bare"
-                || b.starts_with(b"--work-tree")
-                || b.starts_with(b"--git-dir")
-                || b.starts_with(b"--separate-git-dir")
-            {
-                return None;
-            }
-        }
-        for v in [
-            "GIT_LITERAL_PATHSPECS",
-            "GIT_GLOB_PATHSPECS",
-            "GIT_NOGLOB_PATHSPECS",
-            "GIT_ICASE_PATHSPECS",
-            "GIT_WORK_TREE",
-            "GIT_DIR",
-        ] {
-            if env::var_os(v).is_some() {
-                return None;
-            }
         }
         let wt_root = repo.worktree_root.as_deref()?;
         let prefix = repo.work_base.strip_prefix(wt_root).ok()?;
         if repo.cfg.effective_precompose_unicode()
-            && !prefix.as_os_str().as_encoded_bytes().is_ascii()
+            && (!prefix.as_os_str().as_encoded_bytes().is_ascii()
+                || pathspecs.iter().any(|p| !p.as_encoded_bytes().is_ascii()))
         {
             return None;
         }
         let mut base_comps: Vec<Vec<u8>> = Vec::new();
         for c in prefix.components() {
             match c {
-                std::path::Component::Normal(os) => {
+                Component::Normal(os) => {
                     let cb = os.as_encoded_bytes();
                     if cb.is_empty()
                         || (cfg!(windows) && (cb.contains(&b'/') || cb.contains(&b'\\')))
@@ -187,7 +169,7 @@ impl PathSet {
                     }
                     base_comps.push(cb.to_vec());
                 }
-                std::path::Component::CurDir => {}
+                Component::CurDir => {}
                 _ => return None,
             }
         }
@@ -206,16 +188,11 @@ impl PathSet {
             {
                 return None;
             }
-            let tail_dot = b == b"." || b.ends_with(b"/.");
             let mut lit = b;
-            let mut dir_only = b.ends_with(b"/") || tail_dot;
+            let mut dir_only = b.ends_with(b"/") || b == b"." || b.ends_with(b"/.");
             let mut wild = false;
-            if let Some(g) = b
-                .iter()
-                .position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'))
-            {
-                let slash = b[..g].iter().rposition(|&c| c == b'/')?;
-                lit = &b[..slash];
+            if let Some(g) = b.iter().position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')) {
+                lit = &b[..b[..g].iter().rposition(|&c| c == b'/')?];
                 dir_only = true;
                 wild = true;
                 exact = false;
@@ -231,8 +208,7 @@ impl PathSet {
             if comps.is_empty() {
                 return None;
             }
-            let joined = comps.join(&b'/');
-            let p4 = path_payloads4(&joined);
+            let p4 = path_payloads4(&comps.join(&b'/'));
             specs.push(PathSpecItem {
                 comps,
                 file_grams: (!wild).then(|| compile_path_grams4(DOM_PATH_FILE, p4)),
@@ -244,15 +220,7 @@ impl PathSet {
     }
 
     pub fn exact_repo_paths(&self) -> Option<Vec<(Vec<u8>, bool)>> {
-        if !self.exact {
-            return None;
-        }
-        Some(
-            self.specs
-                .iter()
-                .map(|s| (s.comps.join(&b'/'), s.dir_only))
-                .collect(),
-        )
+        self.exact.then(|| self.specs.iter().map(|s| (s.comps.join(&b'/'), s.dir_only)).collect())
     }
 }
 
@@ -276,25 +244,21 @@ impl CheapProbeTracker {
         }
         let (_, nw, fl) = idx.meta_at(cid);
         if nw == 0 {
-            if self.fallback_empty.is_none() {
-                self.fallback_empty = Some(idx.oid_at(cid));
-            }
+            self.fallback_empty.get_or_insert_with(|| idx.oid_at(cid));
             return;
         }
-        if (fl & COMMIT_FLAG_MERGE) == 0 {
-            if self.best.is_none_or(|(b_nw, _)| nw < b_nw) {
-                self.best = Some((nw, idx.oid_at(cid)));
-            }
-        } else if self.fallback_non_empty.is_none_or(|(b_nw, _)| nw < b_nw) {
-            self.fallback_non_empty = Some((nw, idx.oid_at(cid)));
+        let slot = if (fl & COMMIT_FLAG_MERGE) == 0 {
+            &mut self.best
+        } else {
+            &mut self.fallback_non_empty
+        };
+        if slot.is_none_or(|(b_nw, _)| nw < b_nw) {
+            *slot = Some((nw, idx.oid_at(cid)));
         }
     }
 
     #[inline]
     pub fn finish(self) -> Option<Oid20> {
-        self.best
-            .or(self.fallback_non_empty)
-            .map(|(_, o)| o)
-            .or(self.fallback_empty)
+        self.best.or(self.fallback_non_empty).map(|(_, o)| o).or(self.fallback_empty)
     }
 }

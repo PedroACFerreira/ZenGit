@@ -1,11 +1,10 @@
-//! Cross-platform integration & differential parity suite (Linux, macOS, and Windows).
-//!
+//! Cross-platform integration and differential parity suite (Linux, macOS, and Windows).
 //! Runs on every target OS without Unix-only assumptions and never touches `/tmp`.
 
 use std::{
     env, fs,
-    path::PathBuf,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
 };
 
 fn zgit_bin() -> PathBuf {
@@ -14,22 +13,14 @@ fn zgit_bin() -> PathBuf {
 
 fn find_stock_git() -> PathBuf {
     #[cfg(target_os = "macos")]
-    for cand in [
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-        "/usr/bin/git",
-    ] {
+    for cand in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"] {
         let p = PathBuf::from(cand);
         if p.is_file() {
             return p;
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    for cand in [
-        "/usr/bin/git",
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-    ] {
+    for cand in ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"] {
         let p = PathBuf::from(cand);
         if p.is_file() {
             return p;
@@ -92,33 +83,15 @@ impl XplatRepo {
         let cache = base.join("cache");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        let git_bin = find_stock_git();
-        let s = Self {
-            base,
-            root,
-            cache,
-            git_bin,
-        };
-        assert!(s.git(&["init", "-q", "-b", "main"]).status.success());
-        assert!(
-            s.git(&["config", "user.name", "ZenGit Xplat"])
-                .status
-                .success()
-        );
-        assert!(
-            s.git(&["config", "user.email", "xplat@zengit.dev"])
-                .status
-                .success()
-        );
-        assert!(
-            s.git(&["config", "commit.gpgsign", "false"])
-                .status
-                .success()
-        );
+        let s = Self { base, root, cache, git_bin: find_stock_git() };
+        s.git_ok(&["init", "-q", "-b", "main"]);
+        s.git_ok(&["config", "user.name", "ZenGit Xplat"]);
+        s.git_ok(&["config", "user.email", "xplat@zengit.dev"]);
+        s.git_ok(&["config", "commit.gpgsign", "false"]);
         s
     }
 
-    fn git(&self, args: &[&str]) -> std::process::Output {
+    fn git(&self, args: &[&str]) -> Output {
         Command::new(&self.git_bin)
             .args(args)
             .current_dir(&self.root)
@@ -128,7 +101,16 @@ impl XplatRepo {
             .expect("spawn stock git")
     }
 
-    fn zgit(&self, args: &[&str]) -> std::process::Output {
+    fn git_ok(&self, args: &[&str]) {
+        let out = self.git(args);
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn zgit(&self, args: &[&str]) -> Output {
         Command::new(zgit_bin())
             .args(args)
             .current_dir(&self.root)
@@ -139,6 +121,29 @@ impl XplatRepo {
             .stdin(Stdio::null())
             .output()
             .expect("spawn zgit")
+    }
+
+    fn zgit_ok(&self, args: &[&str]) -> Output {
+        let out = self.zgit(args);
+        assert!(
+            out.status.success(),
+            "zgit {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn write(&self, rel: &str, content: &[u8]) {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn commit_all(&self, msg: &str) {
+        self.git_ok(&["add", "-A"]);
+        self.git_ok(&["commit", "-q", "-m", msg]);
     }
 
     fn assert_parity(&self, args: &[&str]) {
@@ -154,201 +159,121 @@ impl XplatRepo {
         assert_eq!(g.stdout, z.stdout, "stdout mismatch for {args:?}");
         assert_eq!(g.stderr, z.stderr, "stderr mismatch for {args:?}");
     }
+
+    fn assert_route_prefix(&self, args: &[&str], prefix: &str) {
+        let rf = self.base.join("last_route.txt");
+        let _ = fs::remove_file(&rf);
+        let z = Command::new(zgit_bin())
+            .args(args)
+            .current_dir(&self.root)
+            .env("ZGIT_GIT_BIN", &self.git_bin)
+            .env("ZGIT_CACHE_DIR", &self.cache)
+            .env("ZGIT_REPORT_ROUTE_FILE", &rf)
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn zgit with route file");
+        assert!(z.status.success(), "route query failed: {args:?}");
+        let route = fs::read_to_string(&rf).unwrap_or_default();
+        assert!(route.starts_with(prefix), "expected {prefix:?} for {args:?}, got {route:?}");
+    }
+}
+
+fn utf16le_bytes(text: &str, with_bom: bool) -> Vec<u8> {
+    let mut out = if with_bom { vec![0xFF, 0xFE] } else { Vec::new() };
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
 }
 
 #[test]
 fn cross_platform_end_to_end_index_shortcuts_and_caches() {
     let repo = XplatRepo::new("e2e");
-    fs::write(
-        repo.root.join("mod_a.rs"),
-        "pub fn alpha_xplat_symbol() -> u32 { 42 }\n",
-    )
-    .unwrap();
-    assert!(repo.git(&["add", "."]).status.success());
-    assert!(
-        repo.git(&["commit", "-q", "-m", "initial commit"])
-            .status
-            .success()
-    );
+    repo.write("mod_a.rs", b"pub fn alpha_xplat_symbol() -> u32 { 42 }\n");
+    repo.commit_all("initial commit");
 
-    fs::write(
-        repo.root.join("mod_a.rs"),
-        "pub fn alpha_xplat_symbol() -> u32 { 99 }\npub fn beta_xplat_needle() {}\n",
-    )
-    .unwrap();
-    assert!(repo.git(&["add", "."]).status.success());
-    assert!(
-        repo.git(&["commit", "-q", "-m", "add beta needle"])
-            .status
-            .success()
+    repo.write(
+        "mod_a.rs",
+        b"pub fn alpha_xplat_symbol() -> u32 { 99 }\npub fn beta_xplat_needle() {}\n",
     );
-    assert!(repo.git(&["tag", "v0.1.0-xplat"]).status.success());
+    repo.commit_all("add beta needle");
+    repo.git_ok(&["tag", "v0.1.0-xplat"]);
 
-    let rb = repo.zgit(&["--rebuild-index"]);
-    assert!(
-        rb.status.success(),
-        "--rebuild-index failed on this platform: {}",
-        String::from_utf8_lossy(&rb.stderr)
-    );
-    assert!(
-        repo.cache.join("zgit.key").is_file(),
-        "zgit.key must be generated"
-    );
+    repo.zgit_ok(&["--rebuild-index"]);
+    assert!(repo.cache.join("zgit.key").is_file(), "zgit.key must be generated");
 
-    let nested = repo.root.join("sub").join("nested");
-    fs::create_dir_all(&nested).unwrap();
-    let nested_file = nested.join("deep.rs");
-    fs::write(&nested_file, "pub fn gamma_xplat_deep() {}\n").unwrap();
-    assert!(repo.git(&["add", "."]).status.success());
-    assert!(
-        repo.git(&["commit", "-q", "-m", "add nested file"])
-            .status
-            .success()
-    );
+    repo.write("sub/nested/deep.rs", b"pub fn gamma_xplat_deep() {}\n");
+    repo.commit_all("add nested file");
+    let nested_file = repo.root.join("sub").join("nested").join("deep.rs");
 
-    // Second force `--rebuild-index` while `.zgidx` already exists verifies Windows mmap-drop before rename:
-    let rb2 = repo.zgit(&["--rebuild-index"]);
-    assert!(
-        rb2.status.success(),
-        "second --rebuild-index failed: {}",
-        String::from_utf8_lossy(&rb2.stderr)
-    );
+    // Second `--rebuild-index` while `.zgidx` exists verifies Windows mmap-drop before rename.
+    repo.zgit_ok(&["--rebuild-index"]);
 
-    let abs_file = fs::canonicalize(&nested_file).unwrap_or_else(|_| nested_file.clone());
+    let abs_file = fs::canonicalize(&nested_file).unwrap_or(nested_file);
     let abs_str = abs_file.to_string_lossy().into_owned();
 
     for q in [
         &["log", "--oneline", "-S", "beta_xplat_needle"][..],
-        &["log", "--oneline", "-S", "gamma_xplat_deep", "--", &abs_str][..],
-        &["log", "--oneline", "-S", "nonexistent_xplat_symbol_000"][..],
-        &["log", "--oneline", "-G", "alpha_xplat_[a-z]+"][..],
-        &["log", "--oneline", "-G", "[unclosed_xplat_regex"][..],
-        &["diff", "-G", "alpha_xplat_[a-z]+", "HEAD~2", "HEAD"][..],
-        &["rev-list", "--count", "HEAD"][..],
-        &["branch", "--show-current"][..],
-        &["symbolic-ref", "HEAD"][..],
-        &["rev-parse", "--is-inside-work-tree"][..],
-        &["rev-parse", "--show-toplevel"][..],
-        &["rev-parse", "--show-prefix"][..],
-        &["-C", "sub/nested", "rev-parse", "--show-toplevel"][..],
-        &["-C", "sub/nested", "rev-parse", "--show-prefix"][..],
-        &["rev-parse", "HEAD"][..],
-        &["cat-file", "-e", "HEAD"][..],
-        &["cat-file", "-t", "HEAD"][..],
-        &["cat-file", "-s", "HEAD"][..],
-        &["cat-file", "-p", "HEAD:mod_a.rs"][..],
-        &["ls-tree", "HEAD"][..],
-        &["merge-base", "HEAD~1", "HEAD"][..],
-        &["tag", "--contains", "HEAD~1"][..],
-        &["status", "--porcelain"][..],
+        &["log", "--oneline", "-S", "gamma_xplat_deep", "--", &abs_str],
+        &["log", "--oneline", "-S", "nonexistent_xplat_symbol_000"],
+        &["log", "--oneline", "-G", "alpha_xplat_[a-z]+"],
+        &["log", "--oneline", "-G", "[unclosed_xplat_regex"],
+        &["diff", "-G", "alpha_xplat_[a-z]+", "HEAD~2", "HEAD"],
+        &["rev-list", "--count", "HEAD"],
+        &["branch", "--show-current"],
+        &["symbolic-ref", "HEAD"],
+        &["rev-parse", "--is-inside-work-tree"],
+        &["rev-parse", "--show-toplevel"],
+        &["rev-parse", "--show-prefix"],
+        &["-C", "sub/nested", "rev-parse", "--show-toplevel"],
+        &["-C", "sub/nested", "rev-parse", "--show-prefix"],
+        &["rev-parse", "HEAD"],
+        &["cat-file", "-e", "HEAD"],
+        &["cat-file", "-t", "HEAD"],
+        &["cat-file", "-s", "HEAD"],
+        &["cat-file", "-p", "HEAD:mod_a.rs"],
+        &["ls-tree", "HEAD"],
+        &["merge-base", "HEAD~1", "HEAD"],
+        &["tag", "--contains", "HEAD~1"],
+        &["status", "--porcelain"],
     ] {
         repo.assert_parity(q);
     }
 
     for q in [
         &["log", "--oneline", "-G", "nonexistent_xplat_[0-9]+_zz99"][..],
+        &["log", "--oneline", "-G", "alpha_xplat_[a-z]+", "--", "mod_a.rs"],
+        &["diff", "-G", "nonexistent_xplat_[0-9]+_zz99", "HEAD~2", "HEAD"],
         &[
+            "-c",
+            "diff.astextplain.textconv=astextplain",
             "log",
             "--oneline",
             "-G",
-            "alpha_xplat_[a-z]+",
-            "--",
-            "mod_a.rs",
-        ][..],
-        &[
-            "diff",
-            "-G",
             "nonexistent_xplat_[0-9]+_zz99",
-            "HEAD~2",
-            "HEAD",
-        ][..],
+        ],
     ] {
-        let route_file = repo.base.join("last_route.txt");
-        let _ = fs::remove_file(&route_file);
-        let z = Command::new(zgit_bin())
-            .args(q)
-            .current_dir(&repo.root)
-            .env("ZGIT_GIT_BIN", &repo.git_bin)
-            .env("ZGIT_CACHE_DIR", &repo.cache)
-            .env("ZGIT_REPORT_ROUTE_FILE", &route_file)
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn zgit with route file");
-        assert!(z.status.success(), "accelerated query failed: {q:?}");
-        let route = fs::read_to_string(&route_file).unwrap_or_default();
-        assert!(
-            route.starts_with("accelerated-"),
-            "expected accelerated route on all platforms (including Windows) for {q:?}, got {route:?}"
-        );
+        repo.assert_route_prefix(q, "accelerated-");
     }
 
-    // Verify Git-for-Windows system default `diff.astextplain.textconv=astextplain` keeps
-    // `ZGITIDX1` acceleration active on repos without `.doc/.docx/.dot/.pdf/.rtf` files:
-    {
-        let route_file = repo.base.join("astextplain_route.txt");
-        let _ = fs::remove_file(&route_file);
-        let z = Command::new(zgit_bin())
-            .args([
-                "-c",
-                "diff.astextplain.textconv=astextplain",
-                "log",
-                "--oneline",
-                "-G",
-                "nonexistent_xplat_[0-9]+_zz99",
-            ])
-            .current_dir(&repo.root)
-            .env("ZGIT_GIT_BIN", &repo.git_bin)
-            .env("ZGIT_CACHE_DIR", &repo.cache)
-            .env("ZGIT_REPORT_ROUTE_FILE", &route_file)
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn zgit with astextplain config");
-        assert!(z.status.success());
-        let route = fs::read_to_string(&route_file).unwrap_or_default();
-        assert!(
-            route.starts_with("accelerated-"),
-            "diff.astextplain.textconv=astextplain must stay accelerated when no astextplain files exist, got {route:?}"
-        );
+    let pdf_repo = XplatRepo::new("astextplain_pdf");
+    pdf_repo.write("manual.pdf", b"%PDF-1.4 sample\n");
+    pdf_repo.commit_all("add pdf");
+    pdf_repo.zgit_ok(&["--rebuild-index"]);
+    pdf_repo.assert_route_prefix(
+        &[
+            "-c",
+            "diff.astextplain.textconv=astextplain",
+            "log",
+            "--oneline",
+            "-S",
+            "nonexistent_pdf_token_999",
+        ],
+        "guarded-passthrough",
+    );
 
-        let pdf_repo = XplatRepo::new("astextplain_pdf");
-        fs::write(pdf_repo.root.join("manual.pdf"), b"%PDF-1.4 sample\n").unwrap();
-        assert!(pdf_repo.git(&["add", "."]).status.success());
-        assert!(
-            pdf_repo
-                .git(&["commit", "-q", "-m", "add pdf"])
-                .status
-                .success()
-        );
-        assert!(pdf_repo.zgit(&["--rebuild-index"]).status.success());
-        let pdf_route_file = pdf_repo.base.join("pdf_route.txt");
-        let zp = Command::new(zgit_bin())
-            .args([
-                "-c",
-                "diff.astextplain.textconv=astextplain",
-                "log",
-                "--oneline",
-                "-S",
-                "nonexistent_pdf_token_999",
-            ])
-            .current_dir(&pdf_repo.root)
-            .env("ZGIT_GIT_BIN", &pdf_repo.git_bin)
-            .env("ZGIT_CACHE_DIR", &pdf_repo.cache)
-            .env("ZGIT_REPORT_ROUTE_FILE", &pdf_route_file)
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn zgit on pdf repo");
-        assert!(zp.status.success());
-        let pdf_route = fs::read_to_string(&pdf_route_file).unwrap_or_default();
-        assert!(
-            pdf_route.starts_with("guarded-passthrough"),
-            "repo with .pdf must fall back under diff.astextplain.textconv=astextplain, got {pdf_route:?}"
-        );
-    }
-
-    // Two-copy `git` shim loop prevention + `--audit-agents --fix` across Linux, macOS, & Windows:
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
-    let shim_a = repo.base.join("shim_a");
-    let shim_b = repo.base.join("shim_b");
+    let (shim_a, shim_b) = (repo.base.join("shim_a"), repo.base.join("shim_b"));
     fs::create_dir_all(&shim_a).unwrap();
     fs::create_dir_all(&shim_b).unwrap();
     fs::copy(zgit_bin(), shim_b.join(git_name)).unwrap();
@@ -364,8 +289,9 @@ fn cross_platform_end_to_end_index_shortcuts_and_caches() {
         "--audit-agents --fix failed: {}",
         String::from_utf8_lossy(&fix_out.stderr)
     );
+
     let orig_path = env::var_os("PATH").unwrap_or_default();
-    let mut path_entries = vec![shim_a.clone(), shim_b.clone()];
+    let mut path_entries = vec![shim_a.clone(), shim_b];
     if let Some(stock_parent) = find_stock_git().parent() {
         path_entries.push(stock_parent.to_path_buf());
     }
@@ -387,166 +313,62 @@ fn cross_platform_end_to_end_index_shortcuts_and_caches() {
     );
     assert_eq!(loop_out.stdout, repo.git(&["rev-parse", "HEAD"]).stdout);
 
-    assert!(
-        repo.zgit(&["--verify", "log", "--oneline", "-S", "beta_xplat_needle"])
-            .status
-            .success()
-    );
-    assert!(
-        repo.zgit(&["--cache", "--status", "--json"])
-            .status
-            .success()
-    );
-    assert!(repo.zgit(&["--stats", "--enable"]).status.success());
+    repo.zgit_ok(&["--verify", "log", "--oneline", "-S", "beta_xplat_needle"]);
+    repo.zgit_ok(&["--cache", "--status", "--json"]);
+    repo.zgit_ok(&["--stats", "--enable"]);
     repo.assert_parity(&["log", "--oneline", "-S", "nonexistent_xplat_symbol_000"]);
     let _ = repo.zgit(&["log", "-1", "--grep-reflog", "--SECRET_LONG_TOKEN_XPLAT"]);
     let _ = repo.zgit(&["--unknown-secret-flag-xplat", "status"]);
     let stats_raw = fs::read(repo.cache.join("stats.bin")).unwrap();
     let stats_json =
         String::from_utf8_lossy(&repo.zgit(&["--stats", "--json"]).stdout).into_owned();
-    for forbidden in [
-        "SECRET_LONG_TOKEN_XPLAT",
-        "unknown-secret-flag-xplat",
-        "zgit-xplat-e2e",
-    ] {
+    for forbidden in ["SECRET_LONG_TOKEN_XPLAT", "unknown-secret-flag-xplat", "zgit-xplat-e2e"] {
+        assert!(!stats_json.contains(forbidden), "stats json leaked {forbidden}: {stats_json}");
         assert!(
-            !stats_json.contains(forbidden),
-            "stats json leaked {forbidden}: {stats_json}"
-        );
-        assert!(
-            !stats_raw
-                .windows(forbidden.len())
-                .any(|w| w == forbidden.as_bytes()),
+            !stats_raw.windows(forbidden.len()).any(|w| w == forbidden.as_bytes()),
             "stats.bin leaked {forbidden}"
         );
     }
-    assert!(repo.zgit(&["--stats", "--disable"]).status.success());
+    repo.zgit_ok(&["--stats", "--disable"]);
 }
 
 #[test]
 fn crlf_gitattributes_filters_and_encoding_parity() {
     let repo = XplatRepo::new("crlf-attrs");
-    assert!(
-        repo.git(&["config", "filter.lfs.clean", "tr A-Z a-z"])
-            .status
-            .success()
-    );
-    assert!(
-        repo.git(&["config", "filter.lfs.smudge", "tr a-z A-Z"])
-            .status
-            .success()
-    );
-    assert!(
-        repo.git(&[
-            "config",
-            "diff.up.textconv",
-            "sh -c 'tr a-z A-Z < \"$1\"' --"
-        ])
-        .status
-        .success()
-    );
+    repo.git_ok(&["config", "filter.lfs.clean", "tr A-Z a-z"]);
+    repo.git_ok(&["config", "filter.lfs.smudge", "tr a-z A-Z"]);
+    repo.git_ok(&["config", "diff.up.textconv", "sh -c 'tr a-z A-Z < \"$1\"' --"]);
 
-    // Commit 1 (before .gitattributes): raw CRLF, LF script, raw UTF-16LE bytes, and raw filter files.
-    fs::write(
-        repo.root.join("raw_crlf.txt"),
-        b"alpha_crlf_one\r\nbeta_crlf_two\r\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.root.join("script.cmd"),
-        b"@echo off\nrem lf_before_attr_token\n",
-    )
-    .unwrap();
-    let mut raw_u16 = Vec::new();
-    for u in "legacy_u16_raw_token\n".encode_utf16() {
-        raw_u16.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(repo.root.join("legacy.u16"), &raw_u16).unwrap();
-    fs::write(repo.root.join("conv.up"), b"lower_only_secret_tok\n").unwrap();
-    assert!(repo.git(&["add", "."]).status.success());
-    assert!(
-        repo.git(&["commit", "-q", "-m", "c1 raw pre-attr blobs"])
-            .status
-            .success()
-    );
-    assert!(repo.git(&["tag", "v1"]).status.success());
+    repo.write("raw_crlf.txt", b"alpha_crlf_one\r\nbeta_crlf_two\r\n");
+    repo.write("script.cmd", b"@echo off\nrem lf_before_attr_token\n");
+    repo.write("legacy.u16", &utf16le_bytes("legacy_u16_raw_token\n", false));
+    repo.write("conv.up", b"lower_only_secret_tok\n");
+    repo.commit_all("c1 raw pre-attr blobs");
+    repo.git_ok(&["tag", "v1"]);
 
-    // Commit 2: enable * text=auto, eol=crlf, ident, export-subst, filter=lfs, textconv, UTF-16LE-BOM + UTF-16LE.
-    fs::write(
-        repo.root.join(".gitattributes"),
+    repo.write(
+        ".gitattributes",
         b"* text=auto\n*.cmd text eol=crlf\n*.id ident\n*.sub export-subst\n*.lfs filter=lfs\n*.up diff=up\n*.u16 text working-tree-encoding=UTF-16LE-BOM\n*.u16le text working-tree-encoding=UTF-16LE\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.root.join("norm.txt"),
-        b"norm_needle_xyz\r\nsecond_line\r\n",
-    )
-    .unwrap();
-    fs::write(repo.root.join("ver.id"), b"hdr $Id$ ident_tok_123\n").unwrap();
-    fs::write(
-        repo.root.join("ver.sub"),
-        b"sub $Format:%H$ subst_tok_456\n",
-    )
-    .unwrap();
-    fs::write(repo.root.join("obj.lfs"), b"MIXED_Lfs_Pointer_888\n").unwrap();
-    let mut bom_u16 = vec![0xFF, 0xFE];
-    for u in "utf16_clean_needle_777\n".encode_utf16() {
-        bom_u16.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(repo.root.join("clean.u16"), &bom_u16).unwrap();
-    let mut nobom_u16 = Vec::new();
-    for u in "utf16_nobom_needle_999\n".encode_utf16() {
-        nobom_u16.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(repo.root.join("nobom.u16le"), &nobom_u16).unwrap();
-    let add_c2 = repo.git(&["add", "."]);
-    assert!(
-        add_c2.status.success(),
-        "git add c2 failed: {}",
-        String::from_utf8_lossy(&add_c2.stderr)
     );
-    assert!(
-        repo.git(&[
-            "commit",
-            "-q",
-            "-m",
-            "c2 add gitattributes and encoded files"
-        ])
-        .status
-        .success()
-    );
-    assert!(repo.git(&["tag", "v2"]).status.success());
+    repo.write("norm.txt", b"norm_needle_xyz\r\nsecond_line\r\n");
+    repo.write("ver.id", b"hdr $Id$ ident_tok_123\n");
+    repo.write("ver.sub", b"sub $Format:%H$ subst_tok_456\n");
+    repo.write("obj.lfs", b"MIXED_Lfs_Pointer_888\n");
+    repo.write("clean.u16", &utf16le_bytes("utf16_clean_needle_777\n", true));
+    repo.write("nobom.u16le", &utf16le_bytes("utf16_nobom_needle_999\n", false));
+    repo.commit_all("c2 add gitattributes and encoded files");
+    repo.git_ok(&["tag", "v2"]);
 
     for idx in 0..5 {
-        fs::write(
-            repo.root.join(format!("pad_{idx}.txt")),
-            format!("pad_line_{idx}\n"),
-        )
-        .unwrap();
-        assert!(repo.git(&["add", "."]).status.success());
-        assert!(
-            repo.git(&["commit", "-q", "-m", &format!("pad {idx}")])
-                .status
-                .success()
-        );
+        repo.write(&format!("pad_{idx}.txt"), format!("pad_line_{idx}\n").as_bytes());
+        repo.commit_all(&format!("pad {idx}"));
     }
-    fs::write(
-        repo.root.join("raw_crlf.txt"),
-        b"alpha_crlf_one\r\nbeta_crlf_two\r\ngamma_added_three\r\n",
-    )
-    .unwrap();
-    assert!(repo.git(&["add", "."]).status.success());
-    assert!(
-        repo.git(&["commit", "-q", "-m", "c3 renormalize crlf"])
-            .status
-            .success()
-    );
-    assert!(repo.git(&["tag", "v3"]).status.success());
+    repo.write("raw_crlf.txt", b"alpha_crlf_one\r\nbeta_crlf_two\r\ngamma_added_three\r\n");
+    repo.commit_all("c3 renormalize crlf");
+    repo.git_ok(&["tag", "v3"]);
 
-    // Leave dirty working-tree CRLF + UTF-16LE + smudge changes to stress working-tree checks too.
-    fs::write(repo.root.join("obj.lfs"), b"DIRTY_WT_SMUDGE_LINE\r\n").unwrap();
-
-    assert!(repo.zgit(&["--rebuild-index"]).status.success());
+    repo.write("obj.lfs", b"DIRTY_WT_SMUDGE_LINE\r\n");
+    repo.zgit_ok(&["--rebuild-index"]);
 
     let queries: &[&[&str]] = &[
         &["status", "--porcelain"],
@@ -579,27 +401,14 @@ fn crlf_gitattributes_filters_and_encoding_parity() {
         &["log", "--oneline", "-S", "mixed_lfs_pointer_888"],
         &["log", "--oneline", "-S", "MIXED_Lfs_Pointer_888"],
         &["log", "--oneline", "-S", "LOWER_ONLY_SECRET_TOK"],
-        &[
-            "log",
-            "--oneline",
-            "--no-textconv",
-            "-S",
-            "LOWER_ONLY_SECRET_TOK",
-        ],
+        &["log", "--oneline", "--no-textconv", "-S", "LOWER_ONLY_SECRET_TOK"],
         &["log", "-p", "-S", "gamma_added_three"],
         &["diff", "-S", "gamma_added_three", "v1", "v3"],
         &["diff", "-S", "LOWER_ONLY_SECRET_TOK", "v1", "v3"],
         &["grep", "alpha_crlf_one", "v1", "v2", "v3"],
         &["grep", "utf16_clean_needle_777", "v1", "v2", "v3"],
         &["grep", "mixed_lfs_pointer_888", "v1", "v2", "v3"],
-        &[
-            "grep",
-            "--textconv",
-            "LOWER_ONLY_SECRET_TOK",
-            "v1",
-            "v2",
-            "v3",
-        ],
+        &["grep", "--textconv", "LOWER_ONLY_SECRET_TOK", "v1", "v2", "v3"],
         &["blame", "HEAD", "--", "raw_crlf.txt"],
         &["blame", "HEAD", "--", "ver.id"],
         &["blame", "HEAD", "--", "clean.u16"],
@@ -609,9 +418,9 @@ fn crlf_gitattributes_filters_and_encoding_parity() {
 
     for prefix in [
         &[][..],
-        &["-c", "core.autocrlf=true"][..],
-        &["-c", "core.autocrlf=input"][..],
-        &["-c", "core.eol=crlf"][..],
+        &["-c", "core.autocrlf=true"],
+        &["-c", "core.autocrlf=input"],
+        &["-c", "core.eol=crlf"],
     ] {
         for q in queries {
             let mut full = Vec::with_capacity(prefix.len() + q.len());
@@ -622,74 +431,47 @@ fn crlf_gitattributes_filters_and_encoding_parity() {
     }
 }
 
-#[test]
-fn cross_platform_poteto_worktrees_live_index_replace_and_plumbing() {
-    let repo = XplatRepo::new("poteto-xplat");
-    for i in 0..75u32 {
-        let p = repo.root.join("src").join(format!("m_{}.rs", i % 6));
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(
-            &p,
-            format!(
-                "pub fn xplat_fn_{i}() {{ let _ = \"xplat_shared_tok_{}\"; }}\n",
-                i % 10
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        assert!(repo.git(&["add", "-A"]).status.success());
-        assert!(
-            repo.git(&["commit", "-q", "-m", &format!("c{i}")])
-                .status
-                .success()
-        );
-    }
-
-    // Build initial index, then hold an active `memmap2::Mmap` open on `.zgidx` while forcing
-    // `--rebuild-index` + new commits — proving Windows live-mapped `.retire.` replacement works!
-    assert!(repo.zgit(&["--rebuild-index"]).status.success());
-    let zgidx_file = {
-        let mut found = None;
-        let mut stack = vec![repo.cache.clone()];
-        while let Some(d) = stack.pop() {
-            if let Ok(rd) = fs::read_dir(d) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().is_some_and(|x| x == "zgidx") {
-                        found = Some(p);
-                        break;
-                    }
+fn find_zgidx(dir: &Path) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "zgidx") {
+                    return Some(p);
                 }
             }
         }
-        found.expect("zgidx built")
-    };
+    }
+    None
+}
+
+#[test]
+fn cross_platform_worktrees_live_index_replace_and_plumbing() {
+    let repo = XplatRepo::new("worktrees-xplat");
+    for i in 0..75u32 {
+        repo.write(
+            &format!("src/m_{}.rs", i % 6),
+            format!("pub fn xplat_fn_{i}() {{ let _ = \"xplat_shared_tok_{}\"; }}\n", i % 10)
+                .as_bytes(),
+        );
+        repo.commit_all(&format!("c{i}"));
+    }
+
+    // Hold an active `memmap2::Mmap` open on `.zgidx` while forcing `--rebuild-index` (Windows `.retire.` check).
+    repo.zgit_ok(&["--rebuild-index"]);
+    let zgidx_file = find_zgidx(&repo.cache).expect("zgidx built");
     let held_f = fs::File::open(&zgidx_file).unwrap();
     let _held_mmap = unsafe { memmap2::Mmap::map(&held_f) }.unwrap();
-    assert!(
-        repo.zgit(&["--rebuild-index"]).status.success(),
-        "rebuilding .zgidx while another agent holds an active Mmap must succeed on all OSes"
-    );
+    repo.zgit_ok(&["--rebuild-index"]);
     repo.assert_parity(&["log", "--oneline", "-S", "xplat_shared_tok_3"]);
     repo.assert_parity(&["log", "--oneline", "@", "-S", "xplat_shared_tok_7"]);
     repo.assert_parity(&["rev-list", "--count", "@"]);
 
-    // Linked worktree + relative `rev-parse --git-dir` / `--git-common-dir` from subdirectory
     let wt = repo.base.join("wt_agent");
-    assert!(
-        repo.git(&[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "agent/xplat",
-            wt.to_str().unwrap(),
-        ])
-        .status
-        .success()
-    );
+    repo.git_ok(&["worktree", "add", "-q", "-b", "agent/xplat", wt.to_str().unwrap()]);
     fs::write(wt.join("agent.rs"), b"pub fn xplat_wt_only_tok() {}\n").unwrap();
     assert!(
         Command::new(&repo.git_bin)
@@ -709,12 +491,7 @@ fn cross_platform_poteto_worktrees_live_index_replace_and_plumbing() {
     );
 
     for sub in [&repo.root, &repo.root.join("src"), &wt, &wt.join("src")] {
-        for flag in [
-            "--git-dir",
-            "--git-common-dir",
-            "--show-toplevel",
-            "--show-prefix",
-        ] {
+        for flag in ["--git-dir", "--git-common-dir", "--show-toplevel", "--show-prefix"] {
             let g = Command::new(&repo.git_bin)
                 .args(["rev-parse", flag])
                 .current_dir(sub)
@@ -730,28 +507,24 @@ fn cross_platform_poteto_worktrees_live_index_replace_and_plumbing() {
                 .output()
                 .unwrap();
             assert_eq!(g.status.code(), z.status.code());
-            assert_eq!(
-                g.stdout,
-                z.stdout,
-                "mismatch in {} for {flag}",
-                sub.display()
-            );
+            assert_eq!(g.stdout, z.stdout, "mismatch in {} for {flag}", sub.display());
         }
     }
 
-    // Dangling ref -> `show-ref --verify` must fail closed (exit 128)
     let bad_ref = repo.root.join(".git/refs/heads/missing-obj");
     fs::write(&bad_ref, b"1111111111111111111111111111111111111111\n").unwrap();
     repo.assert_parity(&["show-ref", "--verify", "refs/heads/missing-obj"]);
     let _ = fs::remove_file(&bad_ref);
 
-    // `-C ""` and `-C <file>` + v0.1.3 symmetric-diff / diff-names / implicit-HEAD blame + ABBA `--bench --json`
-    repo.assert_parity(&["-C", "", "rev-parse", "HEAD"]);
-    repo.assert_parity(&["-C", "src/m_0.rs", "rev-parse", "HEAD"]);
-    repo.assert_parity(&["rev-list", "--left-right", "--count", "HEAD~2...HEAD"]);
-    repo.assert_parity(&["diff", "--name-status", "HEAD~2..HEAD"]);
-    repo.assert_parity(&["blame", "-L", "1,1", "src/m_0.rs"]);
-    let bench = repo.zgit(&["--bench", "--json", "--min-speedup", "0.01"]);
-    assert!(bench.status.success());
+    for q in [
+        &["-C", "", "rev-parse", "HEAD"][..],
+        &["-C", "src/m_0.rs", "rev-parse", "HEAD"],
+        &["rev-list", "--left-right", "--count", "HEAD~2...HEAD"],
+        &["diff", "--name-status", "HEAD~2..HEAD"],
+        &["blame", "-L", "1,1", "src/m_0.rs"],
+    ] {
+        repo.assert_parity(q);
+    }
+    let bench = repo.zgit_ok(&["--bench", "--json", "--min-speedup", "0.01"]);
     assert!(String::from_utf8_lossy(&bench.stdout).contains("\"protocol\":\"ABBAx3\""));
 }

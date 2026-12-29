@@ -2,8 +2,9 @@
 
 use std::{
     env, fs,
-    path::PathBuf,
-    process::{Command, Stdio},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -15,17 +16,9 @@ pub(crate) fn zgit_bin() -> PathBuf {
 
 pub(crate) fn stock_git() -> PathBuf {
     #[cfg(target_os = "macos")]
-    let cands = [
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-        "/usr/bin/git",
-    ];
+    let cands = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"];
     #[cfg(not(target_os = "macos"))]
-    let cands = [
-        "/usr/bin/git",
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-    ];
+    let cands = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"];
     for cand in cands {
         let p = PathBuf::from(cand);
         if p.is_file() {
@@ -75,6 +68,149 @@ pub(crate) fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+pub(crate) fn find_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == ext) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn count_ext(dir: &Path, ext: &str) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == ext) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+pub(crate) fn git_in(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(stock_git());
+    c.args(args)
+        .current_dir(cwd)
+        .env("GIT_PAGER", "cat")
+        .env("LC_ALL", utf8_locale())
+        .stdin(Stdio::null());
+    for &(k, v) in extra_env {
+        c.env(k, v);
+    }
+    c.output().expect("spawn stock git")
+}
+
+pub(crate) fn git_in_ok(cwd: &Path, args: &[&str]) {
+    let out = git_in(cwd, args, &[]);
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        cwd.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+pub(crate) fn zgit_in(
+    cwd: &Path,
+    cache: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Output {
+    let git_bin = stock_git();
+    let mut c = Command::new(zgit_bin());
+    c.args(args)
+        .current_dir(cwd)
+        .env("ZGIT_GIT_BIN", &git_bin)
+        .env("ZGIT_CACHE_DIR", cache)
+        .env_remove("ZGIT_DEPTH")
+        .env("GIT_PAGER", "cat")
+        .env("LC_ALL", utf8_locale())
+        .stdin(Stdio::null());
+    for &(k, v) in extra_env {
+        c.env(k, v);
+    }
+    c.output().expect("spawn zgit")
+}
+
+pub(crate) fn init_git_repo(dir: &Path, seed_file: Option<(&str, &[u8])>) {
+    fs::create_dir_all(dir).unwrap();
+    git_in_ok(dir, &["init", "-q"]);
+    git_in_ok(dir, &["config", "user.name", "ZenGit Test"]);
+    git_in_ok(dir, &["config", "user.email", "test@zengit.dev"]);
+    git_in_ok(dir, &["config", "commit.gpgsign", "false"]);
+    if let Some((rel, content)) = seed_file {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+        git_in_ok(dir, &["add", "."]);
+        git_in_ok(dir, &["commit", "-qm", "init"]);
+    }
+}
+
+pub(crate) fn assert_dir_parity(
+    cwd: &Path,
+    cache: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) {
+    let g = git_in(cwd, args, extra_env);
+    let z = zgit_in(cwd, cache, args, extra_env);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            g.status.signal(),
+            z.status.signal(),
+            "signal mismatch in {} for {args:?}",
+            cwd.display()
+        );
+    }
+    assert_eq!(
+        g.status.code(),
+        z.status.code(),
+        "exit code mismatch in {} for {args:?} (env={extra_env:?})\ngit stderr: {}\nzgit stderr: {}",
+        cwd.display(),
+        String::from_utf8_lossy(&g.stderr),
+        String::from_utf8_lossy(&z.stderr),
+    );
+    assert_eq!(
+        g.stdout,
+        z.stdout,
+        "stdout mismatch in {} for {args:?} (env={extra_env:?})\ngit ({} B):\n{}\nzgit ({} B):\n{}",
+        cwd.display(),
+        g.stdout.len(),
+        String::from_utf8_lossy(&g.stdout),
+        z.stdout.len(),
+        String::from_utf8_lossy(&z.stdout),
+    );
+    assert_eq!(
+        g.stderr,
+        z.stderr,
+        "stderr mismatch in {} for {args:?} (env={extra_env:?})\ngit stderr: {}\nzgit stderr: {}",
+        cwd.display(),
+        String::from_utf8_lossy(&g.stderr),
+        String::from_utf8_lossy(&z.stderr),
+    );
+}
+
 pub(crate) struct TempRepo {
     pub(crate) root: PathBuf,
     pub(crate) cache: PathBuf,
@@ -97,67 +233,92 @@ impl TempRepo {
         s
     }
 
-    pub(crate) fn git(&self, args: &[&str]) -> std::process::Output {
-        let git_bin = stock_git();
-        Command::new(&git_bin)
-            .args(args)
-            .current_dir(&self.root)
-            .env("GIT_PAGER", "cat")
-            .env("LC_ALL", utf8_locale())
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn stock git")
+    pub(crate) fn git(&self, args: &[&str]) -> Output {
+        git_in(&self.root, args, &[])
     }
 
-    pub(crate) fn zgit(&self, args: &[&str]) -> std::process::Output {
-        let git_bin = stock_git();
-        Command::new(zgit_bin())
-            .args(args)
-            .current_dir(&self.root)
-            .env("ZGIT_GIT_BIN", &git_bin)
-            .env("ZGIT_CACHE_DIR", &self.cache)
-            .env_remove("ZGIT_DEPTH")
-            .env("GIT_PAGER", "cat")
-            .env("LC_ALL", utf8_locale())
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn zgit")
+    pub(crate) fn git_ok(&self, args: &[&str]) {
+        git_in_ok(&self.root, args);
+    }
+
+    pub(crate) fn git_stdout(&self, args: &[&str]) -> String {
+        String::from_utf8(self.git(args).stdout).unwrap().trim().to_string()
+    }
+
+    pub(crate) fn zgit(&self, args: &[&str]) -> Output {
+        zgit_in(&self.root, &self.cache, args, &[])
+    }
+
+    pub(crate) fn zgit_ok(&self, args: &[&str]) -> Output {
+        let out = self.zgit(args);
+        assert!(
+            out.status.success(),
+            "zgit {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    pub(crate) fn zgit_stdout(&self, args: &[&str]) -> String {
+        String::from_utf8_lossy(&self.zgit(args).stdout).into_owned()
+    }
+
+    pub(crate) fn rebuild(&self) {
+        self.zgit_ok(&["--rebuild-index"]);
     }
 
     pub(crate) fn assert_parity(&self, args: &[&str]) {
-        let g = self.git(args);
-        let z = self.zgit(args);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(
-                g.status.signal(),
-                z.status.signal(),
-                "signal mismatch for args {args:?}"
-            );
+        assert_dir_parity(&self.root, &self.cache, args, &[]);
+    }
+
+    pub(crate) fn par(&self, args: &[&str]) {
+        self.assert_parity(args);
+    }
+
+    pub(crate) fn par_all(&self, queries: &[&[&str]]) {
+        for q in queries {
+            self.assert_parity(q);
         }
-        assert_eq!(
-            g.status.code(),
-            z.status.code(),
-            "exit code mismatch for args {args:?}\ngit stderr: {}\nzgit stderr: {}",
-            String::from_utf8_lossy(&g.stderr),
-            String::from_utf8_lossy(&z.stderr),
+    }
+
+    pub(crate) fn assert_env_parity(&self, args: &[&str], extra_env: &[(&str, &str)]) {
+        assert_dir_parity(&self.root, &self.cache, args, extra_env);
+    }
+
+    pub(crate) fn assert_route(&self, args: &[&str], expected: &str) {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        if args.first() != Some(&"--verify") {
+            full.push("--verify");
+        }
+        full.extend_from_slice(args);
+        let out = self.zgit(&full);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            s.contains(expected),
+            "expected route {expected:?} for {full:?}, status={:?}, stdout:\n{s}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(
-            g.stdout,
-            z.stdout,
-            "stdout mismatch for args {args:?}\ngit ({} B):\n{}\nzgit ({} B):\n{}",
-            g.stdout.len(),
-            String::from_utf8_lossy(&g.stdout),
-            z.stdout.len(),
-            String::from_utf8_lossy(&z.stdout),
+    }
+
+    pub(crate) fn assert_route_file(&self, args: &[&str], expected: &str) {
+        let rf = self.root.parent().unwrap().join("_last_route.txt");
+        let _ = fs::remove_file(&rf);
+        let out = zgit_in(
+            &self.root,
+            &self.cache,
+            args,
+            &[("ZGIT_REPORT_ROUTE_FILE", rf.to_str().unwrap())],
         );
-        assert_eq!(
-            g.stderr,
-            z.stderr,
-            "stderr mismatch for args {args:?}\ngit stderr: {}\nzgit stderr: {}",
-            String::from_utf8_lossy(&g.stderr),
-            String::from_utf8_lossy(&z.stderr),
+        assert!(
+            out.status.success(),
+            "route query {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let route = fs::read_to_string(&rf).unwrap_or_default();
+        assert!(
+            route.contains(expected),
+            "expected reported route {expected:?} for {args:?}, got {route:?}"
         );
     }
 
@@ -170,8 +331,50 @@ impl TempRepo {
     }
 
     pub(crate) fn commit_all(&self, msg: &str) {
-        assert!(self.git(&["add", "-A"]).status.success());
-        assert!(self.git(&["commit", "-q", "-m", msg]).status.success());
+        self.git_ok(&["add", "-A"]);
+        self.git_ok(&["commit", "-q", "-m", msg]);
+    }
+
+    pub(crate) fn commit_dated(
+        &self,
+        msg: &str,
+        date: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) {
+        let mut args = vec!["commit", "-q", "-m", msg];
+        args.extend_from_slice(extra_args);
+        let mut env = vec![("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)];
+        env.extend_from_slice(extra_env);
+        let out = git_in(&self.root, &args, &env);
+        assert!(
+            out.status.success(),
+            "commit_dated({msg}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    pub(crate) fn fast_import(&self, stream: &[u8]) {
+        let mut ch = Command::new(stock_git())
+            .args(["fast-import", "--force", "--quiet"])
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn fast-import");
+        ch.stdin.take().unwrap().write_all(stream).unwrap();
+        assert!(ch.wait().unwrap().success(), "fast-import failed");
+    }
+
+    pub(crate) fn hash_object(&self, obj_type: &str, data: &[u8], literally: bool) -> String {
+        let mut c = Command::new(stock_git());
+        c.args(["hash-object", "-t", obj_type, "-w", "--stdin"]);
+        if literally {
+            c.arg("--literally");
+        }
+        let mut ch =
+            c.current_dir(&self.root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        ch.stdin.take().unwrap().write_all(data).unwrap();
+        String::from_utf8(ch.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
     }
 }
 
