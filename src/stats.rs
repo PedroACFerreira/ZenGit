@@ -18,7 +18,7 @@ use std::{
 use memmap2::MmapRaw;
 
 use crate::{
-    auth::{cache_secret_for_file, siphash24_keyed},
+    auth::{cache_secret_for_file, mix64, siphash24_keyed},
     sys::{
         atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u32,
         le_u64, open_private_ro, open_private_temp,
@@ -34,6 +34,15 @@ const CURSOR_OFF: usize = 576;
 const RING_OFF: usize = 640;
 const RING_SLOTS: usize = 128;
 const SLOT_BYTES: usize = 192;
+/// Per-process counter shards in the zeroed tail of every v1 file. Totals are `COUNTERS_OFF` plus all shards.
+const SHARDS_OFF: usize = 25_600;
+const NUM_SHARDS: usize = 14;
+const SHARD_STRIDE: usize = 512;
+const _: () = assert!(
+    RING_OFF + RING_SLOTS * SLOT_BYTES <= SHARDS_OFF
+        && SHARD_STRIDE == NUM_COUNTERS * 8
+        && SHARDS_OFF + NUM_SHARDS * SHARD_STRIDE == STATS_FILE_LEN
+);
 
 pub const CNT_TOTAL: usize = 0;
 pub const CNT_DIRECT_EXEC: usize = 1;
@@ -100,6 +109,8 @@ pub enum StatsAction {
 
 struct SharedStats {
     mmap: MmapRaw,
+    /// Byte offset of this process's counter shard.
+    shard_off: usize,
 }
 
 static ACTIVE_STATS: OnceLock<Option<SharedStats>> = OnceLock::new();
@@ -160,7 +171,10 @@ fn open_active_stats() -> Option<SharedStats> {
     let ptr = mmap.as_mut_ptr();
     let w0 = unsafe { &*(ptr as *const AtomicU64) }.load(Ordering::Relaxed).to_le_bytes();
     let w1 = unsafe { &*(ptr.add(8) as *const AtomicU64) }.load(Ordering::Relaxed).to_le_bytes();
-    (&w0 == STATS_MAGIC && le_u32(&w1, 0) == STATS_VERSION).then_some(SharedStats { mmap })
+    let shard = (mix64(u64::from(std::process::id())) % NUM_SHARDS as u64) as usize;
+    let shard_off = SHARDS_OFF + shard * SHARD_STRIDE;
+    (&w0 == STATS_MAGIC && le_u32(&w1, 0) == STATS_VERSION)
+        .then_some(SharedStats { mmap, shard_off })
 }
 
 #[inline]
@@ -172,7 +186,7 @@ impl SharedStats {
     #[inline]
     fn add(&self, idx: usize, val: u64) {
         assert!(idx < NUM_COUNTERS);
-        let p = unsafe { self.mmap.as_mut_ptr().add(COUNTERS_OFF + idx * 8) as *const AtomicU64 };
+        let p = unsafe { self.mmap.as_mut_ptr().add(self.shard_off + idx * 8) as *const AtomicU64 };
         unsafe { &*p }.fetch_add(val, Ordering::Relaxed);
     }
 
@@ -642,8 +656,13 @@ fn show_stats(path: &Path, json: bool) -> i32 {
         }
     };
     let age_s = now_epoch_secs().saturating_sub(backing.load_u64(16, Ordering::Relaxed));
-    let c: [u64; NUM_COUNTERS] =
-        std::array::from_fn(|i| backing.load_u64(COUNTERS_OFF + i * 8, Ordering::Relaxed));
+    let c: [u64; NUM_COUNTERS] = std::array::from_fn(|i| {
+        (0..NUM_SHARDS)
+            .map(|shard| SHARDS_OFF + shard * SHARD_STRIDE)
+            .chain([COUNTERS_OFF])
+            .map(|base| backing.load_u64(base + i * 8, Ordering::Relaxed))
+            .fold(0, u64::wrapping_add)
+    });
 
     let mut events = Vec::new();
     for slot in 0..RING_SLOTS {

@@ -123,7 +123,13 @@ pub(super) fn validate_pack_idx(idx: &[u8]) -> Option<(u8, u32)> {
     }
 }
 
-pub(super) fn open_validated_pack_mmap(pack_path: &Path, idx: Option<&[u8]>) -> Option<Mmap> {
+/// Magic, version, and `.idx`/`.pack` trailer agreement are always checked (`O(1)`); the whole
+/// `<= 8 MiB` pack body is re-hashed only for callers that asked for a verified ODB.
+pub(super) fn open_validated_pack_mmap(
+    pack_path: &Path,
+    idx: Option<&[u8]>,
+    verify_pack_sha1: bool,
+) -> Option<Mmap> {
     let mm = unsafe { Mmap::map(&File::open(pack_path).ok()?) }.ok()?;
     if mm.len() < 32 || &mm[0..4] != b"PACK" || be_u32(&mm, 4) != 2 {
         return None;
@@ -144,7 +150,9 @@ pub(super) fn open_validated_pack_mmap(pack_path: &Path, idx: Option<&[u8]>) -> 
         }
     };
     if !idx_matches
-        || (mm.len() <= 8 * 1024 * 1024 && sha1_digest(&mm[..mm.len() - 20]) != pack_trailer)
+        || (verify_pack_sha1
+            && mm.len() <= 8 * 1024 * 1024
+            && sha1_digest(&mm[..mm.len() - 20]) != pack_trailer)
     {
         return None;
     }
@@ -708,7 +716,7 @@ impl MultiPackIdx {
                 pack_map.push(Some(existing));
             } else if pack_path.is_file() {
                 let id = packs.len();
-                packs.push(PackEntry::new_midx(pack_path));
+                packs.push(PackEntry::new_midx(pack_path, verify_sha1));
                 covered.push(true);
                 pack_map.push(Some(id));
             } else {
@@ -746,4 +754,108 @@ impl MultiPackIdx {
         let p = loff_s.checked_add(((raw_off & 0x7fff_ffff) as usize).checked_mul(8)?)?;
         (p.checked_add(8)? <= loff_e).then(|| Some((pack_id, be_u64_at(&self.mmap, p)?)))?
     }
+}
+
+/// Hardware SHA-1 block rounds (x86 SHA-NI, ARMv8 SHA2); `false` when this CPU has neither.
+pub(super) fn sha1_compress_hw(h: &mut [u32; 5], blocks: &[[u8; 64]]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("ssse3")
+    {
+        // SAFETY: every target feature `sha1_compress_shani` enables was just detected.
+        unsafe { sha1_compress_shani(h, blocks) };
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: the `sha2` target feature was just detected.
+        unsafe { sha1_compress_armv8(h, blocks) };
+        return true;
+    }
+    let _ = (h, blocks);
+    false
+}
+
+/// Intel SHA-NI rounds: `abcd` holds `a..d` in lanes `3..0`, `e` sits in lane `3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse4.1,ssse3")]
+fn sha1_compress_shani(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    use std::arch::x86_64::*;
+    let swap = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let [a, b, c, d, e] = h.map(|v| v as i32);
+    let (mut abcd, mut e0) = (_mm_set_epi32(a, b, c, d), _mm_set_epi32(e, 0, 0, 0));
+    for blk in blocks {
+        let (abcd_in, mut prev) = (abcd, abcd);
+        // SAFETY: the four unaligned 16-byte loads cover exactly the 64-byte block.
+        let mut m = [0, 16, 32, 48].map(|o| unsafe {
+            _mm_shuffle_epi8(_mm_loadu_si128(blk.as_ptr().add(o).cast()), swap)
+        });
+        // 20 groups of 4 rounds; `m` is the rolling 16-word message schedule.
+        for i in 0..20 {
+            let w = m[i % 4];
+            let ew = if i == 0 { _mm_add_epi32(e0, w) } else { _mm_sha1nexte_epu32(prev, w) };
+            if (3..19).contains(&i) {
+                m[(i + 1) % 4] = _mm_sha1msg2_epu32(m[(i + 1) % 4], w);
+            }
+            prev = abcd;
+            abcd = match i / 5 {
+                0 => _mm_sha1rnds4_epu32::<0>(abcd, ew),
+                1 => _mm_sha1rnds4_epu32::<1>(abcd, ew),
+                2 => _mm_sha1rnds4_epu32::<2>(abcd, ew),
+                _ => _mm_sha1rnds4_epu32::<3>(abcd, ew),
+            };
+            if (1..17).contains(&i) {
+                m[(i + 3) % 4] = _mm_sha1msg1_epu32(m[(i + 3) % 4], w);
+            }
+            if (2..18).contains(&i) {
+                m[(i + 2) % 4] = _mm_xor_si128(m[(i + 2) % 4], w);
+            }
+        }
+        e0 = _mm_sha1nexte_epu32(prev, e0);
+        abcd = _mm_add_epi32(abcd, abcd_in);
+    }
+    *h = [
+        _mm_extract_epi32::<3>(abcd),
+        _mm_extract_epi32::<2>(abcd),
+        _mm_extract_epi32::<1>(abcd),
+        _mm_extract_epi32::<0>(abcd),
+        _mm_extract_epi32::<3>(e0),
+    ]
+    .map(|v| v as u32);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+fn sha1_compress_armv8(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    use std::arch::aarch64::*;
+    // SAFETY: `h` holds at least the 4 words loaded and stored here.
+    let mut abcd = unsafe { vld1q_u32(h.as_ptr()) };
+    let mut e = h[4];
+    for blk in blocks {
+        let (abcd_in, e_in) = (abcd, e);
+        // SAFETY: the four unaligned 16-byte loads cover exactly the 64-byte block.
+        let mut m = [0, 16, 32, 48]
+            .map(|o| unsafe { vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk.as_ptr().add(o)))) });
+        for i in 0..20 {
+            if i >= 4 {
+                let part = vsha1su0q_u32(m[i % 4], m[(i + 1) % 4], m[(i + 2) % 4]);
+                m[i % 4] = vsha1su1q_u32(part, m[(i + 3) % 4]);
+            }
+            let k = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6][i / 5];
+            let wk = vaddq_u32(m[i % 4], vdupq_n_u32(k));
+            let next_e = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+            abcd = match i / 5 {
+                0 => vsha1cq_u32(abcd, e, wk),
+                2 => vsha1mq_u32(abcd, e, wk),
+                _ => vsha1pq_u32(abcd, e, wk),
+            };
+            e = next_e;
+        }
+        abcd = vaddq_u32(abcd, abcd_in);
+        e = e.wrapping_add(e_in);
+    }
+    // SAFETY: as above.
+    unsafe { vst1q_u32(h.as_mut_ptr(), abcd) };
+    h[4] = e;
 }

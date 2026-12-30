@@ -69,14 +69,15 @@ zgit log --oneline -S LegacyTypeParameterLookup
 zgit --verify log --oneline -S LegacyTypeParameterLookup
 zgit -C /path/to/repo --bench
 
-# Inspect cache health, batch-warm a workspace, view local stats, or wire coding agents
+# Inspect cache health, batch-warm a workspace, view local stats, update, or wire coding agents
 zgit --doctor
 zgit --cache --warm ~/projects
 zgit --stats
+zgit --update
 zgit --audit-agents --fix
 ```
 
-Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --uninstall` (or `install.ps1 -Uninstall` on Windows) removes the `git` shim, restores any `.bak-pre-zgit` backup, and deletes `zgit`. Set `ZGIT_BYPASS=1` on any command to bypass `zgit` for a single run.
+Standalone installs check GitHub Releases in the background at most once every 24 hours and verify `SHA256SUMS` before replacing the binary (opt out anytime via `zgit --auto-update off` or `ZGIT_NO_AUTO_UPDATE=1`; package-manager installs such as Homebrew and Cargo skip background self-update automatically). Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/main/scripts/install.sh | bash -s -- --uninstall` (or `install.ps1 -Uninstall` on Windows) removes the `git` shim, restores any `.bak-pre-zgit` backup, and deletes `zgit`. Set `ZGIT_BYPASS=1` on any command to bypass `zgit` for a single run.
 
 ## Benchmarks
 

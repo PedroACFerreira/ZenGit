@@ -33,6 +33,9 @@ Compile with -C target-cpu=native when building from a source checkout.
 .PARAMETER NoPath
 Do not add the install folder to the user PATH.
 
+.PARAMETER NoAutoUpdate
+Disable automatic 24-hour background GitHub Release updates (enabled by default).
+
 .PARAMETER Uninstall
 Remove ZenGit and restore any git.exe it replaced.
 
@@ -50,6 +53,7 @@ param(
     [string]$Version = '',
     [switch]$Native,
     [switch]$NoPath,
+    [switch]$NoAutoUpdate,
     [switch]$Uninstall,
     [switch]$DryRun
 )
@@ -431,6 +435,9 @@ param(
         elseif ($Entry.addedPath) { Write-Host "  -> leaving $Prefix on your user PATH, as it has other files" }
         $State.Remove($Prefix)
         Save-State
+        if (-not $DryRun -and $env:APPDATA -and $State.Count -eq 0) {
+            Remove-Item -LiteralPath (Join-Path $env:APPDATA 'zgit\autoupdate') -Force -ErrorAction SilentlyContinue
+        }
         Write-Host 'Done.'
         return
     }
@@ -465,6 +472,14 @@ param(
             Install-Binary $exe 'git'
         } else {
             Restore-Original 'git'
+        }
+        if (-not $DryRun -and $NoAutoUpdate) {
+            try {
+                & (Join-Path $Prefix 'zgit.exe') --auto-update off *> $null
+                if ($LASTEXITCODE -ne 0) { throw 'non-zero exit' }
+            } catch {
+                Write-Warning 'Could not save auto-update preference'
+            }
         }
         if (-not $NoPath) {
             if (Edit-UserPath $true) { $Entry.addedPath = $true }

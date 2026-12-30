@@ -15,7 +15,7 @@ use crate::{
         reset_sigpipe_default, run_empty_tree_diff_singleflight, run_git_supervised_with_fallback,
         scrub_internal_zgit_env,
     },
-    index::PathSet,
+    index::{self, PathSet},
     needle::{NeedlePlan, compile_snapshot_grep_pattern, disjunct_needle_plans},
     odb::hex_oid,
     stats,
@@ -90,27 +90,36 @@ pub(super) fn try_accel_blame(bin: &Path, raw: &[OsString], sp: &ReadonlySplit<'
     let ps = PathSet::compile_raw(&sp.global_args, std::slice::from_ref(file_arg), &repo)?;
     let exact = ps.exact_repo_paths().filter(|e| e.len() == 1 && !e[0].1)?;
     let mapped = open_index_or_autowarm(bin, &repo)?;
-    let start_cid = match rev_rel_idx {
-        Some(ri) => {
-            let cid = mapped.resolve_rev_cid(
-                &repo,
-                std::str::from_utf8(sp.rest[ri].as_encoded_bytes()).ok()?,
-            )?;
-            verify_start_regular_file(&repo, &mapped, cid, &exact[0].0).then_some(cid)?
-        }
-        None => {
-            let cid = mapped.lookup_oid(&repo.head_oid?)?;
-            let ref_check =
-                (!saw_dd).then(|| std::str::from_utf8(file_arg.as_encoded_bytes()).ok()).flatten();
-            if !saw_dd && ref_check.is_none() {
-                return None;
+    let Some(jumped_hex) = (|| -> Option<OsString> {
+        let start_cid = match rev_rel_idx {
+            Some(ri) => {
+                let cid = mapped.resolve_rev_cid(
+                    &repo,
+                    std::str::from_utf8(sp.rest[ri].as_encoded_bytes()).ok()?,
+                )?;
+                verify_start_regular_file(&repo, &mapped, cid, &exact[0].0).then_some(cid)?
             }
-            verify_clean_wt_file(&repo, &mapped, cid, &exact[0].0, ref_check).then_some(cid)?
+            None => {
+                let cid = mapped.lookup_oid(&repo.head_oid?)?;
+                let ref_check = (!saw_dd)
+                    .then(|| std::str::from_utf8(file_arg.as_encoded_bytes()).ok())
+                    .flatten();
+                if !saw_dd && ref_check.is_none() {
+                    return None;
+                }
+                verify_clean_wt_file(&repo, &mapped, cid, &exact[0].0, ref_check).then_some(cid)?
+            }
+        };
+        let jumped_cid =
+            mapped.jump_untouched_p0_chain(start_cid, None, &ps).filter(|&jc| jc != start_cid)?;
+        let jumped_oid = mapped.checked_oid_at(jumped_cid)?;
+        (!mapped.has_corrupt_block()).then(|| OsString::from(hex_oid(&jumped_oid).as_str()))
+    })() else {
+        if mapped.has_corrupt_block() {
+            index::maybe_spawn_background_autowarm(bin, &repo);
         }
+        return None;
     };
-    let jumped_cid =
-        mapped.jump_untouched_p0_chain(start_cid, None, &ps).filter(|&jc| jc != start_cid)?;
-    let jumped_hex = OsString::from(hex_oid(&mapped.oid_at(jumped_cid)).as_str());
     let rewritten = match rev_rel_idx {
         Some(ri) => {
             let mut rw = raw.to_vec();
@@ -258,44 +267,60 @@ pub(super) fn try_accel_log_line_range(
         }
         Some(ri) => Some(std::str::from_utf8(sp.rest[ri].as_encoded_bytes()).ok()?),
     };
-    let (stop_cid, start_cid, base_prefix) = resolve_fp_jump_revs(&mapped, &repo, rev_str)?;
-    let (jumped_cid, hit_stop_anc) =
-        mapped.jump_untouched_p0_chain_with_stop(start_cid, stop_cid, &ps)?;
-    if hit_stop_anc {
-        (!std::io::stdout().is_terminal()).then_some(())?;
-        let start_hex = hex_oid(&mapped.oid_at(start_cid));
-        let mut val_cmd = Command::new(bin);
-        scrub_internal_zgit_env(&mut val_cmd);
-        val_cmd.env("GIT_TERMINAL_PROMPT", "0").args(&sp.global_args).arg("log");
-        for (idx, a) in sp.rest.iter().enumerate() {
-            if Some(idx) != rev_rel_idx && a.as_encoded_bytes() != b"--" {
-                val_cmd.arg(a);
+    let out = (|| -> Option<i32> {
+        let (stop_cid, start_cid, base_prefix) = resolve_fp_jump_revs(&mapped, &repo, rev_str)?;
+        let (jumped_cid, hit_stop_anc) =
+            mapped.jump_untouched_p0_chain_with_stop(start_cid, stop_cid, &ps)?;
+        if hit_stop_anc {
+            (!std::io::stdout().is_terminal()).then_some(())?;
+            let start_oid = mapped.checked_oid_at(start_cid)?;
+            if mapped.has_corrupt_block() {
+                return None;
+            }
+            let start_hex = hex_oid(&start_oid);
+            let mut val_cmd = Command::new(bin);
+            scrub_internal_zgit_env(&mut val_cmd);
+            val_cmd.env("GIT_TERMINAL_PROMPT", "0").args(&sp.global_args).arg("log");
+            for (idx, a) in sp.rest.iter().enumerate() {
+                if Some(idx) != rev_rel_idx && a.as_encoded_bytes() != b"--" {
+                    val_cmd.arg(a);
+                }
+            }
+            val_cmd.args(["--max-count=0", start_hex.as_str()]);
+            return run_zero_hit_val(val_cmd, 0, false);
+        }
+        if jumped_cid == start_cid
+            || !verify_start_regular_file(&repo, &mapped, start_cid, &exact[0].0)
+        {
+            return None;
+        }
+        let j_oid = mapped.checked_oid_at(jumped_cid)?;
+        if mapped.has_corrupt_block() {
+            return None;
+        }
+        let j_hex = hex_oid(&j_oid);
+        let new_rev = base_prefix.map_or_else(
+            || OsString::from(j_hex.as_str()),
+            |l| OsString::from(format!("{l}..{j_hex}")),
+        );
+        let mut rewritten = raw.to_vec();
+        match rev_rel_idx {
+            Some(ri) => rewritten[sp.sub_idx + 1 + ri] = new_rev,
+            None => {
+                match rewritten[sp.sub_idx + 1..].iter().position(|a| a.as_encoded_bytes() == b"--")
+                {
+                    Some(p) => rewritten.insert(sp.sub_idx + 1 + p, new_rev),
+                    None => rewritten.push(new_rev),
+                }
             }
         }
-        val_cmd.args(["--max-count=0", start_hex.as_str()]);
-        return run_zero_hit_val(val_cmd, 0, false);
+        let _ = finish_accel_code(stats::ROUTE_ACCEL_LOG, 0);
+        Some(run_git_supervised_with_fallback(bin, &rewritten, None, Some(raw)))
+    })();
+    if out.is_none() && mapped.has_corrupt_block() {
+        index::maybe_spawn_background_autowarm(bin, &repo);
     }
-    if jumped_cid == start_cid || !verify_start_regular_file(&repo, &mapped, start_cid, &exact[0].0)
-    {
-        return None;
-    }
-    let j_hex = hex_oid(&mapped.oid_at(jumped_cid));
-    let new_rev = base_prefix.map_or_else(
-        || OsString::from(j_hex.as_str()),
-        |l| OsString::from(format!("{l}..{j_hex}")),
-    );
-    let mut rewritten = raw.to_vec();
-    match rev_rel_idx {
-        Some(ri) => rewritten[sp.sub_idx + 1 + ri] = new_rev,
-        None => {
-            match rewritten[sp.sub_idx + 1..].iter().position(|a| a.as_encoded_bytes() == b"--") {
-                Some(p) => rewritten.insert(sp.sub_idx + 1 + p, new_rev),
-                None => rewritten.push(new_rev),
-            }
-        }
-    }
-    let _ = finish_accel_code(stats::ROUTE_ACCEL_LOG, 0);
-    Some(run_git_supervised_with_fallback(bin, &rewritten, None, Some(raw)))
+    out
 }
 
 pub(super) fn try_accel_git_grep(
@@ -402,53 +427,65 @@ pub(super) fn try_accel_git_grep(
         return None;
     }
 
-    let rev_cids: Vec<usize> = rev_rel_indices
-        .iter()
-        .map(|&ri| {
-            mapped
-                .resolve_rev_cid(&repo, std::str::from_utf8(opt_part[ri].as_encoded_bytes()).ok()?)
-        })
-        .collect::<Option<_>>()?;
-    let ps = if post_dd.is_empty() {
-        None
-    } else {
-        Some(PathSet::compile_raw(&sp.global_args, post_dd, &repo)?)
-    };
+    let Some(keep) = (|| -> Option<Vec<bool>> {
+        let rev_cids: Vec<usize> = rev_rel_indices
+            .iter()
+            .map(|&ri| {
+                mapped.resolve_rev_cid(
+                    &repo,
+                    std::str::from_utf8(opt_part[ri].as_encoded_bytes()).ok()?,
+                )
+            })
+            .collect::<Option<_>>()?;
+        let ps = if post_dd.is_empty() {
+            None
+        } else {
+            Some(PathSet::compile_raw(&sp.global_args, post_dd, &repo)?)
+        };
 
-    let keep = if all_match {
-        // Under `git grep --all-match`, evaluate each indexed pattern independently and intersect surviving revisions.
-        let indexed_plans: Vec<_> = explicit_pats
-            .iter()
-            .filter_map(|p| {
-                let (pl, inline_ic) = compile_snapshot_grep_pattern(p, eff_mode, base_icase);
-                matches!(pl, NeedlePlan::Indexed(_)).then_some((pl, base_icase || inline_ic))
-            })
-            .collect();
-        (!indexed_plans.is_empty()).then_some(())?;
-        let mut acc = vec![true; rev_cids.len()];
-        for (pl, pat_ic) in &indexed_plans {
-            for (a, &b) in acc.iter_mut().zip(
-                mapped.filter_revs_matching_snapshot(&rev_cids, pl, ps.as_ref(), *pat_ic)?.iter(),
-            ) {
-                *a &= b;
+        let keep = if all_match {
+            // Under `git grep --all-match`, evaluate each indexed pattern independently and intersect surviving revisions.
+            let indexed_plans: Vec<_> = explicit_pats
+                .iter()
+                .filter_map(|p| {
+                    let (pl, inline_ic) = compile_snapshot_grep_pattern(p, eff_mode, base_icase);
+                    matches!(pl, NeedlePlan::Indexed(_)).then_some((pl, base_icase || inline_ic))
+                })
+                .collect();
+            (!indexed_plans.is_empty()).then_some(())?;
+            let mut acc = vec![true; rev_cids.len()];
+            for (pl, pat_ic) in &indexed_plans {
+                for (a, &b) in acc.iter_mut().zip(
+                    mapped
+                        .filter_revs_matching_snapshot(&rev_cids, pl, ps.as_ref(), *pat_ic)?
+                        .iter(),
+                ) {
+                    *a &= b;
+                }
+                if !acc.iter().any(|&k| k) {
+                    break;
+                }
             }
-            if !acc.iter().any(|&k| k) {
-                break;
-            }
+            acc
+        } else {
+            let mut eff_icase = base_icase;
+            let needle = explicit_pats
+                .iter()
+                .map(|p| {
+                    let (pl, inline_ic) = compile_snapshot_grep_pattern(p, eff_mode, base_icase);
+                    eff_icase |= inline_ic;
+                    pl
+                })
+                .reduce(disjunct_needle_plans)?;
+            (!matches!(needle, NeedlePlan::Unindexed)).then_some(())?;
+            mapped.filter_revs_matching_snapshot(&rev_cids, &needle, ps.as_ref(), eff_icase)?
+        };
+        (!mapped.has_corrupt_block()).then_some(keep)
+    })() else {
+        if mapped.has_corrupt_block() {
+            index::maybe_spawn_background_autowarm(bin, &repo);
         }
-        acc
-    } else {
-        let mut eff_icase = base_icase;
-        let needle = explicit_pats
-            .iter()
-            .map(|p| {
-                let (pl, inline_ic) = compile_snapshot_grep_pattern(p, eff_mode, base_icase);
-                eff_icase |= inline_ic;
-                pl
-            })
-            .reduce(disjunct_needle_plans)?;
-        (!matches!(needle, NeedlePlan::Unindexed)).then_some(())?;
-        mapped.filter_revs_matching_snapshot(&rev_cids, &needle, ps.as_ref(), eff_icase)?
+        return None;
     };
     let kept_count = keep.iter().filter(|&&k| k).count();
     (kept_count < rev_rel_indices.len()).then_some(())?;

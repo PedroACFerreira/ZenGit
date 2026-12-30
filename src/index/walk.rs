@@ -84,23 +84,33 @@ impl MappedIndex {
     }
 
     #[inline]
-    fn prefetch_words_for_cid(&self, words: &[u64], cid: usize) {
-        #[cfg(target_arch = "x86_64")]
+    fn prefetch_words_for_cid(&self, words: &[u64], cid: usize, lead_h32: Option<u32>) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if cid < self.num_commits {
             let (w_off, nw, _) = self.meta_at(cid);
-            if nw > 0
-                && let Some(first_word) = words.get(w_off)
-            {
-                unsafe {
-                    core::arch::x86_64::_mm_prefetch(
-                        std::ptr::from_ref(first_word).cast::<i8>(),
-                        core::arch::x86_64::_MM_HINT_T0,
-                    );
+            if nw > 0 {
+                let idx = lead_h32.map_or(0, |h| (((h as u64) * (nw as u64)) >> 32) as usize);
+                if let Some(word) = w_off.checked_add(idx).and_then(|pos| words.get(pos)) {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        core::arch::x86_64::_mm_prefetch(
+                            std::ptr::from_ref(word).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        core::arch::asm!(
+                            "prfm pldl1keep, [{p}]",
+                            p = in(reg) std::ptr::from_ref(word),
+                            options(nostack, readonly, preserves_flags),
+                        );
+                    }
                 }
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (words, cid);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (words, cid, lead_h32);
     }
 
     pub(super) fn fallback_probe_for_walk(
@@ -136,10 +146,16 @@ impl MappedIndex {
         I: Iterator<Item = Option<usize>>,
         P: Fn(usize) -> Option<usize>,
     {
+        const PREFETCH_DIST: usize = 8;
         if self.has_corrupt_block() || !self.ensure_core_verified() {
             return None;
         }
+        if cids.size_hint().0 >= 1_024 {
+            self.advise_words_sequential();
+        }
         let (probe, words) = (compile_probe(plan), self.words_slice());
+        let lead_h32 =
+            self.meta_probe.as_ref().or(probe.as_ref()).and_then(CompiledProbe::lead_hash32);
         let monotonic_min_ts =
             ((self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0).then_some(self.min_commit_ts).flatten();
         let (mut out, mut warn_only_oids, mut all_rename_warn_oids) =
@@ -148,8 +164,8 @@ impl MappedIndex {
         let mut tracker = CheapProbeTracker::default();
         for (step, cid_opt) in cids.enumerate() {
             let cid = cid_opt?;
-            if let Some(fcid) = peek_ahead(step + 8) {
-                self.prefetch_words_for_cid(words, fcid);
+            if let Some(fcid) = peek_ahead(step + PREFETCH_DIST) {
+                self.prefetch_words_for_cid(words, fcid, lead_h32);
             }
             if monotonic_min_ts.is_some_and(|min_ts| self.graph_at(cid).2 < min_ts) {
                 break;
@@ -223,14 +239,15 @@ impl MappedIndex {
             for pos in 0..self.head_walk_len {
                 cnt += usize::from(keep_merge(self.walk_cid_at(pos)?));
             }
-            return Some(cnt);
+            return (!self.has_corrupt_block()).then_some(cnt);
         }
         let cids = self.cached_walk_cids(repo, head_oid)?;
-        Some(if !self.exclude_merges && !self.only_merges {
+        let cnt = if !self.exclude_merges && !self.only_merges {
             cids.len()
         } else {
             cids.into_iter().filter(|&cid| keep_merge(cid)).count()
-        })
+        };
+        (!self.has_corrupt_block()).then_some(cnt)
     }
 
     pub fn filter_cached_head_walk(
@@ -559,8 +576,16 @@ impl MappedIndex {
         if reverse {
             walk_cids.reverse();
         }
+        if walk_cids.len() >= 1_024 {
+            self.advise_words_sequential();
+        }
+        let lead_h32 =
+            self.meta_probe.as_ref().or(probe.as_ref()).and_then(CompiledProbe::lead_hash32);
         let (words, mut out, mut cand_words) = (self.words_slice(), Vec::new(), 0usize);
-        for &cid in &walk_cids {
+        for (step, &cid) in walk_cids.iter().enumerate() {
+            if let Some(&fcid) = walk_cids.get(step + 8) {
+                self.prefetch_words_for_cid(words, fcid, lead_h32);
+            }
             if (!no_merges || (self.meta_at(cid).2 & COMMIT_FLAG_MERGE) == 0)
                 && self.commit_matches(
                     cid,
@@ -614,7 +639,7 @@ impl MappedIndex {
                 _ => return None,
             }
         }
-        Some(cid)
+        (!self.has_corrupt_block()).then_some(cid)
     }
 
     fn resolve_base_ref_cid(&self, repo: &RepoContext, name: &str) -> Option<usize> {
@@ -744,7 +769,8 @@ impl MappedIndex {
             0 => Some((0, self.count_graph_walk(repo, walk_args, had_dashdash)?)),
             1 => {
                 let (l, r, nm) = self.try_single_symdiff_cids(repo, walk_args, had_dashdash)?;
-                Some((self.count_cids_filtered(&l, nm), self.count_cids_filtered(&r, nm)))
+                let pair = (self.count_cids_filtered(&l, nm), self.count_cids_filtered(&r, nm));
+                (!self.has_corrupt_block()).then_some(pair)
             }
             _ => None,
         }
@@ -757,7 +783,8 @@ impl MappedIndex {
         had_dashdash: bool,
     ) -> Option<usize> {
         if let Some((l, r, nm)) = self.try_single_symdiff_cids(repo, walk_args, had_dashdash) {
-            return Some(self.count_cids_filtered(&l, nm) + self.count_cids_filtered(&r, nm));
+            let cnt = self.count_cids_filtered(&l, nm) + self.count_cids_filtered(&r, nm);
+            return (!self.has_corrupt_block()).then_some(cnt);
         }
         let ParsedGraphWalkRevs {
             mut pos_cids,
@@ -769,14 +796,15 @@ impl MappedIndex {
         } = self.parse_graph_walk_revs(repo, walk_args, had_dashdash)?;
         let no_merges = self.exclude_merges || parsed_no_merges;
         if !self.normalize_pos_cids(repo, &mut pos_cids, &neg_cids, saw_rev_gen, first_parent)? {
-            return Some(0);
+            return (!self.has_corrupt_block()).then_some(0);
         }
         if !first_parent
             && pos_cids.len() == 1
             && neg_cids.len() == 1
             && let Some((_, right_only, _)) = self.symdiff_and_bases_cids(neg_cids[0], pos_cids[0])
         {
-            return Some(self.count_cids_filtered(&right_only, no_merges));
+            let cnt = self.count_cids_filtered(&right_only, no_merges);
+            return (!self.has_corrupt_block()).then_some(cnt);
         }
         let unint = self.collect_ancestors_from(&neg_cids)?;
         let (mut seen, mut stack, mut count) =
@@ -813,6 +841,6 @@ impl MappedIndex {
                 }
             }
         }
-        Some(count)
+        (!self.has_corrupt_block()).then_some(count)
     }
 }

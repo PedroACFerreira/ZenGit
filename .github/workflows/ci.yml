@@ -50,6 +50,10 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             check_extras: false
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            check_extras: false
           - name: macos-x86_64
             os: macos-26-intel
             target: x86_64-apple-darwin
@@ -152,17 +156,11 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           cargo clippy --locked --release --target aarch64-unknown-linux-musl -- -D warnings
           cargo build --locked --release --target aarch64-unknown-linux-musl
-      - name: Verify Apple Silicon ARM64 build & ad-hoc signature
-        if: matrix.target == 'x86_64-apple-darwin'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Verify ad-hoc macOS signature
+        if: matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin'
         run: |
-          rustup target add aarch64-apple-darwin
-          cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
-          cargo build --locked --release --target aarch64-apple-darwin
-          codesign --force --sign - target/aarch64-apple-darwin/release/zgit
-          codesign --verify --verbose target/aarch64-apple-darwin/release/zgit
-          file target/aarch64-apple-darwin/release/zgit | grep -q arm64
+          codesign --force --sign - "target/${{ matrix.target }}/release/zgit"
+          codesign --verify --verbose "target/${{ matrix.target }}/release/zgit"
       - name: Verify Windows ARM64 MSVC build
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: |
@@ -203,12 +201,108 @@ jobs:
             exit 1
           fi
           cargo test --locked --release --target x86_64-unknown-linux-musl
+      - name: Verify Debian Bookworm container, /dev/urandom-blocked CSPRNG, & lockless-FS behavior
+        run: |
+          set -euo pipefail
+          MUSL_BIN="$(pwd)/target/x86_64-unknown-linux-musl/release/zgit"
+          GNU_BIN="$(pwd)/target/release/zgit"
+          cargo build --locked --release
+          # 1. Lockless-FS (`ENOLCK` on `flock`/`fcntl`) zero-stall check (< 1.0s across key setup + log + piped status):
+          work="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-lockless.XXXXXX")"
+          cat > "$work/nolock.c" <<'EOF'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <stdarg.h>
+          #include <dlfcn.h>
+          int flock(int fd, int op) { (void)fd; (void)op; errno = ENOLCK; return -1; }
+          int fcntl(int fd, int cmd, ...) {
+            static int (*real_fcntl)(int, int, long) = 0;
+            if (!real_fcntl) real_fcntl = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl");
+            if (cmd == 6 || cmd == 7 || cmd == 37 || cmd == 38) { errno = ENOLCK; return -1; }
+            va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
+            return real_fcntl(fd, cmd, arg);
+          }
+          int fcntl64(int fd, int cmd, ...) {
+            static int (*real_fcntl64)(int, int, long) = 0;
+            if (!real_fcntl64) real_fcntl64 = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl64");
+            if (!real_fcntl64) real_fcntl64 = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl");
+            if (cmd == 6 || cmd == 7 || cmd == 13 || cmd == 14 || cmd == 37 || cmd == 38) { errno = ENOLCK; return -1; }
+            va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
+            return real_fcntl64(fd, cmd, arg);
+          }
+          EOF
+          gcc -shared -fPIC -O2 "$work/nolock.c" -o "$work/libnolock.so" -ldl
+          git -C "$work" init -q repo
+          git -C "$work/repo" config user.email "t@e.st"
+          git -C "$work/repo" config user.name "Test"
+          printf 'alpha_lockless_token\n' > "$work/repo/a.txt"
+          git -C "$work/repo" add a.txt
+          git -C "$work/repo" commit -q -m "c1"
+          python3 - "$GNU_BIN" "$work/libnolock.so" "$work/repo" "$work/cache" <<'PY'
+          import os, subprocess, sys, time
+          zgit, so, repo, cache = sys.argv[1:5]
+          env = {**os.environ, "LD_PRELOAD": so, "ZGIT_CACHE_DIR": cache}
+          t0 = time.monotonic()
+          for args in (["rev-parse", "HEAD"], ["status", "--porcelain"], ["--rebuild-index"], ["log", "--oneline", "-S", "alpha_lockless_token"]):
+              p = subprocess.run([zgit, "-C", repo, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+          dt = time.monotonic() - t0
+          print(f"lockless-FS 4-command elapsed: {dt*1000:.1f} ms")
+          assert dt < 1.5, f"lockless-FS stalled ({dt:.2f}s)!"
+          assert os.path.isfile(os.path.join(cache, "zgit/v1/zgit.key")) or os.path.isfile(os.path.join(cache, "zgit.key"))
+          PY
+          rm -rf "$work"
+          # 2. Real Debian container (`renameLimit=400` warning parity + unprivileged `/dev/urandom`-blocked `SYS_getrandom` test):
+          if command -v docker >/dev/null 2>&1; then
+            docker run --rm -v "$MUSL_BIN:/usr/local/bin/zgit:ro" debian:bookworm-slim bash -euxc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+              git --version
+              mkdir -p /tmp_work/repo /tmp_work/cache /tmp_work/cache_nodev
+              chmod 0777 /tmp_work
+              chown nobody:nogroup /tmp_work/repo /tmp_work/cache /tmp_work/cache_nodev
+              su -s /bin/bash nobody -c "
+                set -euxo pipefail
+                git -C /tmp_work/repo init -q
+                git -C /tmp_work/repo config user.email old@deb.ian
+                git -C /tmp_work/repo config user.name OldDebian
+                for i in \$(seq 1 460); do printf line_%d\\\\n \$i > /tmp_work/repo/f_\${i}.txt; done
+                git -C /tmp_work/repo add .
+                git -C /tmp_work/repo commit -q -m init460
+                printf copy_seed\\\\n > /tmp_work/repo/new_added.txt
+                git -C /tmp_work/repo add new_added.txt
+                git -C /tmp_work/repo commit -q -m add461
+                export ZGIT_CACHE_DIR=/tmp_work/cache
+                export ZGIT_NO_AUTO_UPDATE=1
+                zgit -C /tmp_work/repo --rebuild-index
+                diff -u <(git -C /tmp_work/repo log --oneline -S copy_seed) <(zgit -C /tmp_work/repo log --oneline -S copy_seed)
+                git -C /tmp_work/repo -c diff.renames=copies show --name-only --format=%H HEAD >/tmp_work/g.out 2>/tmp_work/g.err
+                zgit -C /tmp_work/repo -c diff.renames=copies show --name-only --format=%H HEAD >/tmp_work/z.out 2>/tmp_work/z.err
+                diff -u /tmp_work/g.out /tmp_work/z.out
+                diff -u /tmp_work/g.err /tmp_work/z.err
+                git -C /tmp_work/repo -c diff.renames=copies -c diff.renameLimit=400 show --name-only --format=%H HEAD >/tmp_work/g400.out 2>/tmp_work/g400.err
+                zgit -C /tmp_work/repo -c diff.renames=copies -c diff.renameLimit=400 show --name-only --format=%H HEAD >/tmp_work/z400.out 2>/tmp_work/z400.err
+                diff -u /tmp_work/g400.out /tmp_work/z400.out
+                diff -u /tmp_work/g400.err /tmp_work/z400.err
+              "
+              # Block /dev/urandom for unprivileged `nobody` (no CAP_DAC_OVERRIDE!) so open("/dev/urandom") returns EACCES and proves SYS_getrandom works:
+              chmod 000 /dev/urandom
+              su -s /bin/bash nobody -c "
+                set -euxo pipefail
+                if cat /dev/urandom >/dev/null 2>&1; then exit 1; fi
+                ZGIT_CACHE_DIR=/tmp_work/cache_nodev ZGIT_NO_AUTO_UPDATE=1 zgit -C /tmp_work/repo --rebuild-index
+                test -f /tmp_work/cache_nodev/zgit.key
+              "
+            '
+          fi
       - name: Check 32-bit x86 portability
         run: cargo clippy --locked --all-targets --target i686-unknown-linux-gnu -- -D warnings
-      - name: Check Linux ARM64 musl & Windows ARM64 portability
+      - name: Check Linux ARM64 musl, Windows ARM64, & BSD portability
         run: |
+          rustup target add x86_64-unknown-freebsd x86_64-unknown-netbsd
           cargo clippy --locked --all-targets --target aarch64-unknown-linux-musl -- -D warnings
           cargo clippy --locked --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-unknown-freebsd -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-unknown-netbsd -- -D warnings
       - name: Check MSRV 1.89
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:

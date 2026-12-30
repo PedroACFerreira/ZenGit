@@ -34,7 +34,7 @@ fn linux_parent_pid(pid: u32) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
+fn sysctl_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
     use libc::{c_int, c_void};
     use std::os::unix::ffi::OsStringExt;
     #[repr(C)]
@@ -71,6 +71,86 @@ fn macos_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
     let exe = (plen > 0 && (plen as usize) <= path_buf.len())
         .then(|| PathBuf::from(OsString::from_vec(path_buf[..plen as usize].to_vec())));
     Some((ppid, exe))
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn bsd_sysctl(mib: &mut [libc::c_int]) -> Option<Vec<u8>> {
+    let (n, null) = (mib.len() as libc::c_uint, std::ptr::null_mut());
+    let mut sz = 0usize;
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), n, null, &mut sz, null, 0) } != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; sz.min(262_144)];
+    sz = buf.len();
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), n, buf.as_mut_ptr().cast(), &mut sz, null, 0) } != 0
+    {
+        return None;
+    }
+    buf.truncate(sz);
+    Some(buf)
+}
+
+/// NUL-separated `argv` of `pid`.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn bsd_proc_argv(pid: u32) -> Option<Vec<u8>> {
+    let pid = pid as libc::c_int;
+    #[cfg(not(target_os = "openbsd"))]
+    {
+        bsd_sysctl(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ARGS, pid])
+    }
+    // OpenBSD puts a NULL-terminated pointer table in front of the strings.
+    #[cfg(target_os = "openbsd")]
+    {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC_ARGS, pid, libc::KERN_PROC_ARGV];
+        let raw = bsd_sysctl(&mut mib)?;
+        let width = std::mem::size_of::<usize>();
+        let null_at = raw.chunks_exact(width).position(|p| p.iter().all(|&b| b == 0))?;
+        raw.get((null_at + 1) * width..).map(<[u8]>::to_vec)
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn sysctl_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
+    let want = std::mem::size_of::<libc::kinfo_proc>();
+    let mut mib = vec![libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as libc::c_int];
+    #[cfg(target_os = "openbsd")]
+    mib.extend([want as libc::c_int, 1]);
+    let raw = bsd_sysctl(&mut mib).filter(|r| r.len() >= want)?;
+    // SAFETY: the length covers one `kinfo_proc`, a plain C record.
+    let kp = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<libc::kinfo_proc>()) };
+    #[cfg(target_os = "freebsd")]
+    let ppid = kp.ki_ppid;
+    #[cfg(target_os = "dragonfly")]
+    let ppid = kp.kp_ppid;
+    #[cfg(target_os = "openbsd")]
+    let ppid = kp.p_ppid;
+    let ppid = u32::try_from(ppid).ok().filter(|&p| p > 1)?;
+    #[cfg(not(target_os = "openbsd"))]
+    let exe = {
+        use std::os::unix::ffi::OsStringExt;
+        let p = ppid as libc::c_int;
+        bsd_sysctl(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PATHNAME, p]).map(
+            |mut path| {
+                path.retain(|&b| b != 0);
+                PathBuf::from(OsString::from_vec(path))
+            },
+        )
+    };
+    // No exe-path `sysctl` on OpenBSD: trust only an absolute `argv[0]`, since a bare name says
+    // nothing about which binary is running.
+    #[cfg(target_os = "openbsd")]
+    let exe = bsd_proc_argv(ppid).and_then(|argv| {
+        let a0 = argv.split(|&b| b == 0).next().filter(|a| a.starts_with(b"/"))?;
+        crate::sys::path_from_os_bytes(a0)
+    });
+    Some((ppid, exe))
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+fn sysctl_collect_argv_git_scripts(ppid: u32, seen: &mut Vec<PathBuf>) {
+    if let Some(argv) = bsd_proc_argv(ppid) {
+        collect_argv_git_scripts(argv.split(|&b| b == 0).skip(1).take(3), seen);
+    }
 }
 
 #[cfg(windows)]
@@ -141,7 +221,13 @@ fn windows_ancestor_chain(start_pid: u32) -> Vec<(u32, Option<PathBuf>)> {
     out
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 #[inline]
 fn is_git_exe_name(exe: &Path) -> bool {
     exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "git" || n.starts_with("git-"))
@@ -157,7 +243,14 @@ fn is_git_exe_name(exe: &Path) -> bool {
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    windows
+))]
 #[inline]
 fn hop_done(ppid: u32, exe: Option<&Path>, tag_pid: u32, me: Option<&Path>) -> Option<bool> {
     if exe.is_some_and(|e| {
@@ -173,7 +266,14 @@ fn hop_done(ppid: u32, exe: Option<&Path>, tag_pid: u32, me: Option<&Path>) -> O
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    windows
+))]
 fn record_wrapper_exe(exe: PathBuf, me: Option<&Path>, seen: &mut Vec<PathBuf>) -> bool {
     if !me.is_some_and(|m| same_file_identity(&exe, m)) && !is_likely_wrapper_binary(&exe, true) {
         return false;
@@ -184,7 +284,13 @@ fn record_wrapper_exe(exe: PathBuf, me: Option<&Path>, seen: &mut Vec<PathBuf>) 
     true
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 fn collect_argv_git_scripts<'a>(args: impl Iterator<Item = &'a [u8]>, seen: &mut Vec<PathBuf>) {
     for arg in args {
         let Ok(s) = std::str::from_utf8(arg) else { continue };
@@ -233,11 +339,16 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
             }
             false
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
         {
             let (me, mut p) = (env::current_exe().ok(), cur);
             for _ in 0..8 {
-                let Some((ppid, exe)) = macos_parent_and_exe(p) else {
+                let Some((ppid, exe)) = sysctl_parent_and_exe(p) else {
                     return p == cur && std::os::unix::process::parent_id() == tag_pid;
                 };
                 if let Some(done) = hop_done(ppid, exe.as_deref(), tag_pid, me.as_deref()) {
@@ -247,7 +358,13 @@ pub(crate) fn is_unbroken_wrapper_chain(tag_pid: u32) -> bool {
             }
             false
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
         {
             std::os::unix::process::parent_id() == tag_pid
         }
@@ -272,18 +389,23 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
             p = ppid;
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     {
         let (me, mut p) = (env::current_exe().ok(), std::process::id());
         for _ in 0..8 {
-            let Some((ppid, exe_opt)) = macos_parent_and_exe(p) else { break };
+            let Some((ppid, exe_opt)) = sysctl_parent_and_exe(p) else { break };
             if let Some(exe) = exe_opt {
                 if is_git_exe_name(&exe) {
                     if !record_wrapper_exe(exe, me.as_deref(), seen) {
                         break;
                     }
                 } else {
-                    macos_collect_proc_argv_git_scripts(ppid, seen);
+                    sysctl_collect_argv_git_scripts(ppid, seen);
                 }
             }
             p = ppid;
@@ -301,12 +423,19 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
             }
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        windows
+    )))]
     let _ = seen;
 }
 
 #[cfg(target_os = "macos")]
-fn macos_collect_proc_argv_git_scripts(ppid: u32, seen: &mut Vec<PathBuf>) {
+fn sysctl_collect_argv_git_scripts(ppid: u32, seen: &mut Vec<PathBuf>) {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, ppid as libc::c_int];
     let (mut sz, null) = (0usize, std::ptr::null_mut());
     if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, null, &mut sz, null, 0) } != 0

@@ -1,10 +1,11 @@
 //! Sound needle-to-gram compiler (`-S` literal, `-S --pickaxe-regex`, and `-G` POSIX ERE).
 //!
-//! Each indexed probe carries a 3-bit domain tag in bits `32..35` and a 32-bit lowercased gram or
-//! path hash in bits `0..32`, keeping junction 4-grams (`-G` / multiline `-S`), changed-line
-//! 2/3/4-grams (single-line `-S`), and changed-path / directory-prefix hashes strictly separated.
+//! Each indexed probe carries a 4-bit domain tag in bits `32..36` (9 domains: `0..=8`) and a
+//! 32-bit lowercased gram or path hash in bits `0..32`, keeping junction 4-grams (`-G` / multiline
+//! `-S`), changed-line 2/3/4-grams (single-line `-S`), path/diff-meta hashes, and copy-source
+//! 4-grams strictly separated.
 
-/// Domain-tagged 35-bit Bloom item (`(domain as u64) << 32 | payload32 as u64`).
+/// Domain-tagged 36-bit Bloom item (`(domain as u64) << 32 | payload32 as u64`).
 pub type TaggedGram = u64;
 
 pub const DOM_JUNCTION_G4: u8 = 0;

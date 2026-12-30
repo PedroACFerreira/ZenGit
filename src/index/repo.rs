@@ -29,7 +29,10 @@ use crate::{
 use super::{
     FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
     build::pending_head_tips_for_index,
-    cache::{is_autowarm_eligible, maybe_spawn_background_autowarm},
+    cache::{
+        has_verified_fp_sidecar, is_autowarm_eligible, maybe_spawn_background_autowarm,
+        write_verified_fp_sidecar,
+    },
     extract::{
         gitattributes_has_warn_syntax, gitattributes_mentions_astextplain_or_macro,
         is_gitattributes_path,
@@ -169,9 +172,11 @@ impl RepoContext {
 
         cfg.index_off |= hydrate_odb && history_overridden_loose(&common_canon);
 
-        let mut need_git_cfg =
-            cfg!(windows) || cli_cfg.saw_include || env::var_os("GIT_CONFIG_PARAMETERS").is_some();
-        for p in candidate_config_paths(git_bin, &common_canon) {
+        let (cfg_paths, missing_win_sys_etc) = candidate_config_paths(git_bin, &common_canon);
+        let mut need_git_cfg = cli_cfg.saw_include
+            || env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+            || missing_win_sys_etc;
+        for p in cfg_paths {
             need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, 0);
         }
         if cfg.worktree_config {
@@ -210,6 +215,9 @@ impl RepoContext {
                 || fs::read_dir(common_canon.join("objects/pack")).is_ok_and(|rd| {
                     rd.flatten().any(|e| e.file_name().as_encoded_bytes().ends_with(b".promisor"))
                 });
+        }
+        if !need_git_cfg && !cfg.repo_fmt_ver.is_some_and(|v| v <= 1) {
+            need_git_cfg = true;
         }
         if need_git_cfg {
             if !hydrate_odb {
@@ -306,6 +314,7 @@ impl RepoContext {
         if !m.has_current_walk(self, &head)
             || m.cg_fp != self.cached_odb_meta_fp()?
             || m.shallow_fp != self.cached_shallow_fp()?
+            || m.has_corrupt_block()
         {
             return None;
         }
@@ -323,19 +332,25 @@ impl RepoContext {
         let cp = self.cache_path()?;
         let m = MappedIndex::open(&cp)?;
         let (cur_sh, cur_fp) = (self.cached_shallow_fp()?, self.cached_odb_meta_fp()?);
-        if m.shallow_fp != cur_sh || !m.ensure_core_verified() {
+        if m.shallow_fp != cur_sh || !m.ensure_ctags_verified() {
             maybe_spawn_background_autowarm(git_bin, self);
             return None;
         }
         m.run_warm_housekeeping(self, &cp);
         let head_stale = self.non_zero_head().is_some_and(|h| !m.has_current_walk(self, &h));
-        let fp_stale = m.cg_fp != cur_fp;
-        if fp_stale
-            && !GitOdb::open(&self.common_git_dir)
-                .is_some_and(|odb| super::build::prev_timestamps_and_parents_unchanged(&m, &odb))
-        {
+        if m.has_corrupt_block() {
             maybe_spawn_background_autowarm(git_bin, self);
             return None;
+        }
+        let fp_stale = m.cg_fp != cur_fp;
+        if fp_stale && !has_verified_fp_sidecar(&cp, m.header_tag, cur_fp, cur_sh) {
+            if !GitOdb::open(&self.common_git_dir)
+                .is_some_and(|odb| super::build::prev_timestamps_and_parents_unchanged(&m, &odb))
+            {
+                maybe_spawn_background_autowarm(git_bin, self);
+                return None;
+            }
+            write_verified_fp_sidecar(&cp, m.header_tag, cur_fp, cur_sh);
         }
         if (fp_stale || head_stale)
             && is_autowarm_eligible(self, &cp)
@@ -539,29 +554,35 @@ impl RepoContext {
         let is_dot_git = self.git_dir.file_name().is_some_and(|n| n == ".git")
             || self.common_git_dir.file_name().is_some_and(|n| n == ".git")
             || self.worktree_root.as_ref().is_some_and(|wt| wt.join(".git").exists());
+        if !is_dot_git {
+            return false;
+        }
+        let wt_opt = self.worktree_root.as_deref();
+        let c_parent =
+            self.common_git_dir.parent().filter(|&p| p != self.work_base && wt_opt != Some(p));
+        let dirs = [
+            Some(self.git_dir.as_path()),
+            (self.common_git_dir != self.git_dir).then_some(self.common_git_dir.as_path()),
+            Some(self.work_base.as_path()),
+            wt_opt.filter(|&wt| wt != self.work_base),
+            c_parent,
+        ];
         #[cfg(unix)]
-        if is_dot_git {
+        {
             use std::os::unix::fs::MetadataExt;
             let uid = crate::sys::euid();
-            if uid == 0 && env::var_os("SUDO_UID").is_some() {
-                return false;
-            }
-            let wt_opt = self.worktree_root.as_deref();
-            let c_parent =
-                self.common_git_dir.parent().filter(|&p| p != self.work_base && wt_opt != Some(p));
-            let dirs = [
-                Some(self.git_dir.as_path()),
-                (self.common_git_dir != self.git_dir).then_some(self.common_git_dir.as_path()),
-                Some(self.work_base.as_path()),
-                wt_opt.filter(|&wt| wt != self.work_base),
-                c_parent,
-            ];
-            return dirs
-                .into_iter()
-                .flatten()
-                .all(|p| fs::metadata(p).is_ok_and(|m| m.uid() == uid));
+            !(uid == 0 && env::var_os("SUDO_UID").is_some())
+                && dirs.into_iter().flatten().all(|p| fs::metadata(p).is_ok_and(|m| m.uid() == uid))
         }
-        is_dot_git
+        #[cfg(windows)]
+        {
+            super::win_all_dirs_owned_by_user(&dirs)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = dirs;
+            false
+        }
     }
 
     #[inline]
@@ -739,27 +760,16 @@ pub(crate) fn history_overridden_loose(common: &Path) -> bool {
         || fs::read_dir(common.join("refs/replace")).is_ok_and(|mut r| r.next().is_some())
 }
 
-fn candidate_config_paths(git_bin: &Path, common: &Path) -> Vec<PathBuf> {
+fn candidate_config_paths(git_bin: &Path, common: &Path) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::with_capacity(8);
+    let mut missing_win_sys_etc = false;
     if !env::var_os("GIT_CONFIG_NOSYSTEM")
         .is_some_and(|v| is_truthy(&v.as_encoded_bytes().to_ascii_lowercase()))
     {
         if let Some(sys) = env::var_os("GIT_CONFIG_SYSTEM") {
             out.push(PathBuf::from(sys));
         } else {
-            out.push(PathBuf::from("/etc/gitconfig"));
-            if let Some(prefix) = git_bin
-                .parent()
-                .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
-                .and_then(Path::parent)
-                .filter(|p| !matches!(p.to_str(), Some("" | "/" | "/usr")))
-            {
-                out.push(prefix.join("etc/gitconfig"));
-            }
-            #[cfg(target_os = "macos")]
-            for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
-                out.push(PathBuf::from(p));
-            }
+            missing_win_sys_etc = !super::push_system_config_paths(git_bin, &mut out);
         }
     }
     if let Some(gl) = env::var_os("GIT_CONFIG_GLOBAL") {
@@ -778,7 +788,7 @@ fn candidate_config_paths(git_bin: &Path, common: &Path) -> Vec<PathBuf> {
         }
     }
     out.push(common.join("config"));
-    out
+    (out, missing_win_sys_etc)
 }
 
 fn find_section_close(line: &[u8]) -> Option<usize> {
@@ -1049,6 +1059,17 @@ fn scan_git_config_file(
                         }
                         (b"includeif", None, _, _) => need_git_cfg = true,
                         _ => {}
+                    }
+                } else if sec_s == b"safe" {
+                    match (subsec.is_none(), key_s, val_s) {
+                        (true, b"directory", Some(_)) => {}
+                        (true, b"barerepository", Some(v)) if v.eq_ignore_ascii_case(b"all") => {}
+                        (true, b"barerepository", Some(v))
+                            if v.eq_ignore_ascii_case(b"explicit") =>
+                        {
+                            need_git_cfg = true;
+                        }
+                        _ => cfg.passthrough_only = true,
                     }
                 } else {
                     cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);

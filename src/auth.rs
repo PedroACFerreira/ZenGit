@@ -14,7 +14,8 @@ use std::{
 use crate::{
     odb::Oid20,
     sys::{
-        atomic_replace_file, create_private_dir_all, le_u64, open_private_rw, open_private_temp,
+        LockTry, atomic_replace_file, create_private_dir_all, le_u64, open_private_rw,
+        open_private_temp, try_lock_exclusive_status,
     },
 };
 
@@ -222,13 +223,47 @@ pub(crate) fn keyed_header_tag(secret: &[u8; 32], f: HeaderTagFields<'_>) -> u64
 
 static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 
+/// `getrandom(2)` needs no `/dev`, so it works in minimal containers and chroots.
+#[cfg(target_os = "linux")]
+fn fill_getrandom(fresh: &mut [u8; 32]) -> bool {
+    let mut off = 0usize;
+    while off < fresh.len() {
+        let rem = &mut fresh[off..];
+        let n = unsafe {
+            libc::syscall(libc::SYS_getrandom, rem.as_mut_ptr(), rem.len(), 0 as libc::c_uint)
+        };
+        if n > 0 {
+            off += n as usize;
+        } else if n == 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return false;
+        }
+    }
+    *fresh != [0u8; 32]
+}
+
 fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
     #[cfg(unix)]
     {
-        OpenOptions::new()
+        #[cfg(target_os = "linux")]
+        if fill_getrandom(fresh) {
+            return true;
+        }
+        let filled = OpenOptions::new()
             .read(true)
             .open("/dev/urandom")
-            .is_ok_and(|mut u| u.read_exact(fresh).is_ok() && *fresh != [0u8; 32])
+            .is_ok_and(|mut u| u.read_exact(fresh).is_ok() && *fresh != [0u8; 32]);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let filled = filled || {
+            unsafe { libc::arc4random_buf(fresh.as_mut_ptr().cast(), fresh.len()) };
+            *fresh != [0u8; 32]
+        };
+        filled
     }
     #[cfg(windows)]
     {
@@ -305,7 +340,8 @@ pub(crate) fn cache_secret_for_file(cache_file: &Path) -> Option<[u8; 32]> {
             create_private_dir_all(dir).ok()?;
             let lock_file = open_private_rw(&dir.join("zgit.key.lock"), false).ok()?;
             let dl = Instant::now() + Duration::from_secs(2);
-            while lock_file.try_lock().is_err() {
+            // Without lock support, the `hard_link` publish below still elects a single key.
+            while try_lock_exclusive_status(&lock_file) == LockTry::Contended {
                 if Instant::now() >= dl {
                     return valid_opt(read_existing(&key_path));
                 }

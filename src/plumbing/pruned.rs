@@ -44,16 +44,27 @@ pub(super) fn try_accel_merge_base(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
         return None;
     }
     let mapped = open_index_or_autowarm(git_bin, &repo)?;
-    let (c1, c2) =
-        (mapped.resolve_rev_cid(&repo, revs[0])?, mapped.resolve_rev_cid(&repo, revs[1])?);
-    if is_anc {
-        return finish_accel_code(stats::ROUTE_ACCEL_LOG, i32::from(!mapped.is_ancestor(c1, c2)?));
+    let out = (|| -> Option<i32> {
+        let (c1, c2) =
+            (mapped.resolve_rev_cid(&repo, revs[0])?, mapped.resolve_rev_cid(&repo, revs[1])?);
+        if is_anc {
+            let anc = mapped.is_ancestor(c1, c2)?;
+            return (!mapped.has_corrupt_block())
+                .then(|| finish_accel_code(stats::ROUTE_ACCEL_LOG, i32::from(!anc)))?;
+        }
+        let bases = mapped.merge_bases(c1, c2, want_all)?;
+        if mapped.has_corrupt_block() {
+            return None;
+        }
+        if bases.is_empty() {
+            return finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, 1);
+        }
+        emit_accel_raw_or_fallback(&serialize_oids_hex_lines(&bases))
+    })();
+    if out.is_none() && mapped.has_corrupt_block() {
+        index::maybe_spawn_background_autowarm(git_bin, &repo);
     }
-    let bases = mapped.merge_bases(c1, c2, want_all)?;
-    if bases.is_empty() {
-        return finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, 1);
-    }
-    emit_accel_raw_or_fallback(&serialize_oids_hex_lines(&bases))
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,66 +244,75 @@ pub(super) fn try_accel_ref_filter(
         }
     }
     let mapped = open_index_or_autowarm(bin, &repo)?;
-    let target_cid = mapped.resolve_rev_cid(&repo, target_str)?;
+    let Some((all_refs, raw_hits)) = (|| {
+        let target_cid = mapped.resolve_rev_cid(&repo, target_str)?;
 
-    let mut all_refs: Vec<(String, Oid20)> = Vec::new();
-    if is_tag {
-        all_refs.extend(repo.list_refs_strict("refs/tags/")?);
-    } else if is_branch {
-        if branch_scope != 1 {
-            all_refs.extend(repo.list_refs_strict("refs/heads/")?);
-        }
-        if branch_scope != 0 {
-            all_refs.extend(repo.list_refs_strict("refs/remotes/")?);
-        }
-    } else if patterns.is_empty() {
-        all_refs.extend(repo.list_refs_strict("refs/")?);
-    } else {
-        let mut norm_pats: Vec<(&str, String)> = Vec::with_capacity(patterns.len());
-        for p in &patterns {
-            let ps = p
-                .to_str()
-                .filter(|s| s.starts_with("refs/") && !s.contains(['*', '?', '[', '\\']))?;
-            norm_pats.push((ps, if ps.ends_with('/') { ps.to_string() } else { format!("{ps}/") }));
-        }
-        if norm_pats.len() == 1 && norm_pats[0].0.ends_with('/') {
-            all_refs.extend(repo.list_refs_strict(norm_pats[0].0)?);
+        let mut all_refs: Vec<(String, Oid20)> = Vec::new();
+        if is_tag {
+            all_refs.extend(repo.list_refs_strict("refs/tags/")?);
+        } else if is_branch {
+            if branch_scope != 1 {
+                all_refs.extend(repo.list_refs_strict("refs/heads/")?);
+            }
+            if branch_scope != 0 {
+                all_refs.extend(repo.list_refs_strict("refs/remotes/")?);
+            }
+        } else if patterns.is_empty() {
+            all_refs.extend(repo.list_refs_strict("refs/")?);
         } else {
-            let scan_pfx = if norm_pats.len() == 1 {
-                norm_pats[0]
-                    .0
-                    .rsplit_once('/')
-                    .map_or_else(|| "refs/".to_string(), |(p, _)| format!("{p}/"))
+            let mut norm_pats: Vec<(&str, String)> = Vec::with_capacity(patterns.len());
+            for p in &patterns {
+                let ps = p
+                    .to_str()
+                    .filter(|s| s.starts_with("refs/") && !s.contains(['*', '?', '[', '\\']))?;
+                norm_pats
+                    .push((ps, if ps.ends_with('/') { ps.to_string() } else { format!("{ps}/") }));
+            }
+            if norm_pats.len() == 1 && norm_pats[0].0.ends_with('/') {
+                all_refs.extend(repo.list_refs_strict(norm_pats[0].0)?);
             } else {
-                "refs/".to_string()
-            };
-            all_refs.extend(repo.list_refs_strict(&scan_pfx)?.into_iter().filter(|(r, _)| {
-                norm_pats.iter().any(|(ex, pf)| r == ex || r.starts_with(pf.as_str()))
-            }));
+                let scan_pfx = if norm_pats.len() == 1 {
+                    norm_pats[0]
+                        .0
+                        .rsplit_once('/')
+                        .map_or_else(|| "refs/".to_string(), |(p, _)| format!("{p}/"))
+                } else {
+                    "refs/".to_string()
+                };
+                all_refs.extend(repo.list_refs_strict(&scan_pfx)?.into_iter().filter(|(r, _)| {
+                    norm_pats.iter().any(|(ex, pf)| r == ex || r.starts_with(pf.as_str()))
+                }));
+            }
         }
-    }
 
-    let (mut tip_cids, mut odb_opt) = (Vec::with_capacity(all_refs.len()), None);
-    for (full_name, oid) in &all_refs {
-        if let Some(cid) = mapped.lookup_oid(oid) {
-            tip_cids.push(cid);
-        } else if full_name.starts_with("refs/tags/") {
-            let odb = match &odb_opt {
-                Some(o) => o,
-                None => odb_opt.insert(odb::GitOdb::open_fast(&repo.common_git_dir)?),
-            };
-            tip_cids.push(mapped.lookup_oid(&odb.peel_any_tag(oid)?)?);
-        } else {
-            return None;
+        let (mut tip_cids, mut odb_opt) = (Vec::with_capacity(all_refs.len()), None);
+        for (full_name, oid) in &all_refs {
+            if let Some(cid) = mapped.lookup_oid(oid) {
+                tip_cids.push(cid);
+            } else if full_name.starts_with("refs/tags/") {
+                let odb = match &odb_opt {
+                    Some(o) => o,
+                    None => odb_opt.insert(odb::GitOdb::open_fast(&repo.common_git_dir)?),
+                };
+                tip_cids.push(mapped.lookup_oid(&odb.peel_any_tag(oid)?)?);
+            } else {
+                return None;
+            }
         }
-    }
-    let raw_hits = match op {
-        RefFilterOp::Contains | RefFilterOp::NoContains => {
-            mapped.tips_containing_target(target_cid, &tip_cids)?
+        let raw_hits = match op {
+            RefFilterOp::Contains | RefFilterOp::NoContains => {
+                mapped.tips_containing_target(target_cid, &tip_cids)?
+            }
+            RefFilterOp::Merged | RefFilterOp::NoMerged => {
+                mapped.tips_merged_into_target(target_cid, &tip_cids)?
+            }
+        };
+        (!mapped.has_corrupt_block()).then_some((all_refs, raw_hits))
+    })() else {
+        if mapped.has_corrupt_block() {
+            index::maybe_spawn_background_autowarm(bin, &repo);
         }
-        RefFilterOp::Merged | RefFilterOp::NoMerged => {
-            mapped.tips_merged_into_target(target_cid, &tip_cids)?
-        }
+        return None;
     };
     let invert = matches!(op, RefFilterOp::NoContains | RefFilterOp::NoMerged);
     let matched: Vec<&str> = all_refs
@@ -425,8 +445,11 @@ pub(super) fn try_accel_last_modified(
                 Some(sc) => mapped.jump_untouched_p0_chain_before_stop(start_cid, Some(sc), &ps),
                 None => mapped.jump_untouched_p0_chain(start_cid, None, &ps),
             };
-            if let Some(jc) = jumped.filter(|&jc| jc != start_cid) {
-                let j_hex = hex_oid(&mapped.oid_at(jc));
+            if let Some(jc) = jumped.filter(|&jc| jc != start_cid)
+                && let Some(j_oid) = mapped.checked_oid_at(jc)
+                && !mapped.has_corrupt_block()
+            {
+                let j_hex = hex_oid(&j_oid);
                 let new_rev = base_prefix.map_or_else(
                     || OsString::from(j_hex.as_str()),
                     |l| OsString::from(format!("{l}..{j_hex}")),
@@ -439,6 +462,9 @@ pub(super) fn try_accel_last_modified(
                 let _ = finish_accel_code(stats::ROUTE_ACCEL_LOG, 0);
                 return Some(run_empty_tree_diff_singleflight(bin, &rw));
             }
+        }
+        if mapped.has_corrupt_block() {
+            index::maybe_spawn_background_autowarm(bin, &repo);
         }
     }
 
@@ -495,39 +521,46 @@ fn try_pickaxe_zero_exit(
         Some(PathSet::compile_raw(&sp.global_args, post_dd, &repo)?)
     };
     let m = open_index_or_autowarm(bin, &repo)?;
-    if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) != 0
-        || repo.has_warn_worktree_gitattributes()
-        || (repo.cfg.has_astextplain_textconv
-            && (m.repo_flags & index::REPO_FLAG_MAY_NEED_ASTEXTPLAIN) != 0)
-    {
-        return None;
-    }
-    let (c1, c2) = if revs.len() == 2 {
-        (m.resolve_rev_cid(&repo, revs[0])?, m.resolve_rev_cid(&repo, revs[1])?)
-    } else {
-        let (ls, rs, is_sym) = (!is_dt).then(|| split_valid_dot_range(revs[0]))??;
-        let (ca, cb) = (m.resolve_rev_cid(&repo, ls)?, m.resolve_rev_cid(&repo, rs)?);
-        if is_sym {
-            let bases = m.merge_bases(ca, cb, false)?;
-            (bases.len() == 1).then(|| m.lookup_oid(&bases[0]).map(|mc| (mc, cb)))??
-        } else {
-            (ca, cb)
+    let out = (|| -> Option<i32> {
+        if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) != 0
+            || repo.has_warn_worktree_gitattributes()
+            || (repo.cfg.has_astextplain_textconv
+                && (m.repo_flags & index::REPO_FLAG_MAY_NEED_ASTEXTPLAIN) != 0)
+        {
+            return None;
         }
-    };
-    let eff_rl = sp.cli_cfg.rename_limit.or(repo.cfg.rename_limit);
-    (!matches!(eff_rl, Some(Err(())) | Some(Ok(1..=399)))
-        && m.symdiff_may_match_pickaxe(
-            (c1, c2),
-            &needle_plan,
-            ps_opt.as_ref(),
-            icase && pk.is_regex(),
-            copies_or_rewrites,
-            pk == PickaxeKind::GrepG,
-        ) == Some(false)
-        && (no_ren
-            || matches!(eff_rl, Some(Ok(..=0)))
-            || m.symdiff_bounded_for_default_renames(&repo, c1, c2, copies_or_rewrites)))
-    .then(|| finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, 0))?
+        let (c1, c2) = if revs.len() == 2 {
+            (m.resolve_rev_cid(&repo, revs[0])?, m.resolve_rev_cid(&repo, revs[1])?)
+        } else {
+            let (ls, rs, is_sym) = (!is_dt).then(|| split_valid_dot_range(revs[0]))??;
+            let (ca, cb) = (m.resolve_rev_cid(&repo, ls)?, m.resolve_rev_cid(&repo, rs)?);
+            if is_sym {
+                let bases = m.merge_bases(ca, cb, false)?;
+                (bases.len() == 1).then(|| m.lookup_oid(&bases[0]).map(|mc| (mc, cb)))??
+            } else {
+                (ca, cb)
+            }
+        };
+        let eff_rl = sp.cli_cfg.rename_limit.or(repo.cfg.rename_limit);
+        (!matches!(eff_rl, Some(Err(())) | Some(Ok(1..=399)))
+            && m.symdiff_may_match_pickaxe(
+                (c1, c2),
+                &needle_plan,
+                ps_opt.as_ref(),
+                icase && pk.is_regex(),
+                copies_or_rewrites,
+                pk == PickaxeKind::GrepG,
+            ) == Some(false)
+            && (no_ren
+                || matches!(eff_rl, Some(Ok(..=0)))
+                || m.symdiff_bounded_for_default_renames(&repo, c1, c2, copies_or_rewrites))
+            && !m.has_corrupt_block())
+        .then(|| finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, 0))?
+    })();
+    if out.is_none() && m.has_corrupt_block() {
+        index::maybe_spawn_background_autowarm(bin, &repo);
+    }
+    out
 }
 
 pub(super) fn try_accel_diff_pickaxe(

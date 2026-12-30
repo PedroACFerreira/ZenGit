@@ -61,17 +61,20 @@ struct PackEntry {
     pack: OnceLock<Option<Mmap>>,
     num_objects: u32,
     idx_version: u8,
+    verify_pack_sha1: bool,
 }
 
 impl PackEntry {
     #[inline]
-    fn new_midx(pack_path: PathBuf) -> Self {
-        Self { pack_path, idx: None, pack: OnceLock::new(), num_objects: 0, idx_version: 2 }
+    fn new_midx(pack_path: PathBuf, verify_pack_sha1: bool) -> Self {
+        let pack = OnceLock::new();
+        Self { pack_path, idx: None, pack, num_objects: 0, idx_version: 2, verify_pack_sha1 }
     }
 
     #[inline]
-    fn new_idx(pack_path: PathBuf, idx: Mmap, num_objects: u32, idx_version: u8) -> Self {
-        Self { pack_path, idx: Some(idx), pack: OnceLock::new(), num_objects, idx_version }
+    fn new_idx(path: PathBuf, idx: Mmap, num_objects: u32, idx_version: u8, verify: bool) -> Self {
+        let (idx, pack) = (Some(idx), OnceLock::new());
+        Self { pack_path: path, idx, pack, num_objects, idx_version, verify_pack_sha1: verify }
     }
 }
 
@@ -413,7 +416,7 @@ impl GitOdb {
                     if pack_path.is_file() {
                         let idx = unsafe { Mmap::map(&idx_f) }.ok()?;
                         let (ver, n) = graph::validate_pack_idx(&idx)?;
-                        packs.push(PackEntry::new_idx(pack_path, idx, n, ver));
+                        packs.push(PackEntry::new_idx(pack_path, idx, n, ver, verify));
                         cov.push(false);
                     }
                 }
@@ -811,7 +814,10 @@ impl PackEntry {
     #[inline]
     fn pack_bytes(&self) -> Option<&[u8]> {
         self.pack
-            .get_or_init(|| graph::open_validated_pack_mmap(&self.pack_path, self.idx.as_deref()))
+            .get_or_init(|| {
+                let (idx, verify) = (self.idx.as_deref(), self.verify_pack_sha1);
+                graph::open_validated_pack_mmap(&self.pack_path, idx, verify)
+            })
             .as_deref()
     }
 
@@ -1032,8 +1038,15 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 }
 
 fn sha1_digest_2(part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let process_block = |h: &mut [u32; 5], blk: &[u8; 64]| {
+    sha1_digest_with(part_a, part_b, |h, blocks| {
+        if !graph::sha1_compress_hw(h, blocks) {
+            sha1_compress_scalar(h, blocks);
+        }
+    })
+}
+
+fn sha1_compress_scalar(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    for blk in blocks {
         let mut w = [0u32; 80];
         for (i, slot) in w[..16].iter_mut().enumerate() {
             *slot = be_u32(blk, i * 4);
@@ -1054,8 +1067,15 @@ fn sha1_digest_2(part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
             (e, d, c, b, a) = (d, c, b.rotate_left(30), a, tmp);
         }
         *h = std::array::from_fn(|i| h[i].wrapping_add([a, b, c, d, e][i]));
-    };
+    }
+}
 
+fn sha1_digest_with(
+    part_a: &[u8],
+    part_b: &[u8],
+    compress: fn(&mut [u32; 5], &[[u8; 64]]),
+) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let (mut carry, mut carry_len) = ([0u8; 64], 0usize);
     for mut s in [part_a, part_b] {
         if carry_len > 0 && !s.is_empty() {
@@ -1063,14 +1083,12 @@ fn sha1_digest_2(part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
             carry[carry_len..carry_len + take].copy_from_slice(&s[..take]);
             (carry_len, s) = (carry_len + take, &s[take..]);
             if carry_len == 64 {
-                process_block(&mut h, &carry);
+                compress(&mut h, std::slice::from_ref(&carry));
                 carry_len = 0;
             }
         }
         let (blocks, rem) = s.as_chunks::<64>();
-        for blk in blocks {
-            process_block(&mut h, blk);
-        }
+        compress(&mut h, blocks);
         carry[carry_len..carry_len + rem.len()].copy_from_slice(rem);
         carry_len += rem.len();
     }
@@ -1080,12 +1098,35 @@ fn sha1_digest_2(part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
     let end = if carry_len < 56 { 64 } else { 128 };
     let bits = (part_a.len() as u64).wrapping_add(part_b.len() as u64).wrapping_mul(8);
     pad[end - 8..end].copy_from_slice(&bits.to_be_bytes());
-    for blk in pad[..end].as_chunks::<64>().0 {
-        process_block(&mut h, blk);
-    }
+    compress(&mut h, pad[..end].as_chunks::<64>().0);
     let mut out = [0u8; 20];
     for (dst, &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(&h) {
         *dst = v.to_be_bytes();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_sha1_matches_scalar() {
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i * 31 + (i >> 7)) as u8).collect();
+        let nist: &[u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let prefixes = [0, 55, 56, 64, 128, big.len()].map(|n| &big[..n]);
+        for data in prefixes.into_iter().chain([b"abc".as_slice(), nist]) {
+            for cut in [0, data.len().min(1), data.len() / 2, data.len()] {
+                let (a, b) = data.split_at(cut);
+                let scalar = sha1_digest_with(a, b, sha1_compress_scalar);
+                assert_eq!(sha1_digest_2(a, b), scalar, "len {} cut {cut}", data.len());
+            }
+        }
+        for (data, hex) in [
+            (b"abc".as_slice(), b"a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (nist, b"84983e441c3bd26ebaae4aa1f95129e5e54670f1"),
+        ] {
+            assert_eq!(Some(sha1_digest(data)), parse_hex_oid(hex));
+        }
+    }
 }

@@ -14,7 +14,7 @@ use std::{
     path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -24,7 +24,6 @@ use std::{
         Once,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
     },
-    time::Instant,
 };
 
 #[cfg(unix)]
@@ -57,7 +56,7 @@ extern "C" fn record_signal(sig: libc::c_int) {
 }
 
 pub fn scrub_internal_zgit_env(cmd: &mut Command) {
-    const KEYS: &str = "ZGIT_SEEN_BINS ZGIT_BYPASS ZGIT_REPORT_ROUTE_FILE ZGIT_AUTOWARM_CHILD ZGIT_FORCE_AUTOWARM ZGIT_NO_STATS";
+    const KEYS: &str = "ZGIT_SEEN_BINS ZGIT_BYPASS ZGIT_REPORT_ROUTE_FILE ZGIT_AUTOWARM_CHILD ZGIT_AUTOUPDATE_CHILD ZGIT_FORCE_AUTOWARM";
     for k in KEYS.split_ascii_whitespace() {
         cmd.env_remove(k);
     }
@@ -66,8 +65,13 @@ pub fn scrub_internal_zgit_env(cmd: &mut Command) {
     }
 }
 
+/// `restore_tty_sigs` resets `SIGINT`/`SIGQUIT` in the child unless `zgit` itself was started ignoring them.
 pub(crate) fn configure_child_pre_exec(cmd: &mut Command, own_pgrp: bool, restore_tty_sigs: bool) {
-    cfg_pre_exec_tty(cmd, own_pgrp, restore_tty_sigs, restore_tty_sigs);
+    #[cfg(unix)]
+    let (ign_int, ign_quit) = orig_tty_sigs_ignored();
+    #[cfg(not(unix))]
+    let (ign_int, ign_quit) = (false, false);
+    cfg_pre_exec_tty(cmd, own_pgrp, restore_tty_sigs && !ign_int, restore_tty_sigs && !ign_quit);
 }
 
 fn cfg_pre_exec_tty(cmd: &mut Command, own_pgrp: bool, r_int: bool, r_quit: bool) {
@@ -260,7 +264,24 @@ pub(super) fn signal_is_ignored(sig: libc::c_int) -> bool {
 }
 
 #[cfg(unix)]
+static ORIG_TTY_SIGS_IGNORED: OnceLock<(bool, bool)> = OnceLock::new();
+
+/// Whether `(SIGINT, SIGQUIT)` were ignored at startup, captured before `zgit` ignores them itself.
+#[cfg(unix)]
+pub(super) fn orig_tty_sigs_ignored() -> (bool, bool) {
+    *ORIG_TTY_SIGS_IGNORED
+        .get_or_init(|| (signal_is_ignored(libc::SIGINT), signal_is_ignored(libc::SIGQUIT)))
+}
+
+/// Children sharing the terminal's foreground group must receive `Ctrl-C` / `Ctrl-\` themselves.
+#[cfg(unix)]
+pub(super) fn should_restore_tty_sigs() -> bool {
+    has_any_tty()
+}
+
+#[cfg(unix)]
 pub(super) fn install_supervisor_signal_handlers(own_pgrp: bool) -> (bool, bool) {
+    let (parent_ignored_int, parent_ignored_quit) = orig_tty_sigs_ignored();
     FORWARDED_SIGNAL.store(0, AtomicOrdering::Relaxed);
     let h = record_signal as *const () as libc::sighandler_t;
     for sig in [libc::SIGTERM, libc::SIGHUP] {
@@ -268,12 +289,10 @@ pub(super) fn install_supervisor_signal_handlers(own_pgrp: bool) -> (bool, bool)
             unsafe { libc::signal(sig, h) };
         }
     }
-    let parent_ignored_int = signal_is_ignored(libc::SIGINT);
     if !parent_ignored_int {
         // Ignore `SIGINT`/`SIGQUIT` in `zgit` when sharing a controlling TTY foreground group (`!own_pgrp`).
         unsafe { libc::signal(libc::SIGINT, if own_pgrp { h } else { libc::SIG_IGN }) };
     }
-    let parent_ignored_quit = signal_is_ignored(libc::SIGQUIT);
     if !own_pgrp && !parent_ignored_quit {
         unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
     }
@@ -394,6 +413,15 @@ pub fn direct_exec_git(git_bin: &Path, args: &[OsString], wrapper_seen: Option<O
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        // `SIG_IGN` survives `exec`, so undo any left by `install_supervisor_signal_handlers`.
+        if let Some(&(ign_int, ign_quit)) = ORIG_TTY_SIGS_IGNORED.get() {
+            if !ign_int {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            if !ign_quit {
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            }
+        }
     }
     restore_file_size_signal();
     let mut cmd = Command::new(git_bin);
@@ -469,8 +497,7 @@ pub(super) fn run_watched(
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let (ign_int, ign_quit) = install_supervisor_signal_handlers(own_pgrp);
-    let (rest_int, rest_quit) = (!own_pgrp && !ign_int, !own_pgrp && !ign_quit);
+    let _ = install_supervisor_signal_handlers(own_pgrp);
 
     let mut cmd = Command::new(bin);
     scrub_internal_zgit_env(&mut cmd);
@@ -480,7 +507,7 @@ pub(super) fn run_watched(
     }
     cmd.stdin(if sin.is_some() { Stdio::piped() } else { Stdio::inherit() });
     cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    cfg_pre_exec_tty(&mut cmd, own_pgrp, rest_int, rest_quit);
+    configure_child_pre_exec(&mut cmd, own_pgrp, should_restore_tty_sigs());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -489,14 +516,6 @@ pub(super) fn run_watched(
             if (e.kind() == io::ErrorKind::WouldBlock || em)
                 && let Some(fb_args) = fb
             {
-                unsafe {
-                    if rest_int {
-                        libc::signal(libc::SIGINT, libc::SIG_DFL);
-                    }
-                    if rest_quit {
-                        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                    }
-                }
                 direct_exec_git(bin, fb_args, None);
             }
             let _ = writeln!(io::stderr(), "zgit: failed to spawn {}: {e}", bin.display());
@@ -758,8 +777,8 @@ pub(super) fn run_watched(
     };
     #[cfg(windows)]
     attach_child_to_kill_on_close_job(&child);
-    let h = Mutex::new(child.stdin.take());
-    let status = std::thread::scope(|s| {
+    let (timeout, h) = (configured_timeout(), Mutex::new(child.stdin.take()));
+    std::thread::scope(|s| {
         if let Some(payload) = sin {
             let feed = || {
                 if let Ok(mut g) = h.lock()
@@ -768,13 +787,38 @@ pub(super) fn run_watched(
                     let _ = w.write_all(payload);
                 }
             };
-            if std::thread::Builder::new().spawn_scoped(s, feed).is_err() {
-                feed();
+            if let Err(e) = std::thread::Builder::new().spawn_scoped(s, feed) {
+                // Feeding inline could block forever, and closing stdin early would truncate the
+                // query, so stop this child and rerun the caller's stdin-free command if it has one.
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(fb_args) = fb {
+                    direct_exec_git(bin, fb_args, None);
+                }
+                let _ = writeln!(io::stderr(), "zgit: failed to feed {}: {e}", bin.display());
+                return 127;
             }
         }
-        child.wait()
-    });
-    status.map(propagate_exit_status).unwrap_or(1)
+        let Some(limit) = timeout else {
+            return child.wait().map_or(1, propagate_exit_status);
+        };
+        let (deadline, mut backoff_ms) = (Instant::now() + limit, 1u64);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return propagate_exit_status(st),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(10);
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return 124;
+                }
+                Err(_) => return 1,
+            }
+        }
+    })
 }
 
 #[cfg(unix)]

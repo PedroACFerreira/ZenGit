@@ -345,17 +345,25 @@ pub(super) fn resolve_fp_jump_revs(
     repo: &RepoContext,
     rev: Option<&str>,
 ) -> Option<(Option<usize>, usize, Option<String>)> {
-    let Some(rs) = rev else { return Some((None, m.lookup_oid(&repo.head_oid?)?, None)) };
+    let Some(rs) = rev else {
+        let cid = m.lookup_oid(&repo.head_oid?)?;
+        return (!m.has_corrupt_block()).then_some((None, cid, None));
+    };
     (!rs.contains("...")).then_some(())?;
     if let Some((lhs, rhs)) = rs.split_once("..") {
         let (lc, rc) = (
             m.resolve_rev_cid(repo, if lhs.is_empty() { "HEAD" } else { lhs })?,
             m.resolve_rev_cid(repo, if rhs.is_empty() { "HEAD" } else { rhs })?,
         );
-        (lc != rc && m.is_ancestor(rc, lc) == Some(false))
-            .then(|| (Some(lc), rc, Some(hex_oid(&m.oid_at(lc)).to_string())))
+        if lc != rc && m.is_ancestor(rc, lc) == Some(false) {
+            let l_oid = m.checked_oid_at(lc)?;
+            (!m.has_corrupt_block()).then(|| (Some(lc), rc, Some(hex_oid(&l_oid).to_string())))
+        } else {
+            None
+        }
     } else {
-        Some((None, m.resolve_rev_cid(repo, rs)?, None))
+        let cid = m.resolve_rev_cid(repo, rs)?;
+        (!m.has_corrupt_block()).then_some((None, cid, None))
     }
 }
 
@@ -366,10 +374,12 @@ pub(super) fn verify_start_regular_file(
     start_cid: usize,
     exact_path: &[u8],
 ) -> bool {
+    let Some(start_oid) = m.checked_oid_at(start_cid) else { return false };
     let Some(odb) = odb::GitOdb::open_fast(&repo.common_git_dir) else { return false };
-    let Some(start_tree) = odb.read_tree_oid_fast(&m.oid_at(start_cid)) else { return false };
+    let Some(start_tree) = odb.read_tree_oid_fast(&start_oid) else { return false };
     let comps: Vec<&[u8]> = exact_path.split(|&c| c == b'/').filter(|s| !s.is_empty()).collect();
-    matches!(odb.lookup_tree_path_entry(&start_tree, &comps, false), Some(Some((mode, _))) if matches!(mode & 0o170000, 0o100000 | 0o120000))
+    !m.has_corrupt_block()
+        && matches!(odb.lookup_tree_path_entry(&start_tree, &comps, false), Some(Some((mode, _))) if matches!(mode & 0o170000, 0o100000 | 0o120000))
 }
 
 pub(super) fn attr_file_mentions_clean_conversion(p: &Path) -> bool {
@@ -415,11 +425,13 @@ pub(super) fn verify_clean_wt_file(
         let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
         if let Some(cand_ref) = no_ref_col
             && (m.resolve_rev_cid(repo, cand_ref).is_some()
+                || m.has_corrupt_block()
                 || repo.resolve_rev_to_oid(&odb, cand_ref).is_some())
         {
             return Some(false);
         }
-        let start_tree = odb.read_tree_oid_fast(&m.oid_at(cid))?;
+        let start_oid = m.checked_oid_at(cid)?;
+        let start_tree = odb.read_tree_oid_fast(&start_oid)?;
         let comps: Vec<&[u8]> = path.split(|&c| c == b'/').filter(|s| !s.is_empty()).collect();
         let (mode, head_blob_oid) = odb.lookup_tree_path_entry(&start_tree, &comps, false)??;
         if (mode & 0o170000) != 0o100000
@@ -457,7 +469,7 @@ pub(super) fn verify_clean_wt_file(
         if user_attr.is_some_and(|p| attr_file_mentions_clean_conversion(&p)) {
             return Some(false);
         }
-        Some(odb::hash_blob_oid(&wt_bytes) == head_blob_oid)
+        Some(!m.has_corrupt_block() && odb::hash_blob_oid(&wt_bytes) == head_blob_oid)
     })()
     .unwrap_or(false)
 }

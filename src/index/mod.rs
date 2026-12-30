@@ -1,5 +1,5 @@
-//! `ZGITIDX1` zero-copy `mmap` 8-domain Bloom + DAG index, pure-Rust Git repo/config/ref
-//! resolver, lazy `4 KiB` NH-SipHash block authenticator, and multi-core streaming builder.
+//! `ZGITIDX1` zero-copy `mmap` 9-domain Bloom + DAG index, pure-Rust Git repo/config/ref
+//! resolver, lazy `64 KiB`/`4 KiB` NH-SipHash block authenticator, and multi-core streaming builder.
 
 mod build;
 mod cache;
@@ -30,10 +30,14 @@ pub(crate) use self::{
 pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
 pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
-pub const FORMAT_VERSION: u32 = 40;
+pub(super) const FP_MAGIC: &[u8; 8] = b"ZGITFPV1";
+pub const FORMAT_VERSION: u32 = 41;
 pub(super) const HEADER_LEN: usize = 80;
 pub(super) const TS34_MASK: u64 = (1u64 << 34) - 1;
 pub(super) const GEN_MAX: u32 = (1u32 << 30) - 1;
+pub(super) const CORE_BLOCK_SHIFT: usize = 16;
+/// `64 KiB` per independently authenticated core-table block (`oids`, `meta`, `graph`, `walk`).
+pub(super) const CORE_BLOCK_BYTES: usize = 1 << CORE_BLOCK_SHIFT;
 pub(super) const WORDS_BLOCK_SHIFT: usize = 9;
 /// `512` `u64` words (`4 KiB`, 1 OS page) per independently authenticated Bloom block.
 pub(super) const WORDS_BLOCK_U64: usize = 1 << WORDS_BLOCK_SHIFT;
@@ -76,7 +80,7 @@ pub(super) const MAX_INDEXED_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_CHANGED_FILES_PER_COMMIT: usize = 262_144;
 
 use crate::{
-    auth::{HeaderTagFields, keyed_header_tag},
+    auth::{HeaderTagFields, keyed_fast_hash64, keyed_header_tag},
     odb::Oid20,
 };
 
@@ -134,4 +138,227 @@ pub(super) fn bit_set(bits: &mut [u64], idx: usize) -> bool {
     let fresh = (*slot & mask) == 0;
     *slot |= mask;
     fresh
+}
+
+pub(super) fn hash_u64_tags(
+    secret: &[u8; 32],
+    tags: impl ExactSizeIterator<Item = u64>,
+) -> (Vec<u8>, u64) {
+    let mut bytes = Vec::with_capacity(tags.len() * 8);
+    for t in tags {
+        bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    let mac = keyed_fast_hash64(secret, &bytes);
+    (bytes, mac)
+}
+
+pub(super) fn try_ficlone(src: &mut std::fs::File, dst: &mut std::fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            io::{Seek, SeekFrom},
+            os::fd::AsRawFd,
+        };
+        #[allow(clippy::unnecessary_cast)]
+        let ok = unsafe { libc::ioctl(dst.as_raw_fd(), 0x4004_9409u32 as _, src.as_raw_fd()) == 0 };
+        if !ok {
+            let _ = src.seek(SeekFrom::Start(0));
+            let _ = dst.set_len(0);
+            let _ = dst.seek(SeekFrom::Start(0));
+        }
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+pub(super) fn push_system_config_paths(
+    git_bin: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> bool {
+    #[cfg(not(windows))]
+    {
+        out.push(std::path::PathBuf::from("/etc/gitconfig"));
+        if let Some(prefix) = git_bin
+            .parent()
+            .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
+            .and_then(std::path::Path::parent)
+            .filter(|p| !matches!(p.to_str(), Some("" | "/" | "/usr")))
+        {
+            out.push(prefix.join("etc/gitconfig"));
+        }
+        #[cfg(target_os = "macos")]
+        for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
+            out.push(std::path::PathBuf::from(p));
+        }
+        true
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("PROGRAMDATA").filter(|s| !s.is_empty()) {
+            let p = std::path::PathBuf::from(pd).join("Git").join("config");
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        let mut found_etc = false;
+        let canon = std::fs::canonicalize(git_bin).ok().filter(|c| c != git_bin);
+        for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+            if let Some(p1) = bin.parent().and_then(std::path::Path::parent) {
+                for p in [
+                    Some(p1.join("etc").join("gitconfig")),
+                    p1.parent().map(|p2| p2.join("etc").join("gitconfig")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if p.is_file() {
+                        found_etc = true;
+                    }
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        if !found_etc {
+            for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+                if let Some(shims) = bin.parent()
+                    && shims
+                        .file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("shims"))
+                    && let Some(scoop_root) = shims.parent()
+                {
+                    for app in ["git", "mingit"] {
+                        let p = scoop_root
+                            .join("apps")
+                            .join(app)
+                            .join("current")
+                            .join("etc")
+                            .join("gitconfig");
+                        if p.is_file() {
+                            found_etc = true;
+                            if !out.contains(&p) {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found_etc {
+            for (var, rel) in [
+                ("ProgramFiles", &["Git", "etc", "gitconfig"][..]),
+                ("ProgramW6432", &["Git", "etc", "gitconfig"][..]),
+                ("LocalAppData", &["Programs", "Git", "etc", "gitconfig"][..]),
+            ] {
+                if let Some(root) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+                    let mut p = std::path::PathBuf::from(root);
+                    for seg in rel {
+                        p.push(seg);
+                    }
+                    if p.is_file() {
+                        found_etc = true;
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        found_etc
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn win_all_dirs_owned_by_user(dirs: &[Option<&std::path::Path>]) -> bool {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut as null};
+    type P = *mut c_void;
+    type Q = *mut P;
+    type W = *const u16;
+    #[repr(C)]
+    struct TokenUser {
+        sid: P,
+        _attrs: u32,
+    }
+    #[repr(C)]
+    struct TokenOwner {
+        owner: P,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> P;
+        fn CloseHandle(h: P) -> i32;
+        fn LocalFree(h: P) -> P;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(p: P, acc: u32, tok: Q) -> i32;
+        fn GetTokenInformation(t: P, cls: u32, buf: P, len: u32, out: *mut u32) -> i32;
+        fn GetNamedSecurityInfoW(n: W, t: u32, i: u32, o: Q, g: Q, d: Q, s: Q, sd: Q) -> u32;
+        fn EqualSid(a: P, b: P) -> i32;
+        fn CreateWellKnownSid(ty: u32, dom: P, sid: P, sz: *mut u32) -> i32;
+        fn CheckTokenMembership(tok: P, sid: P, is_member: *mut i32) -> i32;
+    }
+    let mut tok = null();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut tok) } == 0 || tok.is_null() {
+        return false;
+    }
+    let query_tok = |cls: u32, min_sz: usize| -> Option<Vec<usize>> {
+        let mut need = 0u32;
+        let _ = unsafe { GetTokenInformation(tok, cls, null(), 0, &mut need) };
+        if (need as usize) < min_sz || need > 65_536 {
+            return None;
+        }
+        let mut buf = vec![0usize; (need as usize).div_ceil(size_of::<usize>())];
+        let blen = (buf.len() * size_of::<usize>()) as u32;
+        let ok =
+            unsafe { GetTokenInformation(tok, cls, buf.as_mut_ptr().cast(), blen, &mut need) != 0 };
+        ok.then_some(buf)
+    };
+    let user_buf = query_tok(1, size_of::<TokenUser>());
+    let owner_buf = query_tok(4, size_of::<TokenOwner>());
+    let _ = unsafe { CloseHandle(tok) };
+    let user_sid =
+        user_buf.as_ref().map_or(null(), |b| unsafe { (*b.as_ptr().cast::<TokenUser>()).sid });
+    let owner_sid =
+        owner_buf.as_ref().map_or(null(), |b| unsafe { (*b.as_ptr().cast::<TokenOwner>()).owner });
+    let mut admin_sid_buf = [0u64; 9];
+    let mut admin_sid_sz = size_of::<[u64; 9]>() as u32;
+    let admin_sid_ptr: P = admin_sid_buf.as_mut_ptr().cast();
+    let mut is_admin = 0i32;
+    let has_admin_sid = unsafe {
+        CreateWellKnownSid(26, null(), admin_sid_ptr, &mut admin_sid_sz) != 0
+            && CheckTokenMembership(null(), admin_sid_ptr, &mut is_admin) != 0
+            && is_admin != 0
+    };
+    !user_sid.is_null()
+        && dirs.iter().copied().flatten().all(|p| {
+            let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            if w.is_empty() || w.contains(&0) {
+                return false;
+            }
+            w.push(0);
+            let (mut own, mut sd) = (null(), null());
+            let rc = unsafe {
+                GetNamedSecurityInfoW(w.as_ptr(), 1, 1, &mut own, null(), null(), null(), &mut sd)
+            };
+            let eq = rc == 0
+                && !own.is_null()
+                && unsafe {
+                    EqualSid(own, user_sid) != 0
+                        || (!owner_sid.is_null() && EqualSid(own, owner_sid) != 0)
+                        || (has_admin_sid && EqualSid(own, admin_sid_ptr) != 0)
+                };
+            if !sd.is_null() {
+                unsafe {
+                    let _ = LocalFree(sd);
+                }
+            }
+            eq
+        })
 }

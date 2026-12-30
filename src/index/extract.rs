@@ -1,4 +1,4 @@
-//! Per-commit 8-domain gram extractor (`GramCollector`, `LineDiff`, `trimmed_junction_regions`,
+//! Per-commit 9-domain gram extractor (`GramCollector`, `LineDiff`, `trimmed_junction_regions`,
 //! and `build_single_commit_resilient`).
 
 use std::{cell::RefCell, cmp::Ordering, sync::Arc};
@@ -103,6 +103,7 @@ struct GramCollector {
     diff_line_bytes: usize,
     add_del_line_bytes: usize,
     diff_line_skip: bool,
+    line_scratch: Vec<u8>,
 }
 
 impl GramCollector {
@@ -119,6 +120,7 @@ impl GramCollector {
             }
         }
         self.unique.clear();
+        self.line_scratch.clear();
         if self.in_overflow {
             self.overflow_bloom.fill(0);
         }
@@ -383,44 +385,54 @@ impl GramCollector {
         if line.len() < 2 || (self.short_skip && self.diff_line_skip) {
             return;
         }
+        let mut do_diff_g4 = false;
         if !self.diff_line_skip && line.len() >= 4 {
             self.diff_line_bytes = self.diff_line_bytes.saturating_add(line.len());
             if self.diff_line_bytes > DIFF_LINE_BYTE_BUDGET {
                 self.diff_line_skip = true;
             } else {
-                let mut g = (LOWER_LUT[line[0] as usize] as u32)
-                    | ((LOWER_LUT[line[1] as usize] as u32) << 8)
-                    | ((LOWER_LUT[line[2] as usize] as u32) << 16);
-                for &rb in &line[3..] {
-                    g = (g & 0x00ff_ffff) | ((LOWER_LUT[rb as usize] as u32) << 24);
-                    self.insert(tag_gram(DOM_DIFF_LINE_G4, g));
-                    g >>= 8;
+                do_diff_g4 = true;
+            }
+        }
+        let mut do_short = false;
+        if !self.short_skip {
+            self.short_bytes = self.short_bytes.saturating_add(line.len());
+            if self.short_bytes > SHORT_GRAM_BYTE_BUDGET {
+                self.short_skip = true;
+            } else {
+                do_short = true;
+            }
+        }
+        if !do_diff_g4 && !do_short {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.line_scratch);
+        ascii_lower_into(line, &mut buf);
+        if do_diff_g4 {
+            for w in buf.windows(4) {
+                self.insert(tag_gram(
+                    DOM_DIFF_LINE_G4,
+                    u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
+                ));
+            }
+        }
+        if do_short {
+            let b0 = buf[0] as u32;
+            let mut b1 = buf[1] as u32;
+            self.insert(tag_gram(DOM_LINE_G2, b0 | (b1 << 8)));
+            if buf.len() >= 3 {
+                let mut b2 = buf[2] as u32;
+                self.insert(tag_gram(DOM_LINE_G2, b1 | (b2 << 8)));
+                self.insert(tag_gram(DOM_LINE_G3, b0 | (b1 << 8) | (b2 << 16)));
+                for &raw_b in &buf[3..] {
+                    let b3 = raw_b as u32;
+                    self.insert(tag_gram(DOM_LINE_G2, b2 | (b3 << 8)));
+                    self.insert(tag_gram(DOM_LINE_G3, b1 | (b2 << 8) | (b3 << 16)));
+                    (b1, b2) = (b2, b3);
                 }
             }
         }
-        if self.short_skip {
-            return;
-        }
-        self.short_bytes = self.short_bytes.saturating_add(line.len());
-        if self.short_bytes > SHORT_GRAM_BYTE_BUDGET {
-            self.short_skip = true;
-            return;
-        }
-        let b0 = LOWER_LUT[line[0] as usize] as u32;
-        let mut b1 = LOWER_LUT[line[1] as usize] as u32;
-        self.insert(tag_gram(DOM_LINE_G2, b0 | (b1 << 8)));
-        if line.len() == 2 {
-            return;
-        }
-        let mut b2 = LOWER_LUT[line[2] as usize] as u32;
-        self.insert(tag_gram(DOM_LINE_G2, b1 | (b2 << 8)));
-        self.insert(tag_gram(DOM_LINE_G3, b0 | (b1 << 8) | (b2 << 16)));
-        for &raw_b in &line[3..] {
-            let b3 = LOWER_LUT[raw_b as usize] as u32;
-            self.insert(tag_gram(DOM_LINE_G2, b2 | (b3 << 8)));
-            self.insert(tag_gram(DOM_LINE_G3, b1 | (b2 << 8) | (b3 << 16)));
-            (b1, b2) = (b2, b3);
-        }
+        self.line_scratch = buf;
     }
 
     fn add_whole_blob_lines(&mut self, blob: &[u8]) {
@@ -568,13 +580,57 @@ impl LineDiff {
 }
 
 #[inline]
+fn ascii_lower_into(src: &[u8], dst: &mut Vec<u8>) {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ADD_A: u64 = 0x3f3f_3f3f_3f3f_3f3f;
+    const ADD_Z: u64 = 0x2525_2525_2525_2525;
+    dst.clear();
+    dst.resize(src.len(), 0);
+    let (src_chunks, src_rem) = src.as_chunks::<8>();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<8>();
+    for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let w = u64::from_ne_bytes(*sc);
+        if (w & HI) == 0 {
+            let upper = (w + ADD_A) & !(w + ADD_Z) & HI;
+            *dc = (w | (upper >> 2)).to_ne_bytes();
+        } else {
+            for (d, &s) in dc.iter_mut().zip(sc) {
+                *d = LOWER_LUT[s as usize];
+            }
+        }
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem) {
+        *d = LOWER_LUT[s as usize];
+    }
+}
+
+#[inline]
 fn is_binary_blob(b: &[u8]) -> bool {
-    b[..b.len().min(8000)].contains(&0)
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let slice = &b[..b.len().min(8000)];
+    let (chunks, rem) = slice.as_chunks::<8>();
+    for ch in chunks {
+        let v = u64::from_ne_bytes(*ch);
+        if (v.wrapping_sub(LO) & !v & HI) != 0 {
+            return true;
+        }
+    }
+    rem.contains(&0)
 }
 
 #[inline]
 fn bytecount_nl(s: &[u8]) -> usize {
-    s.iter().filter(|&&c| c == b'\n').count()
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, rem) = s.as_chunks::<8>();
+    let mut n = 0usize;
+    for ch in chunks {
+        let x = u64::from_ne_bytes(*ch) ^ NL;
+        n += (!(((x & LO7) + LO7) | x) & HI).count_ones() as usize;
+    }
+    n + rem.iter().filter(|&&c| c == b'\n').count()
 }
 
 fn contains_non_ascii_icase_fold(buf: &[u8]) -> bool {

@@ -1,6 +1,6 @@
 # ZenGit Architecture
 
-`ZenGit` (`zgit`) accelerates read-only Git history searches (`git log -S`, `git log -G`, `--grep`, `--author`, `--diff-filter`, `-- <path>`, `rev-list`, `shortlog`, `blame`, `merge-base`, `tag/branch --contains`, and historical `git grep`) and supervises headless agent pipes across 37 focused Rust modules in `src/` (every file `<= 1,152` lines) with 3 direct crate dependencies (`flate2` with `zlib-rs`, `memmap2`, and `libc` on Unix).
+`ZenGit` (`zgit`) accelerates read-only Git history searches (`git log -S`, `git log -G`, `--grep`, `--author`, `--diff-filter`, `-- <path>`, `rev-list`, `shortlog`, `blame`, `merge-base`, `tag/branch --contains`, and historical `git grep`) and supervises headless agent pipes across 37 focused Rust modules in `src/` (every file `<= 1,250` lines) with 3 direct crate dependencies (`flate2` with `zlib-rs`, `memmap2`, and `libc` on Unix).
 
 ---
 
@@ -17,11 +17,11 @@ Wrapper loops (`~/.local/bin/git -> zgit` alongside custom `PATH` wrappers) are 
 
 ---
 
-## 2. `ZGITIDX1` (`v40`) 9-Domain Bloom + Generation DAG Index (`src/index/`, `src/odb/`, `src/needle.rs`, `src/auth.rs`)
+## 2. `ZGITIDX1` (`v41`) 9-Domain Bloom + Generation DAG Index (`src/index/`, `src/odb/`, `src/needle.rs`, `src/auth.rs`)
 
 Stock `git log -S` / `-G` walks reachable commits, unpacks trees, and diffs blob pairs sequentially even when 99%+ of commits never touched the queried token. `zgit` stores an external sidecar index under `${XDG_CACHE_HOME:-~/.cache}/zgit/v1/<repo_hash>.zgidx` (`%LOCALAPPDATA%\zgit\v1` on Windows — never inside `.git/`):
 
-1. **Zero-copy ODB & streaming builder (`src/odb/`, `src/index/extract.rs`, `src/index/build.rs`):** Reads packfiles (`.idx` v1/v2 + `.pack` with SHA-1 trailer checks), 5-hop `alternates`, split `commit-graph` chains (`CGPH` + `BDAT` + `EDGE`), `MIDX` v1/v2 (`RIDX`), and SHA-1-verified loose objects via `memmap2` and `zlib-rs`. Cold builds stream commits through bounded `2 MiB`-stack worker threads leased via `singleflight/wtoken_<NN>.lock` directly into page-aligned blocks.
+1. **Zero-copy ODB & streaming builder (`src/odb/`, `src/index/extract.rs`, `src/index/build.rs`):** Reads packfiles (`.idx` v1/v2 + `.pack` with SHA-1 trailer checks and hardware SHA-NI / ARMv8 SHA-1 verification), 5-hop `alternates`, split `commit-graph` chains (`CGPH` + `BDAT` + `EDGE`), `MIDX` v1/v2 (`RIDX`), and SHA-1-verified loose objects via `memmap2` and `zlib-rs`. Cold builds stream commits through bounded `2 MiB`-stack worker threads leased via `singleflight/wtoken_<NN>.lock` directly into page-aligned blocks.
 2. **Nine-domain tagged Bloom + rarity-ordered regex CNF (`src/needle.rs`, `src/regex_valid.rs`):** Skips identical subtrees in $O(1)$ by OID equality, trims shared blob prefixes/suffixes, scans printable ASCII inside binary blobs (`COMMIT_FLAG_BIN_ASCII`), and hashes grams into nine tagged domains:
    - `DOM_JUNCTION_G4`: 4-byte grams over trimmed edit regions and merge conflict hunks.
    - `DOM_DIFF_LINE_G4`: exact net-changed (`net != 0`) single-line 4-grams for `-S` and single-line `-G` pruning.
@@ -30,9 +30,9 @@ Stock `git log -S` / `-G` walks reachable commits, unpacks trees, and diffs blob
    - `DOM_PATH_FILE` & `DOM_PATH_DIR`: 4-gram 12-bit changed file and directory hashes with evil-merge and `TREESAME` support.
    - `DOM_META_G3`: lowercased 3-byte trigrams across `author`, `committer`, and commit message body (isolated via `COMMIT_FLAG_META_SAT` on non-UTF-8 encodings).
    - `DOM_DIFF_META`: commit-level change-status markers (`A`/`C`, `D`, `M`, `R`, `T`) and per-path Add/Delete origin markers.
-3. **Lazy page authentication & 30-bit generation DAG (`src/index/mapped.rs`, `reach.rs`, `walk.rs`, `walk_treesame.rs`):** Bloom bitsets are authenticated on demand in `4 KiB` OS-page-aligned 8-lane NH-SipHash-2-4 blocks (`zgit.key`, `MADV_RANDOM`). Upper timestamp bits in the `16 B/commit` `graph` table store 30-bit topological generation numbers (`1..=GEN_MAX`) for $O(k \log k)$ priority-queue `merge-base`, `--merged`, `--contains`, and `A...B` symmetric diffs, plus memoized `p0`/`p1` `TREESAME` path walks and `--follow` merge-rename checks.
-4. **Worktree scale & incremental updates (`src/index/repo.rs`, `refs.rs`, `cache.rs`, `src/log_engine/zero_hit.rs`):** Resolves classic `files`, `.git/shallow`, per-worktree `refs/bisect/*`, and Git 2.45+ `reftable` refs. Up to `256` pending `HEAD` commits merge inline without rewriting `.zgidx`; linear trunk fast-forwards advance up to `1,000,000` commits; linked worktrees resolve linear and non-linear `HEAD` walks in memory (with `ZGITWLK5` sidecars capped at 128); 0-hit fast exits memoize verified config/attribute setups in `quiet-setups`.
-5. **Bounded-backpressure `stream_render` (`src/render.rs`):** Surviving candidate OIDs stream into `git log --no-walk=unsorted --stdin` across `1..=8` adaptive workers (`64 KiB x 16` bounded channel, progressive `20 -> 108 -> parallel` FIFO lead batches for instant `| head -N` exits, and locale-independent `diff.renameLimit` warning deduplication).
+3. **Lazy block authentication & 30-bit generation DAG (`src/index/mapped.rs`, `reach.rs`, `walk.rs`, `walk_treesame.rs`):** Core OID/metadata/DAG tables are authenticated lazily in `64 KiB` blocks (`ctags`) and Bloom bitsets in `4 KiB` OS-page-aligned 8-lane NH-SipHash-2-4 blocks (`btags`, `zgit.key`), with exact-word lead-hash prefetching and sequential OS readahead on full walks. Upper timestamp bits in the `16 B/commit` `graph` table store 30-bit topological generation numbers (`1..=GEN_MAX`) for $O(k \log k)$ priority-queue `merge-base`, `--merged`, `--contains`, and `A...B` symmetric diffs, plus memoized `p0`/`p1` `TREESAME` path walks and `--follow` merge-rename checks.
+4. **Worktree scale & incremental updates (`src/index/repo.rs`, `refs.rs`, `cache.rs`, `src/log_engine/zero_hit.rs`):** Resolves classic `files`, `.git/shallow`, per-worktree `refs/bisect/*`, and Git 2.45+ `reftable` refs (including Windows NTFS same-owner SID verification for zero-spawn plumbing). Up to `256` pending `HEAD` commits merge inline without rewriting `.zgidx`; post-fetch packfile fingerprint changes memoize reachability in `.zgfp` and refresh headers via `FICLONE` reflinks where supported; 0-hit fast exits memoize verified config/attribute setups in `quiet-setups` and locale-aware `rename-warns`.
+5. **Bounded-backpressure `stream_render` (`src/render.rs`):** Surviving candidate OIDs stream into `git log --no-walk=unsorted --stdin` across `1..=8` adaptive workers with recycled `64 KiB` read buffers, overlapping parallel tail workers immediately after a 16-commit lead probe confirms an open consumer pipe (preserving instant `| head -N` exits without serializing piped AI-agent queries).
 
 ---
 

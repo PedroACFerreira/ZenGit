@@ -28,19 +28,19 @@ use crate::{
 };
 
 use super::{
-    BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, FORMAT_VERSION, GEN_MAX, HEADER_LEN, MAGIC,
-    MappedIndex, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW, REPO_FLAG_COMPLETE_DAG,
-    REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, TS34_MASK,
-    WORDS_BLOCK_U64,
+    BUILD_BATCH_SIZE, BUILD_CHANNEL_BATCHES, CORE_BLOCK_BYTES, FORMAT_VERSION, GEN_MAX, HEADER_LEN,
+    MAGIC, MappedIndex, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW,
+    REPO_FLAG_COMPLETE_DAG, REPO_FLAG_HAD_COMMIT_GRAPH, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext,
+    TS34_MASK, WORDS_BLOCK_U64,
     cache::{
-        enforce_cache_budget_throttled, sweep_stale_cache_temps, write_repo_meta_sidecar,
-        write_worktree_walk_sidecar,
+        enforce_cache_budget_throttled, has_verified_fp_sidecar, sweep_stale_cache_temps,
+        write_repo_meta_sidecar, write_worktree_walk_sidecar,
     },
     extract::{BuiltCommit, build_single_commit_resilient, shrink_builder_tls},
-    header_tag,
+    hash_u64_tags, header_tag,
     refs::{PackedRefsCache, for_each_other_worktree_head, resolve_worktree_head_raw},
     repo::{apply_git_context, history_overridden_loose},
-    table_offsets,
+    table_offsets, try_ficlone,
 };
 
 #[derive(Clone, Copy)]
@@ -60,6 +60,12 @@ fn scoped_worker_count(total_missing: usize) -> usize {
     let outer = ACTIVE_WARM_REPOS.load(AtomicOrdering::Relaxed).max(1);
     let max_t = if env::var_os("ZGIT_AUTOWARM_CHILD").is_some() {
         4
+    } else if let Some(n) = env::var("ZGIT_BUILD_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=64).contains(&n))
+    {
+        n
     } else {
         (cores / (2 * outer)).clamp(1, 8)
     };
@@ -124,6 +130,7 @@ fn install_staged_index(tmp: &Path, cp: &Path, common: &Path) -> Option<MappedIn
         let _ = fs::remove_file(tmp);
         return None;
     }
+    let _ = fs::remove_file(cp.with_extension("zgfp"));
     write_repo_meta_sidecar(cp, common);
     MappedIndex::open(cp)
 }
@@ -206,8 +213,12 @@ pub fn load_or_update_index(
     } else {
         Duration::from_millis(200)
     };
-    if !try_lock_bounded(&lock, wait) {
-        return MappedIndex::open(&cp).filter(check_valid);
+    match crate::sys::try_lock_exclusive_status(&lock) {
+        crate::sys::LockTry::Acquired | crate::sys::LockTry::Unsupported => {}
+        crate::sys::LockTry::Contended if try_lock_bounded(&lock, wait) => {}
+        crate::sys::LockTry::Contended => {
+            return MappedIndex::open(&cp).filter(check_valid);
+        }
     }
     if (!force_rebuild || env::var_os("ZGIT_AUTOWARM_CHILD").is_some())
         && super::cache::is_newer_authentic_zgidx(&cp)
@@ -226,9 +237,11 @@ pub fn load_or_update_index(
     }
 
     let linked_wt = repo.git_dir != *common;
-    let mut cg_ok = existing
-        .as_ref()
-        .is_some_and(|p| p.cg_fp == cg_fp || prev_timestamps_and_parents_unchanged(p, &odb));
+    let mut cg_ok = existing.as_ref().is_some_and(|p| {
+        p.cg_fp == cg_fp
+            || has_verified_fp_sidecar(&cp, p.header_tag, cg_fp, shallow_fp)
+            || prev_timestamps_and_parents_unchanged(p, &odb)
+    });
     if !cg_ok && existing.as_ref().is_some_and(|p| prev_has_pruned_commit(p, &odb)) {
         existing = None;
     }
@@ -411,7 +424,10 @@ fn stage_cg_fp_refresh_only(
         (cg_fp, rflags, prev.shallow_fp),
     );
     let (mut src, (mut f, tmp)) = (open_private_ro(cp)?, open_private_temp(cp, "zgidx").ok()?);
-    let ok = std::io::copy(&mut src, &mut f).ok() == Some(prev.mmap.len() as u64)
+    let cloned = try_ficlone(&mut src, &mut f);
+    let copied = cloned || std::io::copy(&mut src, &mut f).ok() == Some(prev.mmap.len() as u64);
+    let ok = copied
+        && (!cloned || f.metadata().ok().is_some_and(|m| m.len() == prev.mmap.len() as u64))
         && write_all_at_file(&f, &hdr, 0).is_ok()
         && sync_if_background(&f).is_ok();
     drop((src, f));
@@ -723,19 +739,13 @@ impl BlockWordsWriter {
         Some(())
     }
 
-    fn finish(mut self) -> Option<(File, u64, usize)> {
+    fn finish(mut self) -> Option<(File, Vec<u64>, usize)> {
         if !self.buf.is_empty() {
             emit_words_block(&mut self.bw, &mut self.block_tags, &self.secret, &self.buf)?;
             self.buf.clear();
         }
-        let mut btags_bytes = Vec::with_capacity(self.block_tags.len() * 8);
-        for &t in &self.block_tags {
-            btags_bytes.extend_from_slice(&t.to_le_bytes());
-        }
-        self.bw.write_all(&btags_bytes).ok()?;
         self.bw.flush().ok()?;
-        let words_tag = keyed_fast_hash64(&self.secret, &btags_bytes);
-        Some((self.bw.into_inner().ok()?, words_tag, self.total_words))
+        Some((self.bw.into_inner().ok()?, self.block_tags, self.total_words))
     }
 }
 
@@ -805,7 +815,7 @@ fn stage_with_retry(
     }
 }
 
-type StreamedWords = (File, u64, usize, usize, Vec<StagedCommit>, u32);
+type StreamedWords = (File, Vec<u64>, usize, usize, Vec<StagedCommit>, u32);
 
 fn stream_commit_words(
     prev: Option<&MappedIndex>,
@@ -896,9 +906,9 @@ fn stream_commit_words(
     if prev.is_some_and(|p| writer.push_words(p.words_slice(), true).is_none()) {
         return Err(false);
     }
-    let (file, words_tag, total_words) = writer.finish().ok_or(false)?;
+    let (file, block_tags, total_words) = writer.finish().ok_or(false)?;
     u32::try_from(total_words).map_err(|_| false)?;
-    Ok((file, words_tag, total_words, prev_word_base, staged, repo_flags))
+    Ok((file, block_tags, total_words, prev_word_base, staged, repo_flags))
 }
 
 fn compute_dag_generations_and_flags(
@@ -1003,7 +1013,7 @@ fn write_into_temp(
     let table_len = words_off.checked_sub(HEADER_LEN).ok_or(false)?;
 
     raw_f.seek(SeekFrom::Start(words_off as u64)).map_err(|_| false)?;
-    let (mut file, words_tag, total_words, prev_word_base, mut staged, mut repo_flags) =
+    let (mut file, block_tags, total_words, prev_word_base, mut staged, mut repo_flags) =
         stream_commit_words(prev, missing, (raw_f, secret), (odb, allow_miss))?;
     staged.sort_unstable_by_key(|c| c.0);
 
@@ -1108,7 +1118,12 @@ fn write_into_temp(
     repo_flags |= if main_linear { REPO_FLAG_MAIN_WALK_LINEAR } else { 0 };
     drop(head_walk_indices);
 
-    let core_tag = keyed_fast_hash64(&secret, &tables);
+    let (ctags, core_tag) = hash_u64_tags(
+        &secret,
+        tables.chunks(CORE_BLOCK_BYTES).map(|c| keyed_fast_hash64(&secret, c)),
+    );
+    let (btags, words_tag) = hash_u64_tags(&secret, block_tags.into_iter());
+    file.write_all(&ctags).and_then(|()| file.write_all(&btags)).map_err(|_| false)?;
     let header = encode_zgidx_header(
         &secret,
         (num_commits, head_walk_len, total_words),

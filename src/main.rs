@@ -11,6 +11,7 @@ mod odb;
 mod plumbing;
 mod regex_valid;
 mod render;
+mod self_update;
 mod stats;
 mod sys;
 mod tools;
@@ -78,11 +79,15 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "zgit: wrapper recursion limit exceeded");
         std::process::exit(127);
     }
+    // Background children re-exec `current_exe()`, which is named `git` for copied/hardlinked shims.
     let invoked_as_zgit = env::var_os("ZGIT_REPORT_ROUTE_FILE").is_none()
-        && Path::new(&argv0).file_name().is_some_and(|n| {
-            let b = n.as_encoded_bytes();
-            b == b"zgit" || b.eq_ignore_ascii_case(b"zgit.exe")
-        });
+        && (["ZGIT_AUTOWARM_CHILD", "ZGIT_AUTOUPDATE_CHILD"]
+            .iter()
+            .any(|k| env::var_os(k).is_some_and(|v| v == "1"))
+            || Path::new(&argv0).file_name().is_some_and(|n| {
+                let b = n.as_encoded_bytes();
+                b == b"zgit" || b.eq_ignore_ascii_case(b"zgit.exe")
+            }));
     let route = classify_invocation(args, invoked_as_zgit);
 
     let (mut git_bin, mut from_path_search) = match pre_resolved
@@ -135,6 +140,7 @@ fn main() {
         direct_exec_git(&git_bin, args, None);
     }
 
+    self_update::maybe_spawn_background_autoupdate();
     let t0 = std::time::Instant::now();
     let code = match route {
         CommandRoute::DirectExec => {

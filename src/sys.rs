@@ -303,7 +303,29 @@ pub(crate) fn write_all_at_file(file: &File, buf: &[u8], offset: u64) -> io::Res
     }
 }
 
-fn env_path(key: &str) -> Option<PathBuf> {
+/// Marks descriptors `>= 3` close-on-exec, so the updater never holds a caller's pipe open. Closing
+/// them outright would break Rust's exec-error pipe. Async-signal-safe.
+#[cfg(unix)]
+pub(crate) unsafe fn mark_inherited_fds_cloexec() {
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, u32::MAX, 4 as libc::c_uint) == 0
+        {
+            return;
+        }
+        let mut rl = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
+        let known = libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0;
+        let upper = if known { rl.rlim_cur.min(4096) as libc::c_int } else { 1024 };
+        for fd in 3..upper {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 && (fl & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
@@ -329,9 +351,11 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
         b"rename-warns",
         b"stock-git-bins",
         b"stats.bin",
+        b"autoupdate.stamp",
+        b"autoupdate.lock",
     ];
     const SUFFIXES: &[&[u8]] =
-        &[b".zgidx", b".zgmeta", b".zgidx.autowarm", b".zgwalk", b".flight", b".lock"];
+        &[b".zgidx", b".zgmeta", b".zgfp", b".zgidx.autowarm", b".zgwalk", b".flight", b".lock"];
     if is_protected_non_cache_dir(dir) || (m.permissions().mode() & 0o7000) != 0 {
         return false;
     }
@@ -342,6 +366,7 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
         let nb = name.as_encoded_bytes();
         if !(EXACT.contains(&nb)
             || SUFFIXES.iter().any(|s| nb.ends_with(s))
+            || nb.starts_with(b"update-tmp.")
             || contains_subslice(nb, b".tmp.")
             || contains_subslice(nb, b".retire."))
         {
@@ -387,14 +412,15 @@ pub(crate) fn heal_cache_permissions(cache_file: &Path) {
         let mut files = vec![
             cache_file.to_path_buf(),
             cache_file.with_extension("zgmeta"),
+            cache_file.with_extension("zgfp"),
             cache_file.with_extension("zgidx.lock"),
             cache_file.with_extension("zgidx.autowarm"),
         ];
         if let Some(dir) = cache_file.parent() {
             heal_dir_0700(dir, 0o077, 0);
-            for name in ["quiet-setups", "rename-warns", "stock-git-bins", "stats.bin"] {
-                files.push(dir.join(name));
-            }
+            const NAMES: [&str; 5] =
+                ["quiet-setups", "rename-warns", "stock-git-bins", "stats.bin", "autoupdate.stamp"];
+            files.extend(NAMES.map(|name| dir.join(name)));
         }
         for p in files {
             if let Some((f, m)) = open_private_ro_meta(&p)
@@ -408,6 +434,12 @@ pub(crate) fn heal_cache_permissions(cache_file: &Path) {
     }
     #[cfg(not(unix))]
     let _ = cache_file;
+}
+
+/// `None` when `path` has no readable modification time. A clock slightly behind counts as recent.
+pub(crate) fn modified_within(path: &Path, window: Duration) -> Option<bool> {
+    let t = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(t.elapsed().unwrap_or_else(|e| e.duration()) < window)
 }
 
 pub(crate) fn touch_cache_daily(path: &Path) -> bool {
@@ -439,7 +471,7 @@ pub(crate) fn is_removable_mount_path(p: &Path) -> bool {
     ["/run/media/", "/media/", "/mnt/", "/Volumes/"].iter().any(|x| s.starts_with(x))
 }
 
-fn is_safe_cache_path(p: &Path) -> bool {
+pub(crate) fn is_safe_cache_path(p: &Path) -> bool {
     if !p.is_absolute() || is_ramdisk_prefix(p) {
         return false;
     }
@@ -515,10 +547,41 @@ pub fn cache_root_dir() -> Option<PathBuf> {
     .clone()
 }
 
+/// Outcome of one non-blocking advisory lock attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockTry {
+    Acquired,
+    /// Another holder has the lock, so waiting can succeed.
+    Contended,
+    /// The filesystem or OS cannot lock this file, so waiting never succeeds.
+    Unsupported,
+}
+
+fn lock_try(res: Result<(), fs::TryLockError>) -> LockTry {
+    match res {
+        Ok(()) => LockTry::Acquired,
+        // `std` maps `EWOULDBLOCK` and Windows `ERROR_LOCK_VIOLATION` (33) here.
+        Err(fs::TryLockError::WouldBlock) => LockTry::Contended,
+        Err(fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => LockTry::Contended,
+        Err(fs::TryLockError::Error(_)) => LockTry::Unsupported,
+    }
+}
+
+pub fn try_lock_exclusive_status(f: &File) -> LockTry {
+    lock_try(f.try_lock())
+}
+
+pub fn try_lock_shared_status(f: &File) -> LockTry {
+    lock_try(f.try_lock_shared())
+}
+
 /// Acquires an advisory exclusive lock on `file` with bounded wait and PID-jittered backoff.
+/// Returns `false` without waiting when the filesystem cannot lock.
 pub(crate) fn try_lock_bounded(file: &File, timeout: Duration) -> bool {
-    if file.try_lock().is_ok() {
-        return true;
+    match try_lock_exclusive_status(file) {
+        LockTry::Acquired => return true,
+        LockTry::Unsupported => return false,
+        LockTry::Contended => {}
     }
     let dl = Instant::now() + timeout;
     let jitter_ms = u64::from(std::process::id().wrapping_mul(0x9e37_79b9) & 3);
@@ -580,9 +643,117 @@ pub(crate) fn acquire_swarm_worker_budget(desired_max: usize) -> (usize, Vec<Fil
         if file.metadata().map_or(0, |m| m.len()) == 0 {
             let _ = file.set_len(1);
         }
-        if file.try_lock().is_ok() {
-            held.push(file);
+        match try_lock_exclusive_status(&file) {
+            LockTry::Acquired => held.push(file),
+            // Lockless filesystem: tokens cannot be leased, so grant the full request.
+            LockTry::Unsupported if held.is_empty() => return (desired_max, Vec::new()),
+            LockTry::Contended | LockTry::Unsupported => {}
         }
     }
     (1 + held.len(), held)
+}
+
+/// Spawns `cmd` on Windows with `HANDLE_FLAG_INHERIT` temporarily cleared on the three standard
+/// handles so a detached background child never holds a caller's captured stdout/stderr pipe open.
+#[cfg(windows)]
+pub(crate) fn spawn_without_std_handle_inherit(cmd: &mut std::process::Command) {
+    const STD_IDS: [u32; 3] = [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32];
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    unsafe extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> isize;
+        fn GetHandleInformation(hObject: isize, lpdwFlags: *mut u32) -> i32;
+        fn SetHandleInformation(hObject: isize, dwMask: u32, dwFlags: u32) -> i32;
+    }
+    let mut saved = [(0isize, false); 3];
+    for (slot, id) in saved.iter_mut().zip(STD_IDS) {
+        let h = unsafe { GetStdHandle(id) };
+        if h != 0 && h != -1 {
+            let mut flags = 0u32;
+            if unsafe { GetHandleInformation(h, &mut flags) } != 0
+                && (flags & HANDLE_FLAG_INHERIT) != 0
+                && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) } != 0
+            {
+                *slot = (h, true);
+            }
+        }
+    }
+    let _ = cmd.spawn();
+    for (h, restore) in saved {
+        if restore {
+            unsafe {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (slot, word) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let (x, y) = (w[i - 15], w[i - 2]);
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (k, wi) in SHA256_K.iter().zip(w) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(*k).wrapping_add(wi);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        (h, g, f, e) = (g, f, e, d.wrapping_add(t1));
+        (d, c, b, a) = (c, b, a, t1.wrapping_add(t2));
+    }
+    for (st, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *st = st.wrapping_add(add);
+    }
+}
+
+/// Lowercase hex SHA-256 (FIPS 180-4) of everything `src` yields.
+pub(crate) fn sha256_hex(mut src: impl Read) -> io::Result<String> {
+    const CHUNK: usize = 64 * 1024;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let (mut buf, mut total) = (Vec::with_capacity(CHUNK + 72), 0u64);
+    loop {
+        buf.clear();
+        src.by_ref().take(CHUNK as u64).read_to_end(&mut buf)?;
+        total += buf.len() as u64;
+        let last = buf.len() < CHUNK;
+        if last {
+            buf.push(0x80);
+            while buf.len() % 64 != 56 {
+                buf.push(0);
+            }
+            buf.extend_from_slice(&(total * 8).to_be_bytes());
+        }
+        for block in buf.as_chunks::<64>().0 {
+            sha256_compress(&mut state, block);
+        }
+        if last {
+            return Ok(state.map(|word| format!("{word:08x}")).concat());
+        }
+    }
+}
+
+pub(crate) fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    sha256_hex(File::open(path)?)
 }

@@ -64,6 +64,8 @@ pub enum MetaCmd {
     AuditAgents { fix: bool },
     Stats(crate::stats::StatsAction),
     Cache(CacheAction),
+    Update(Vec<OsString>),
+    AutoUpdate(Vec<OsString>),
     Invalid(&'static str),
 }
 
@@ -127,6 +129,12 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
         }
         b"--cache" if invoked_as_zgit => {
             return CommandRoute::ZgitMeta(parse_cache_meta(&argv[1..]));
+        }
+        b"--update" if invoked_as_zgit => {
+            return CommandRoute::ZgitMeta(MetaCmd::Update(argv[1..].to_vec()));
+        }
+        b"--auto-update" if invoked_as_zgit => {
+            return CommandRoute::ZgitMeta(MetaCmd::AutoUpdate(argv[1..].to_vec()));
         }
         b"--help" | b"-h" if invoked_as_zgit && argv.len() == 1 => {
             return CommandRoute::ZgitMeta(MetaCmd::Help);
@@ -214,6 +222,12 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
             }
             b"--cache" if invoked_as_zgit => {
                 return CommandRoute::ZgitMeta(parse_cache_meta(&argv[idx + 1..]));
+            }
+            b"--update" if invoked_as_zgit => {
+                return CommandRoute::ZgitMeta(MetaCmd::Update(argv[idx + 1..].to_vec()));
+            }
+            b"--auto-update" if invoked_as_zgit => {
+                return CommandRoute::ZgitMeta(MetaCmd::AutoUpdate(argv[idx + 1..].to_vec()));
             }
             _ => return CommandRoute::DirectExec,
         }

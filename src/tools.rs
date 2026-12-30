@@ -84,10 +84,13 @@ pub fn run_meta(cmd: MetaCmd, git_bin: &Path) -> i32 {
                    zgit --audit-agents [--fix]        Check whether `~/.local/bin/git` routes agents through `zgit`\n  \
                    zgit --stats [--enable|--disable|--reset|--json]\n                                     \
                                                       Inspect or toggle local-only usage metrics (off by default)\n  \
+                   zgit --update [--check] [--force]  Install the latest GitHub release (SHA-256 verified)\n  \
+                   zgit --auto-update [on|off|status] Background update check every 24h (on by default)\n  \
                    zgit --zgit-version                Print `zgit` and wrapped stock `git` versions\n\n\
                  ENVIRONMENT:\n  \
                    ZGIT_BYPASS=1                      Bypass acceleration & supervision (`exec` stock `git` directly)\n  \
-                   ZGIT_CACHE_MAX_MB=<MiB>            Cap per-user index cache budget (default: `512`)"
+                   ZGIT_CACHE_MAX_MB=<MiB>            Cap per-user index cache budget (default: `512`)\n  \
+                   ZGIT_NO_AUTO_UPDATE=1              Turn off background updates for this environment"
             );
             0
         }
@@ -98,9 +101,26 @@ pub fn run_meta(cmd: MetaCmd, git_bin: &Path) -> i32 {
         MetaCmd::AuditAgents { fix } => run_audit_agents(git_bin, fix),
         MetaCmd::Stats(act) => crate::stats::run_stats_cli(act),
         MetaCmd::Cache(act) => run_cache_cmd(git_bin, act),
+        MetaCmd::Update(a) => report_outcome(crate::self_update::run_update_cli(&a)),
+        MetaCmd::AutoUpdate(a) => report_outcome(crate::self_update::run_autoupdate_cli(&a)),
         MetaCmd::Invalid(usage) => {
             eprintln!("zgit: invalid arguments\n{usage}");
             2
+        }
+    }
+}
+
+fn report_outcome(res: Result<String, (i32, String)>) -> i32 {
+    match res {
+        Ok(msg) => {
+            if !msg.is_empty() {
+                println!("{msg}");
+            }
+            0
+        }
+        Err((code, msg)) => {
+            eprintln!("zgit: {msg}");
+            code
         }
     }
 }
@@ -144,6 +164,8 @@ fn run_doctor(git_bin: &Path, t: &MetaTarget) -> i32 {
     if let Some(root) = cache_root_dir() {
         println!("  cache directory  : {} (external; never touches .git)", root.display());
     }
+    let exe = env::current_exe().and_then(fs::canonicalize).unwrap_or_default();
+    println!("  auto-update      : {}", crate::self_update::doctor_autoupdate_summary(&exe));
     let Some(repo) = resolve_target_repo(git_bin, t) else {
         let m = "not inside a Git repository (or custom GIT_COMMON_DIR/ceiling active)";
         println!("  repository       : {m}");
@@ -233,7 +255,7 @@ fn run_doctor(git_bin: &Path, t: &MetaTarget) -> i32 {
     let mode = if par_only {
         "parallel multi-core verify (`textconv`/grafts/replace active)"
     } else {
-        "7-domain Bloom + DAG `ZGITIDX1` + stock `git` renderer active"
+        "9-domain Bloom + DAG `ZGITIDX1` + stock `git` renderer active"
     };
     println!("  mode             : {mode}");
     print_comp(repo.worktree_root.as_deref(), is_bare);
@@ -847,11 +869,38 @@ fn cache_status(root: &Path, json: bool) -> i32 {
     0
 }
 
+/// Removes staging folders a killed self-update left behind, returning `(folders, bytes)`.
+pub(crate) fn sweep_stale_update_dirs(root: &Path) -> (usize, u64) {
+    use crate::{self_update::STALE_AFTER, sys::modified_within};
+    fn tree_bytes(dir: &Path) -> u64 {
+        let size = |e: fs::DirEntry| match e.metadata() {
+            Ok(m) if m.is_dir() => tree_bytes(&e.path()),
+            m => m.map_or(0, |m| m.len()),
+        };
+        fs::read_dir(dir).into_iter().flatten().flatten().map(size).sum()
+    }
+    let (mut dirs, mut bytes) = (0usize, 0u64);
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        if e.file_name().as_encoded_bytes().starts_with(b"update-tmp.")
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && modified_within(&e.path(), STALE_AFTER) == Some(false)
+        {
+            let len = tree_bytes(&e.path());
+            if fs::remove_dir_all(e.path()).is_ok() {
+                (dirs, bytes) = (dirs + 1, bytes.saturating_add(len));
+            }
+        }
+    }
+    (dirs, bytes)
+}
+
 fn cache_gc(root: &Path) -> i32 {
     let (mut removed_files, mut reclaimed_bytes, now) = (0usize, 0u64, SystemTime::now());
     let mut reclaim = |p: &Path, len: u64| {
-        reclaimed_bytes = reclaimed_bytes.saturating_add(len);
-        removed_files += usize::from(fs::remove_file(p).is_ok());
+        if fs::remove_file(p).is_ok() {
+            reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+            removed_files += 1;
+        }
     };
     let age_secs = |m: &fs::Metadata| {
         m.modified().ok().and_then(|t| now.duration_since(t).ok()).map_or(0, |d| d.as_secs())
@@ -872,7 +921,7 @@ fn cache_gc(root: &Path) -> i32 {
                 && lf.try_lock().is_ok()
             {
                 reclaim(&p, meta.len());
-                for sub_ext in ["zgmeta", "zgidx.autowarm"] {
+                for sub_ext in ["zgmeta", "zgfp", "zgidx.autowarm"] {
                     let sp = p.with_extension(sub_ext);
                     if let Ok(sm) = fs::metadata(&sp) {
                         reclaim(&sp, sm.len());
@@ -890,7 +939,9 @@ fn cache_gc(root: &Path) -> i32 {
                         let mut m8 = [0u8; 8];
                         std::io::Read::read_exact(&mut wf, &mut m8).is_err() || &m8 != WALK_MAGIC
                     }));
-            let orphan_meta = age >= 300 && ext == "zgmeta" && !p.with_extension("zgidx").exists();
+            let orphan_meta = age >= 300
+                && matches!(ext, "zgmeta" | "zgfp")
+                && !p.with_extension("zgidx").exists();
             if (age >= 300 && is_tmp) || bad_walk || orphan_meta {
                 reclaim(&p, meta.len());
             }
@@ -914,9 +965,12 @@ fn cache_gc(root: &Path) -> i32 {
         }
         drop(lock_guard);
     }
+    let (stage_dirs, stage_bytes) = sweep_stale_update_dirs(root);
     let (lru_files, lru_bytes) = enforce_cache_budget(root);
-    let (rf, mb) =
-        (removed_files.saturating_add(lru_files), mib(reclaimed_bytes.saturating_add(lru_bytes)));
+    let (rf, mb) = (
+        removed_files + stage_dirs + lru_files,
+        mib(reclaimed_bytes.saturating_add(stage_bytes).saturating_add(lru_bytes)),
+    );
     println!("zgit cache gc: removed {rf} stale/orphaned file(s), reclaimed {mb:.2} MiB");
     0
 }

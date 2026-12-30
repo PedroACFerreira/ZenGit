@@ -338,7 +338,7 @@ impl MappedIndex {
         {
             let fb_probe =
                 self.fallback_probe_for_walk(&walk_cids, no_merges, plan, false, icase_regex);
-            return Some((Vec::new(), 0, fb_probe, had_commits));
+            return (!self.has_corrupt_block()).then_some((Vec::new(), 0, fb_probe, had_commits));
         }
         if !any_merge || full_history_linear_only {
             if cand_cids.len() > 1 && saw_ts_tie {
@@ -351,7 +351,7 @@ impl MappedIndex {
             for cid in cand_cids {
                 self.push_cand_oid(cid, &mut cand_words, &mut out);
             }
-            return Some((out, cand_words, None, had_commits));
+            return (!self.has_corrupt_block()).then_some((out, cand_words, None, had_commits));
         }
         if !can_treesame_walk {
             return None;
@@ -447,7 +447,7 @@ impl MappedIndex {
             .is_empty()
             .then(|| self.fallback_probe_for_walk(&walk_cids, false, plan, false, icase_regex))
             .flatten();
-        Some((p0_oids, p0_words, fb_probe, had_commits))
+        (!self.has_corrupt_block()).then_some((p0_oids, p0_words, fb_probe, had_commits))
     }
 
     pub fn filter_cached_path_head_walk(
@@ -572,6 +572,9 @@ impl MappedIndex {
 
         let fb_probe = probe_tracker.finish();
         if cand_cids.is_empty() || !any_merge || spec.follow {
+            if self.has_corrupt_block() {
+                return PathWalkResult::FallbackStage1;
+            }
             let p = linear_oids.is_empty().then_some(fb_probe).flatten();
             return PathWalkResult::Filtered(linear_oids, cand_words, p);
         }
@@ -591,6 +594,9 @@ impl MappedIndex {
                     return PathWalkResult::FallbackStage1;
                 }
                 if p0_raw == NONE_CID {
+                    if self.has_corrupt_block() {
+                        return PathWalkResult::FallbackStage1;
+                    }
                     let p = p0_oids.is_empty().then_some(fb_probe).flatten();
                     return PathWalkResult::Filtered(p0_oids, p0_words, p);
                 }
@@ -741,7 +747,11 @@ impl MappedIndex {
                 }
             }
             if surviving.is_empty() {
-                return PathWalkResult::Filtered(Vec::new(), 0, fb_probe);
+                return if self.has_corrupt_block() {
+                    PathWalkResult::FallbackStage1
+                } else {
+                    PathWalkResult::Filtered(Vec::new(), 0, fb_probe)
+                };
             }
             if surviving.len() <= 1
                 || (!has_cand_inversion && !surviving.windows(2).any(|w| w[0].0 == w[1].0))
@@ -750,7 +760,11 @@ impl MappedIndex {
                 for &(_, cid) in &surviving {
                     self.push_cand_oid(cid, &mut out_words, &mut out_oids);
                 }
-                return PathWalkResult::Filtered(out_oids, out_words, None);
+                return if self.has_corrupt_block() {
+                    PathWalkResult::FallbackStage1
+                } else {
+                    PathWalkResult::Filtered(out_oids, out_words, None)
+                };
             }
         } else if repo_has_bdat {
             return PathWalkResult::PreferNativeBdat;
@@ -877,11 +891,11 @@ impl MappedIndex {
         })();
 
         match pq_res {
-            Some((o, w)) => {
+            Some((o, w)) if !self.has_corrupt_block() => {
                 let p = o.is_empty().then_some(fb_probe).flatten();
                 PathWalkResult::Filtered(o, w, p)
             }
-            None => PathWalkResult::FallbackStage1,
+            _ => PathWalkResult::FallbackStage1,
         }
     }
 }

@@ -111,7 +111,7 @@ impl MappedIndex {
         };
         let in_stop_anc = |cid: usize| stop_anc.as_deref().is_some_and(|anc| bit_test(anc, cid));
         if in_stop_anc(start_cid) {
-            return Some((start_cid, true));
+            return (!self.has_corrupt_block()).then_some((start_cid, true));
         }
         let words = self.words_slice();
         let (mut cur, mut hit_stop, mut steps) = (start_cid, false, 0usize);
@@ -144,7 +144,7 @@ impl MappedIndex {
     }
 
     pub fn is_ancestor(&self, anc_cid: usize, desc_cid: usize) -> Option<bool> {
-        if anc_cid >= self.num_commits || desc_cid >= self.num_commits {
+        if anc_cid >= self.num_commits || desc_cid >= self.num_commits || self.has_corrupt_block() {
             return None;
         }
         if anc_cid == desc_cid {
@@ -152,6 +152,9 @@ impl MappedIndex {
         }
         let (_, _, anc_ts, anc_gen) = self.graph_gen_at(anc_cid);
         let desc_gen = self.graph_gen_at(desc_cid).3;
+        if self.has_corrupt_block() {
+            return None;
+        }
         if anc_gen > 0 && desc_gen > 0 && desc_gen <= anc_gen {
             return Some(false);
         }
@@ -159,7 +162,7 @@ impl MappedIndex {
         let (mut seen, mut stack) = (HashSet::from([desc_cid as u32]), vec![desc_cid]);
         while let Some(u) = stack.pop() {
             if u == anc_cid {
-                return Some(true);
+                return (!self.has_corrupt_block()).then_some(true);
             }
             let (p0, p1, u_ts, u_gen) = self.graph_gen_at(u);
             if (p0 & PARENT_UNINDEXED_BIT) != 0 || (p1 & PARENT_UNINDEXED_BIT) != 0 {
@@ -172,7 +175,7 @@ impl MappedIndex {
                 if p != NONE_CID {
                     let pc = self.checked_cid(p)?;
                     if pc == anc_cid {
-                        return Some(true);
+                        return (!self.has_corrupt_block()).then_some(true);
                     }
                     let pc_gen = self.graph_gen_at(pc).3;
                     if (anc_gen == 0 || pc_gen == 0 || pc_gen > anc_gen) && seen.insert(pc as u32) {
@@ -181,10 +184,13 @@ impl MappedIndex {
                 }
             }
         }
-        Some(false)
+        (!self.has_corrupt_block()).then_some(false)
     }
 
     pub(super) fn collect_ancestors_from(&self, roots: &[usize]) -> Option<Vec<u64>> {
+        if self.has_corrupt_block() {
+            return None;
+        }
         let mut seen = vec![0u64; self.num_commits.div_ceil(64)];
         let mut stack = Vec::with_capacity(roots.len().max(16));
         for &r in roots {
@@ -209,7 +215,7 @@ impl MappedIndex {
                 }
             }
         }
-        Some(seen)
+        (!self.has_corrupt_block()).then_some(seen)
     }
 
     #[inline]
@@ -226,14 +232,14 @@ impl MappedIndex {
         c1: usize,
         c2: usize,
     ) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
-        if c1 >= self.num_commits || c2 >= self.num_commits {
+        if c1 >= self.num_commits || c2 >= self.num_commits || self.has_corrupt_block() {
             return None;
         }
         if c1 == c2 {
             return Some((Vec::new(), Vec::new(), vec![c1]));
         }
         if let Some(fast) = self.paint_symdiff_and_bases_gen(c1, c2) {
-            return Some(fast);
+            return (!self.has_corrupt_block()).then_some(fast);
         }
         let (a1, a2) = (self.collect_ancestors_bitset(c1)?, self.collect_ancestors_bitset(c2)?);
         let nwords = a1.len();
@@ -247,7 +253,7 @@ impl MappedIndex {
             any_common |= common[i] != 0;
         }
         if !any_common {
-            return Some((left_only, right_only, Vec::new()));
+            return (!self.has_corrupt_block()).then_some((left_only, right_only, Vec::new()));
         }
         let (mut dominated, mut stack) = (vec![0u64; nwords], Vec::new());
         let mark_parents = |u: usize, dom: &mut [u64], st: &mut Vec<usize>| -> Option<()> {
@@ -277,7 +283,7 @@ impl MappedIndex {
         for wi in 0..nwords {
             push_word_cids(common[wi] & !dominated[wi], wi, &mut bases);
         }
-        Some((left_only, right_only, bases))
+        (!self.has_corrupt_block()).then_some((left_only, right_only, bases))
     }
 
     fn paint_symdiff_and_bases_gen(
@@ -291,7 +297,7 @@ impl MappedIndex {
         const POPPED: u8 = 8;
 
         let (g1, g2) = (self.graph_gen_at(c1).3, self.graph_gen_at(c2).3);
-        if g1 == 0 || g2 == 0 {
+        if g1 == 0 || g2 == 0 || self.has_corrupt_block() {
             return None;
         }
         let mut paint: HashMap<usize, u8> = HashMap::from([(c1, LEFT), (c2, RIGHT)]);
@@ -346,22 +352,35 @@ impl MappedIndex {
                 }
             }
         }
-        Some((left_only, right_only, bases))
+        (!self.has_corrupt_block()).then_some((left_only, right_only, bases))
     }
 
     pub fn merge_bases(&self, c1: usize, c2: usize, want_all: bool) -> Option<Vec<Oid20>> {
         let (_, _, base_cids) = self.symdiff_and_bases_cids(c1, c2)?;
         if base_cids.len() <= 1 {
-            return Some(base_cids.into_iter().map(|c| self.oid_at(c)).collect());
+            return base_cids
+                .into_iter()
+                .map(|c| self.checked_oid_at(c))
+                .collect::<Option<Vec<_>>>()
+                .filter(|_| !self.has_corrupt_block());
         }
         if !want_all {
             return None;
         }
         let mut bases: Vec<(u64, usize)> =
             base_cids.into_iter().map(|c| (self.graph_at(c).2, c)).collect();
+        if self.has_corrupt_block() {
+            return None;
+        }
         bases.sort_by_key(|a| Reverse(a.0));
-        (!bases.windows(2).any(|w| w[0].0 == w[1].0))
-            .then(|| bases.into_iter().map(|(_, c)| self.oid_at(c)).collect())
+        if bases.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        bases
+            .into_iter()
+            .map(|(_, c)| self.checked_oid_at(c))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| !self.has_corrupt_block())
     }
 
     pub fn tips_merged_into_target(
@@ -369,10 +388,16 @@ impl MappedIndex {
         target_cid: usize,
         tip_cids: &[usize],
     ) -> Option<Vec<bool>> {
-        if target_cid >= self.num_commits || tip_cids.iter().any(|&t| t >= self.num_commits) {
+        if target_cid >= self.num_commits
+            || tip_cids.iter().any(|&t| t >= self.num_commits)
+            || self.has_corrupt_block()
+        {
             return None;
         }
         let target_gen = self.graph_gen_at(target_cid).3;
+        if self.has_corrupt_block() {
+            return None;
+        }
         if target_gen > 0 {
             let mut min_gen = u32::MAX;
             let mut all_have_gen = true;
@@ -387,6 +412,9 @@ impl MappedIndex {
                         min_gen = min_gen.min(tg);
                     }
                 }
+            }
+            if self.has_corrupt_block() {
+                return None;
             }
             if all_have_gen {
                 if min_gen == u32::MAX {
@@ -424,12 +452,13 @@ impl MappedIndex {
                     }
                 }
                 if !aborted {
-                    return Some(tip_cids.iter().map(|&t| seen.contains(&(t as u32))).collect());
+                    return (!self.has_corrupt_block())
+                        .then(|| tip_cids.iter().map(|&t| seen.contains(&(t as u32))).collect());
                 }
             }
         }
         let anc = self.collect_ancestors_bitset(target_cid)?;
-        Some(tip_cids.iter().map(|&t| bit_test(&anc, t)).collect())
+        (!self.has_corrupt_block()).then(|| tip_cids.iter().map(|&t| bit_test(&anc, t)).collect())
     }
 
     pub fn symdiff_may_match_pickaxe(
@@ -441,7 +470,7 @@ impl MappedIndex {
         copies_or_rewrites: bool,
         is_grep_g: bool,
     ) -> Option<bool> {
-        if c1 >= self.num_commits || c2 >= self.num_commits {
+        if c1 >= self.num_commits || c2 >= self.num_commits || self.has_corrupt_block() {
             return None;
         }
         if c1 == c2 {
@@ -455,7 +484,8 @@ impl MappedIndex {
                     .is_some_and(|keep| !keep.iter().any(|&k| k))
         };
         if copies_or_rewrites || is_grep_g {
-            return Some(!snapshot_proves_absent(if copies_or_rewrites { None } else { path_set }));
+            let absent = snapshot_proves_absent(if copies_or_rewrites { None } else { path_set });
+            return (!self.has_corrupt_block()).then_some(!absent);
         }
         let (left_only, right_only, _) = self.symdiff_and_bases_cids(c1, c2)?;
         let words = self.words_slice();
@@ -465,7 +495,8 @@ impl MappedIndex {
                 || (path_set.is_none_or(|ps| self.commit_matches_path_set(cid, words, ps))
                     && self.commit_matches(cid, words, Some(&probe), false, icase_regex))
             {
-                return Some(!snapshot_proves_absent(None));
+                let absent = snapshot_proves_absent(None);
+                return (!self.has_corrupt_block()).then_some(!absent);
             }
         }
         (!self.has_corrupt_block()).then_some(false)
@@ -478,7 +509,7 @@ impl MappedIndex {
         c2: usize,
         copies_or_rewrites: bool,
     ) -> bool {
-        if c1 >= self.num_commits || c2 >= self.num_commits {
+        if c1 >= self.num_commits || c2 >= self.num_commits || self.has_corrupt_block() {
             return false;
         }
         if c1 == c2 {
@@ -506,9 +537,11 @@ impl MappedIndex {
                 return true;
             }
         }
+        let (Some(o1), Some(o2)) = (self.checked_oid_at(c1), self.checked_oid_at(c2)) else {
+            return false;
+        };
         let Some(odb) = GitOdb::open_fast(&repo.common_git_dir) else { return false };
-        let (Some(t1), Some(t2)) =
-            (odb.read_tree_oid_fast(&self.oid_at(c1)), odb.read_tree_oid_fast(&self.oid_at(c2)))
+        let (Some(t1), Some(t2)) = (odb.read_tree_oid_fast(&o1), odb.read_tree_oid_fast(&o2))
         else {
             return false;
         };
@@ -600,7 +633,7 @@ impl MappedIndex {
             }
             out.push(state[q] == 2);
         }
-        Some(out)
+        (!self.has_corrupt_block()).then_some(out)
     }
 
     pub fn tips_containing_target(
@@ -608,11 +641,14 @@ impl MappedIndex {
         target_cid: usize,
         tip_cids: &[usize],
     ) -> Option<Vec<bool>> {
-        if target_cid >= self.num_commits {
+        if target_cid >= self.num_commits || self.has_corrupt_block() {
             return None;
         }
         let monotonic = (self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0;
         let (_, _, target_ts, target_gen) = self.graph_gen_at(target_cid);
+        if self.has_corrupt_block() {
+            return None;
+        }
         let mut state = vec![0u8; self.num_commits];
         state[target_cid] = 2;
         self.eval_ancestral_predicate(tip_cids, &mut state, |_, u_ts, u_gen| {

@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    auth::{cache_secret_for_file, sidecar_body_tag},
+    auth::{cache_secret_for_file, sidecar_body_tag, siphash24_keyed},
     odb::{Oid20, ZERO_OID},
     sys::{
         atomic_write_private, create_private_dir_all, is_removable_mount_path, le_u32, le_u64,
@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::{FORMAT_VERSION, MAGIC, META_MAGIC, MappedIndex, RepoContext, WALK_MAGIC};
+use super::{FORMAT_VERSION, FP_MAGIC, MAGIC, META_MAGIC, MappedIndex, RepoContext, WALK_MAGIC};
 
 pub struct ZgidxHeaderSummary {
     pub version: Option<u32>,
@@ -128,6 +128,47 @@ fn read_repo_meta_sidecar(cache_path: &Path) -> Option<PathBuf> {
     let (heap, payload_end) = read_repo_meta_bytes(cache_path, &mut stack)?;
     let src: &[u8] = if heap.is_empty() { &stack } else { &heap };
     path_from_os_bytes(&src[40..payload_end])
+}
+
+pub(super) fn has_verified_fp_sidecar(
+    cache_path: &Path,
+    zgidx_header_tag: u64,
+    cg_fp: u32,
+    shallow_fp: u32,
+) -> bool {
+    let fp_path = cache_path.with_extension("zgfp");
+    let Some(mut file) = open_private_ro(&fp_path) else { return false };
+    let mut buf = [0u8; 32];
+    if file.read_exact(&mut buf).is_err() || file.read(&mut [0u8; 1]).ok() != Some(0) {
+        return false;
+    }
+    if &buf[0..8] != FP_MAGIC
+        || le_u64(&buf, 8) != zgidx_header_tag
+        || le_u32(&buf, 16) != cg_fp
+        || le_u32(&buf, 20) != shallow_fp
+    {
+        return false;
+    }
+    cache_secret_for_file(&fp_path)
+        .is_some_and(|secret| siphash24_keyed(&secret, &buf[0..24]) == le_u64(&buf, 24))
+}
+
+pub(super) fn write_verified_fp_sidecar(
+    cache_path: &Path,
+    zgidx_header_tag: u64,
+    cg_fp: u32,
+    shallow_fp: u32,
+) {
+    let fp_path = cache_path.with_extension("zgfp");
+    let Some(secret) = cache_secret_for_file(&fp_path) else { return };
+    let mut buf = [0u8; 32];
+    buf[0..8].copy_from_slice(FP_MAGIC);
+    buf[8..16].copy_from_slice(&zgidx_header_tag.to_le_bytes());
+    buf[16..20].copy_from_slice(&cg_fp.to_le_bytes());
+    buf[20..24].copy_from_slice(&shallow_fp.to_le_bytes());
+    let mac = siphash24_keyed(&secret, &buf[0..24]);
+    buf[24..32].copy_from_slice(&mac.to_le_bytes());
+    let _ = atomic_write_private(&fp_path, "zgfp", &buf, false);
 }
 
 #[inline]
@@ -296,7 +337,7 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
             total_bytes = total_bytes.saturating_sub(len);
             reclaimed = reclaimed.saturating_add(len);
             removed_files += 1;
-            for sub_ext in ["zgmeta", "zgidx.autowarm"] {
+            for sub_ext in ["zgmeta", "zgfp", "zgidx.autowarm"] {
                 let sp = p.with_extension(sub_ext);
                 if let Ok(sm) = fs::metadata(&sp) {
                     reclaimed = reclaimed.saturating_add(sm.len());
@@ -309,9 +350,10 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
 }
 
 pub(super) fn sweep_stale_cache_temps(dir: &Path) {
-    const TMP_PATS: [&[u8]; 7] = [
+    const TMP_PATS: [&[u8]; 8] = [
         b".zgidx.tmp.",
         b".zgmeta.tmp.",
+        b".zgfp.tmp.",
         b".zgwalk.tmp.",
         b".flight.tmp.",
         b".key.tmp.",
@@ -365,6 +407,7 @@ fn remove_unlocked_zgidx(p: &Path) -> bool {
     {
         let _ = fs::remove_file(p);
         let _ = fs::remove_file(p.with_extension("zgmeta"));
+        let _ = fs::remove_file(p.with_extension("zgfp"));
         let _ = fs::remove_file(p.with_extension("zgidx.autowarm"));
         return true;
     }
@@ -477,12 +520,14 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
                 Ok(())
             });
         }
+        #[cfg(unix)]
+        let _ = cmd.spawn();
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0240);
+            crate::sys::spawn_without_std_handle_inherit(&mut cmd);
         }
-        let _ = cmd.spawn();
     }
     #[cfg(not(any(unix, windows)))]
     let _ = (git_bin, repo);

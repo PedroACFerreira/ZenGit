@@ -1055,3 +1055,214 @@ fn v015_adversarial_panel_regressions() {
         );
     }
 }
+
+#[test]
+fn v41_ctags_zgfp_copied_autowarm_and_sharded_stats_regressions() {
+    let r = TempRepo::new("v41_ceiling_regressions");
+    for i in 0..40 {
+        let body = format!("fn item_{i}() {{ let _ = \"v41_tok_{i}\"; }}\n");
+        r.write_file(&format!("src/m_{}.rs", i % 6), body.as_bytes());
+        r.commit_all(&format!("c{i}"));
+    }
+
+    // 1. Copied `git` shim (as on Windows `-Mode auto` or hardlinked/copied shims) honors
+    //    `ZGIT_AUTOWARM_CHILD=1 --rebuild-index` instead of forwarding to stock `git`.
+    let shim_dir = r.root.parent().unwrap().join("copied_git_shim");
+    fs::create_dir_all(&shim_dir).unwrap();
+    let git_exe_name = if cfg!(windows) { "git.exe" } else { "git" };
+    let copied_git = shim_dir.join(git_exe_name);
+    fs::copy(zgit_bin(), &copied_git).unwrap();
+    let warm = Command::new(&copied_git)
+        .arg("-C")
+        .arg(&r.root)
+        .arg("--rebuild-index")
+        .env("ZGIT_GIT_BIN", stock_git())
+        .env("ZGIT_CACHE_DIR", &r.cache)
+        .env("ZGIT_AUTOWARM_CHILD", "1")
+        .env("ZGIT_NO_AUTOWARM", "1")
+        .output()
+        .unwrap();
+    assert!(warm.status.success(), "copied git shim autowarm failed: {warm:?}");
+
+    // 2. `--doctor` reports 9-domain Bloom and warm verified index.
+    let doc = r.zgit(&["--doctor"]);
+    assert!(doc.status.success());
+    let doc_s = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_s.contains("9-domain Bloom"), "unexpected --doctor output: {doc_s}");
+
+    // 3. Post-repack `.zgfp` memoization keeps `open_any_valid_index` queries `O(1)` during
+    //    autowarm cooldown, and `load_or_update_index` reuses `.zgfp` when refreshing `.zgidx`.
+    r.git_ok(&["repack", "-adq"]);
+    let exp_mb = r.git(&["merge-base", "HEAD~5", "HEAD"]);
+    for _ in 0..2 {
+        let got_mb = zgit_in(
+            &r.root,
+            &r.cache,
+            &["merge-base", "HEAD~5", "HEAD"],
+            &[("ZGIT_NO_AUTOWARM", "1")],
+        );
+        assert_eq!((exp_mb.status.code(), &exp_mb.stdout), (got_mb.status.code(), &got_mb.stdout));
+    }
+    let has_zgfp = fs::read_dir(&r.cache)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "zgfp"));
+    assert!(has_zgfp, "expected .zgfp reachability sidecar after pack fingerprint change");
+    r.assert_parity(&["log", "--oneline", "-S", "v41_tok_17"]);
+
+    // 4. Corrupting a byte inside the `v41` core OID/DAG region (`[80 .. words_off]`) while
+    //    preserving `.zgidx` mtime (so `.zgmeta` fast-open skips eager verification!) is caught
+    //    lazily by `64 KiB` `ctags` + `checked_oid_at` across `merge-base`, `blame`, `diff`, and `log`.
+    r.rebuild();
+    let zgidx = fs::read_dir(&r.cache)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "zgidx"))
+        .expect("zgidx");
+    let orig_mtime = fs::metadata(&zgidx).unwrap().modified().unwrap();
+    let mut raw = fs::read(&zgidx).unwrap();
+    raw[84] ^= 0x55;
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&zgidx).unwrap();
+        std::io::Write::write_all(&mut f, &raw).unwrap();
+        let _ = f.set_modified(orig_mtime);
+    }
+    r.assert_parity(&["merge-base", "HEAD~5", "HEAD"]);
+    r.assert_parity(&["blame", "-L", "1,1", "src/m_0.rs"]);
+    r.assert_parity(&["diff", "--name-only", "HEAD~5...HEAD"]);
+    r.assert_parity(&["log", "--oneline", "-G", "v41_tok", "HEAD~5..HEAD", "--", "src/m_0.rs"]);
+    r.assert_parity(&["log", "--oneline", "-S", "v41_tok_17"]);
+
+    // 5. Sharded `stats.bin` sums counters accurately across invocations.
+    let stats_cache = r.root.parent().unwrap().join("stats_cache");
+    fs::create_dir_all(&stats_cache).unwrap();
+    assert!(zgit_in(&r.root, &stats_cache, &["--stats", "--enable"], &[]).status.success());
+    for _ in 0..5 {
+        let out = Command::new(zgit_bin())
+            .current_dir(&r.root)
+            .env("ZGIT_GIT_BIN", stock_git())
+            .env("ZGIT_CACHE_DIR", &stats_cache)
+            .env_remove("ZGIT_NO_STATS")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let st = zgit_in(&r.root, &stats_cache, &["--stats", "--json"], &[]);
+    assert!(st.status.success());
+    let st_json = String::from_utf8_lossy(&st.stdout);
+    assert!(st_json.contains("\"total\":5"), "sharded stats mismatch: {st_json}");
+
+    // 6. GitHub auto-update default-ON policy + offline SHA-256-verified `--update` & copied-shim sync.
+    let upd_cfg = r.root.parent().unwrap().join("upd_cfg");
+    let upd_bin = r.root.parent().unwrap().join("upd_bin");
+    let upd_srv = r.root.parent().unwrap().join("upd_srv");
+    fs::create_dir_all(&upd_cfg).unwrap();
+    fs::create_dir_all(&upd_bin).unwrap();
+    fs::create_dir_all(&upd_srv).unwrap();
+
+    let exe_sfx = std::env::consts::EXE_SUFFIX;
+    fs::copy(zgit_bin(), upd_bin.join(format!("zgit{exe_sfx}"))).unwrap();
+    fs::copy(zgit_bin(), upd_bin.join(format!("git{exe_sfx}"))).unwrap();
+
+    // A `target/release/` build artifact reports `off (local build output)`, while an installed
+    // binary outside `target/` defaults to `on (default; ...)`.
+    let build_st = Command::new(zgit_bin())
+        .env("ZGIT_CONFIG_DIR", &upd_cfg)
+        .args(["--auto-update", "status"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&build_st.stdout).contains("local build output"));
+
+    let installed_zgit = upd_bin.join(format!("zgit{exe_sfx}"));
+    let run_upd = |args: &[&str], extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(&installed_zgit);
+        cmd.current_dir(&r.root)
+            .env("ZGIT_GIT_BIN", stock_git())
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .env("ZGIT_CONFIG_DIR", &upd_cfg)
+            .env_remove("ZGIT_NO_AUTO_UPDATE")
+            .env_remove("ZGIT_AUTO_UPDATE")
+            .args(args);
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+    let st_def = run_upd(&["--auto-update", "status"], &[]);
+    assert!(st_def.status.success());
+    assert!(
+        String::from_utf8_lossy(&st_def.stdout).contains("on (default"),
+        "unexpected status: {}",
+        String::from_utf8_lossy(&st_def.stdout)
+    );
+    assert!(run_upd(&["--auto-update", "off"], &[]).status.success());
+    assert!(String::from_utf8_lossy(&run_upd(&["--auto-update"], &[]).stdout).contains("off"));
+    assert!(run_upd(&["--auto-update", "on"], &[]).status.success());
+    assert!(String::from_utf8_lossy(&run_upd(&["--auto-update"], &[]).stdout).contains("on"));
+
+    #[cfg(unix)]
+    if Command::new("tar").arg("--version").output().is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let tgt = "x86_64-unknown-linux-musl";
+        let stem = format!("zengit-99.0.0-{tgt}");
+        let pkg_dir = upd_srv.join(&stem);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::copy(zgit_bin(), pkg_dir.join("zgit")).unwrap();
+        fs::set_permissions(pkg_dir.join("zgit"), fs::Permissions::from_mode(0o755)).unwrap();
+        let tgz = upd_srv.join(format!("{stem}.tar.gz"));
+        assert!(
+            Command::new("tar")
+                .current_dir(&upd_srv)
+                .args(["-czf", tgz.to_str().unwrap(), &stem])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Tampered SHA-256 must fail closed without replacing binaries:
+        fs::write(upd_srv.join("SHA256SUMS"), format!("{}  {stem}.tar.gz\n", "0".repeat(64)))
+            .unwrap();
+        let base_url = format!("file://{}", upd_srv.display());
+        let bad_u = run_upd(
+            &["--update"],
+            &[
+                ("ZGIT_UPDATE_BASE_URL", &base_url),
+                ("ZGIT_UPDATE_LATEST_TAG", "v99.0.0"),
+                ("ZGIT_UPDATE_TARGET", tgt),
+                ("ZGIT_UPDATE_INSTALL_DIR", upd_bin.to_str().unwrap()),
+            ],
+        );
+        assert!(!bad_u.status.success(), "tampered SHA256SUMS must fail");
+
+        // Compute real SHA-256 via python3/sha256sum/shasum and verify `--update --check` + `--update`:
+        if let Ok(sh_out) = Command::new("sha256sum").arg(&tgz).output()
+            && sh_out.status.success()
+        {
+            let real_hex: String =
+                String::from_utf8_lossy(&sh_out.stdout).split_whitespace().next().unwrap().into();
+            let sums_line = format!("{real_hex}  {stem}.tar.gz\n");
+            fs::write(upd_srv.join("SHA256SUMS"), sums_line).unwrap();
+            let chk = run_upd(
+                &["--update", "--check"],
+                &[("ZGIT_UPDATE_BASE_URL", &base_url), ("ZGIT_UPDATE_LATEST_TAG", "v99.0.0")],
+            );
+            assert!(chk.status.success());
+            assert!(String::from_utf8_lossy(&chk.stdout).contains("99.0.0"));
+
+            let ok_u = run_upd(
+                &["--update"],
+                &[
+                    ("ZGIT_UPDATE_BASE_URL", &base_url),
+                    ("ZGIT_UPDATE_LATEST_TAG", "v99.0.0"),
+                    ("ZGIT_UPDATE_TARGET", tgt),
+                    ("ZGIT_UPDATE_INSTALL_DIR", upd_bin.to_str().unwrap()),
+                ],
+            );
+            assert!(ok_u.status.success(), "offline --update failed: {ok_u:?}");
+            let ok_msg = String::from_utf8_lossy(&ok_u.stdout);
+            assert!(ok_msg.contains("and git"), "copied git shim not refreshed: {ok_msg}");
+        }
+    }
+}

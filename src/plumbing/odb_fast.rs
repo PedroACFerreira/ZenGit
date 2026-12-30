@@ -823,7 +823,8 @@ fn render_tree_diff_names(
     }
 
     let copy_limit_may_warn = repo.cfg.renames_copies && adds > 0 && {
-        let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(1000);
+        // 400 is the Git `< 2.34` default (newer: 1000): defer whenever any Git could warn.
+        let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(400);
         lim <= 0 || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
     };
     let rename_may_change = (adds > 0 && dels > 0)
@@ -1012,7 +1013,9 @@ pub(super) fn try_accel_diff_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
             let m = open_index_or_autowarm(git_bin, &repo)?;
             let (ca, cb) = (m.resolve_rev_cid(&repo, ls)?, m.resolve_rev_cid(&repo, rs)?);
             let bases = m.merge_bases(ca, cb, false)?;
-            (bases.len() == 1).then_some((bases[0], m.oid_at(cb)))?
+            (bases.len() == 1).then_some(())?;
+            let oid_b = m.checked_oid_at(cb)?;
+            (!m.has_corrupt_block()).then_some((bases[0], oid_b))?
         } else {
             (repo.resolve_rev_to_oid(&odb, ls)?, repo.resolve_rev_to_oid(&odb, rs)?)
         }

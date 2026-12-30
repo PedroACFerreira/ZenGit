@@ -3,6 +3,9 @@
 set -euo pipefail
 
 AUTO_WIRE=0
+AUTO_UPDATE_EXPLICIT=0
+if [[ -n "${ZGIT_AUTO_UPDATE:-}" ]]; then AUTO_UPDATE_EXPLICIT=1; fi
+AUTO_UPDATE="${ZGIT_AUTO_UPDATE:-on}"
 NATIVE_CPU=0
 DO_UNINSTALL=0
 DRY_RUN=0
@@ -22,28 +25,38 @@ Usage:
   ./scripts/install.sh [OPTIONS]
 
 Modes & Options:
-  (no flags)          Install `zgit` side-by-side into <prefix>/zgit (leaves `git` untouched)
-  --auto              Also wire <prefix>/git -> zgit (backs up any existing <prefix>/git to git.bak-pre-zgit)
-  --prefix <DIR>      Target bin directory (default: ~/.local/bin)
-  --native            Compile with `-C target-cpu=native` when building from source
-  --uninstall         Remove <prefix>/git (only if managed by zgit), restore backup if present, and remove zgit
-  --dry-run           Print planned actions without modifying the filesystem
-  -h, --help          Show this help
+  (no flags)              Install `zgit` side-by-side into <prefix>/zgit (leaves `git` untouched)
+  --auto                  Also wire <prefix>/git -> zgit (backs up any existing <prefix>/git to git.bak-pre-zgit)
+  --auto-update <on|off>  Automatic 24h GitHub Release updates (`on`, default) or opt out (`off` / `--no-auto-update`)
+  --no-auto-update        Disable automatic 24h GitHub Release updates (can also toggle via `zgit --auto-update off`)
+  --prefix <DIR>          Target bin directory (default: ~/.local/bin)
+  --native                Compile with `-C target-cpu=native` when building from source
+  --uninstall             Remove <prefix>/git (only if managed by zgit), restore backup if present, and remove zgit
+  --dry-run               Print planned actions without modifying the filesystem
+  -h, --help              Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
-  case "$1" in --prefix=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
+  case "$1" in --prefix=*|--auto-update=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
   case "$1" in
-    --auto)      AUTO_WIRE=1; shift ;;
-    --native)    NATIVE_CPU=1; shift ;;
-    --uninstall) DO_UNINSTALL=1; shift ;;
-    --dry-run)   DRY_RUN=1; shift ;;
-    --prefix)    require_opt_val "$@"; PREFIX="$2"; shift 2 ;;
-    -h|--help)   usage; exit 0 ;;
-    *)           die2 "unknown option '$1' (try --help)" ;;
+    --auto)            AUTO_WIRE=1; shift ;;
+    --auto-update)     require_opt_val "$@"; AUTO_UPDATE="$2"; AUTO_UPDATE_EXPLICIT=1; shift 2 ;;
+    --no-auto-update)  AUTO_UPDATE="off"; AUTO_UPDATE_EXPLICIT=1; shift ;;
+    --native)          NATIVE_CPU=1; shift ;;
+    --uninstall)       DO_UNINSTALL=1; shift ;;
+    --dry-run)         DRY_RUN=1; shift ;;
+    --prefix)          require_opt_val "$@"; PREFIX="$2"; shift 2 ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 die2 "unknown option '$1' (try --help)" ;;
   esac
 done
+
+case "$AUTO_UPDATE" in
+  1|true|TRUE|on|ON|yes|YES|enable|enabled) AUTO_UPDATE="on" ;;
+  0|false|FALSE|off|OFF|no|NO|disable|disabled) AUTO_UPDATE="off" ;;
+  *) die2 "invalid --auto-update '$AUTO_UPDATE' (expected on or off)" ;;
+esac
 
 [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" && "$HOME" != *$'\n'* ]] || die2 "HOME must be set to a valid absolute user directory"
 [[ "$PREFIX" != "__ZGIT_DEFAULT_PREFIX__" ]] || PREFIX="$HOME/.local/bin"
@@ -62,28 +75,38 @@ normalize_abs_path() {
 }
 
 resolve_physical_abs_path() {
-  local cur="$1" tail="" base phys
+  local cur="$1" tail="" base phys _hops=0
   while [[ "$cur" != "/" && ! -e "$cur" && ! -L "$cur" ]]; do
     base="${cur##*/}"
     tail="/${base}${tail}"
     cur="${cur%/*}"
     [[ -n "$cur" ]] || cur="/"
   done
-  if [[ -d "$cur" ]]; then
-    phys="$(cd -P "$cur" 2>/dev/null && pwd -P)" || phys="$cur"
-  elif [[ -L "$cur" ]]; then
-    local parent="${cur%/*}" leaf="${cur##*/}" tgt
+  while [[ -L "$cur" && "$_hops" -lt 16 ]]; do
+    local parent="${cur%/*}" tgt
     [[ -n "$parent" ]] || parent="/"
     tgt="$(readlink "$cur" 2>/dev/null || true)"
-    if [[ -n "$tgt" ]]; then
-      if [[ "$tgt" == /* ]]; then
-        phys="$(normalize_abs_path "$tgt")"
-      else
-        phys="$(normalize_abs_path "${parent}/${tgt}")"
-      fi
-      if [[ -d "$phys" ]]; then
-        phys="$(cd -P "$phys" 2>/dev/null && pwd -P)" || true
-      fi
+    [[ -n "$tgt" ]] || break
+    if [[ "$tgt" == /* ]]; then
+      cur="$(normalize_abs_path "$tgt")"
+    else
+      cur="$(normalize_abs_path "${parent}/${tgt}")"
+    fi
+    _hops=$((_hops + 1))
+    while [[ "$cur" != "/" && ! -e "$cur" && ! -L "$cur" ]]; do
+      base="${cur##*/}"
+      tail="/${base}${tail}"
+      cur="${cur%/*}"
+      [[ -n "$cur" ]] || cur="/"
+    done
+  done
+  if [[ -d "$cur" ]]; then
+    phys="$(cd -P "$cur" 2>/dev/null && pwd -P)" || phys="$cur"
+  elif [[ -e "$cur" ]]; then
+    local parent="${cur%/*}" leaf="${cur##*/}"
+    [[ -n "$parent" ]] || parent="/"
+    if [[ -d "$parent" ]]; then
+      phys="$(cd -P "$parent" 2>/dev/null && pwd -P)/${leaf}" || phys="$cur"
     else
       phys="$cur"
     fi
@@ -170,6 +193,10 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
   if [[ -e "$z_cand" || -L "$z_cand" ]] && is_zgit_managed_binary "$z_cand"; then
     echo "  -> removing $z_cand"
     run rm -f "$z_cand"
+  fi
+  if [[ "$PREFIX" == "$HOME/.local/bin" ]]; then
+    _CFG_AU="${ZGIT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/zgit}/autoupdate"
+    [[ ! -f "$_CFG_AU" ]] || run rm -f "$_CFG_AU"
   fi
   for _old in "${g_cand}.bak-pre-zgit"*; do [[ ! -e "$_old" && ! -L "$_old" ]] || echo "  -> note: older backup left at $_old"; done
   echo "Uninstall complete. (Search index cache left in ${ZGIT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zgit}; safe to delete.)"
@@ -279,9 +306,68 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
             _EXT_DIR="$BOOTSTRAP_CLEANUP_DIR/ext-${_tgt}"
             mkdir -p "$_EXT_DIR"
             if [[ "$_ARCH_NAME" == *.zip ]]; then
-              _ENTRIES="$(unzip -Z -1 "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
-              "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
-              unzip -q "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -d "$_EXT_DIR"
+              _ZIP_SRC="$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}"
+              _ZIP_DONE=0
+              if command -v unzip >/dev/null 2>&1 && _ENTRIES="$(unzip -Z -1 "$_ZIP_SRC" 2>/dev/null)"; then
+                "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+                if unzip -q "$_ZIP_SRC" -d "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
+              fi
+              if [[ "$_ZIP_DONE" -eq 0 ]] && command -v python3 >/dev/null 2>&1; then
+                rm -rf "$_EXT_DIR" 2>/dev/null || true; mkdir -p "$_EXT_DIR"
+                if python3 - "$_ZIP_SRC" "$_EXT_DIR" <<'PYZIP' 2>/dev/null
+import os, sys, zipfile
+zf_path, out_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+with zipfile.ZipFile(zf_path) as zf:
+    for info in zf.infolist():
+        n = info.filename.replace("\\", "/")
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit(2)
+        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            sys.exit(2)
+        dest = os.path.realpath(os.path.join(out_dir, n))
+        if dest != out_dir and not dest.startswith(out_dir + os.sep):
+            sys.exit(2)
+    zf.extractall(out_dir)
+PYZIP
+                then
+                  _ZIP_DONE=1
+                elif [[ $? -eq 2 ]]; then
+                  die1 "unsafe archive ${_ARCH_NAME}"
+                fi
+              fi
+              if [[ "$_ZIP_DONE" -eq 0 ]] && command -v powershell.exe >/dev/null 2>&1; then
+                rm -rf "$_EXT_DIR" 2>/dev/null || true; mkdir -p "$_EXT_DIR"
+                _PS_ZIP="$_ZIP_SRC"; _PS_DST="$_EXT_DIR"
+                if command -v cygpath >/dev/null 2>&1; then
+                  _PS_ZIP="$(cygpath -w "$_ZIP_SRC")"
+                  _PS_DST="$(cygpath -w "$_EXT_DIR")"
+                fi
+                if ZGIT_ZIP_PATH="$_PS_ZIP" ZGIT_EXT_DIR="$_PS_DST" powershell.exe -NoProfile -NonInteractive -Command '
+                  $ErrorActionPreference = "Stop"
+                  Add-Type -AssemblyName System.IO.Compression.FileSystem
+                  $destFull = [IO.Path]::GetFullPath($env:ZGIT_EXT_DIR)
+                  $prefix = $destFull.TrimEnd("\") + "\"
+                  $z = [System.IO.Compression.ZipFile]::OpenRead($env:ZGIT_ZIP_PATH)
+                  try {
+                    foreach ($e in $z.Entries) {
+                      if ([string]::IsNullOrWhiteSpace($e.FullName)) { continue }
+                      $target = [IO.Path]::GetFullPath((Join-Path $destFull $e.FullName))
+                      if (-not $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { exit 2 }
+                    }
+                  } finally { $z.Dispose() }
+                  [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ZGIT_ZIP_PATH, $destFull)
+                ' 2>/dev/null; then
+                  _ZIP_DONE=1
+                elif [[ $? -eq 2 ]]; then
+                  die1 "unsafe archive ${_ARCH_NAME}"
+                fi
+              fi
+              if [[ "$_ZIP_DONE" -eq 0 ]] && command -v tar >/dev/null 2>&1 && _ENTRIES="$(tar -tf "$_ZIP_SRC" 2>/dev/null)"; then
+                rm -rf "$_EXT_DIR" 2>/dev/null || true; mkdir -p "$_EXT_DIR"
+                "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+                if tar -xf "$_ZIP_SRC" -C "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
+              fi
+              [[ "$_ZIP_DONE" -eq 1 ]] || die1 "corrupt archive or no zip extractor available (unzip, python3, powershell.exe, or bsdtar)"
               [[ -z "$(find "$_EXT_DIR" -maxdepth 3 ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
             else
               _ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
@@ -304,8 +390,18 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     if [[ "$_FETCHED" -eq 0 ]]; then
       echo "note: prebuilt release archive unavailable or skipped; building ZenGit from source ..." >&2
       command -v git >/dev/null 2>&1 || die1 "git is required to bootstrap ZenGit from source"
-      echo "[1/3] Cloning https://github.com/${REPO_SLUG}.git into scratch workspace ..."
-      git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src"
+      _CLONE_REF="${ZGIT_VERSION:-}"
+      if [[ -z "$_CLONE_REF" && -f "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" ]]; then
+        _PIN_VER="$(awk '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (match(n, /^zengit-[0-9]+\.[0-9]+\.[0-9]+/)) { s=substr(n, 8, RLENGTH-7); print "v" s; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
+        [[ -z "$_PIN_VER" ]] || _CLONE_REF="$_PIN_VER"
+      fi
+      echo "[1/3] Cloning https://github.com/${REPO_SLUG}.git ${_CLONE_REF:+($_CLONE_REF) }into scratch workspace ..."
+      if [[ -n "$_CLONE_REF" ]] && git clone --depth 1 --branch "$_CLONE_REF" "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src" 2>/dev/null; then
+        :
+      else
+        rm -rf "$BOOTSTRAP_CLEANUP_DIR/src" 2>/dev/null || true
+        git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src"
+      fi
       ROOT_DIR="$BOOTSTRAP_CLEANUP_DIR/src"
     fi
   fi
@@ -348,6 +444,10 @@ else
   chmod 0755 "$_TMP_DEST"
   mv -f "$_TMP_DEST" "$PREFIX/zgit${EXE_EXT}"
   _TMP_DEST=""
+  if [[ "$AUTO_UPDATE_EXPLICIT" -eq 1 ]]; then
+    "$PREFIX/zgit${EXE_EXT}" --auto-update "$AUTO_UPDATE" >/dev/null || \
+      printf 'warning: could not save auto-update preference via %s\n' "$PREFIX/zgit${EXE_EXT}" >&2
+  fi
 fi
 
 if [[ "$AUTO_WIRE" -eq 1 ]]; then

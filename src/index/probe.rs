@@ -85,6 +85,13 @@ pub(super) struct CompiledProbe {
     pub ascii_printable: bool,
 }
 
+impl CompiledProbe {
+    #[inline]
+    pub(super) fn lead_hash32(&self) -> Option<u32> {
+        self.branches.first()?.first().map(|qg| qg.h32 as u32)
+    }
+}
+
 #[inline]
 fn gram_probe_sort_key(g: TaggedGram, qg: QueryGram) -> u32 {
     let dom_tier: u32 = match (g >> 32) as u8 {

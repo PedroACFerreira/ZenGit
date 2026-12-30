@@ -1,5 +1,5 @@
-//! Zero-copy `ZGITIDX1` `mmap` reader, lazy `4 KiB` NH-SipHash block verification, table
-//! accessors, and single-commit 7-domain Bloom match predicates.
+//! Zero-copy `ZGITIDX1` `mmap` reader, lazy `64 KiB`/`4 KiB` NH-SipHash block verification, table
+//! accessors, and single-commit 9-domain Bloom match predicates.
 
 use std::{
     cell::Cell,
@@ -31,10 +31,10 @@ use super::{
     COMMIT_FLAG_BIN_ASCII, COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY,
     COMMIT_FLAG_DIFF_LINE_SKIP, COMMIT_FLAG_HAS_COPIES, COMMIT_FLAG_HAS_RENAMES,
     COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_META_SAT, COMMIT_FLAG_MOD_COPY_SRC,
-    COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, FORMAT_VERSION,
-    HEADER_LEN, MAGIC, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW,
-    REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, TS34_MASK, WALK_MAGIC, WORDS_BLOCK_SHIFT,
-    WORDS_BLOCK_U64, bit_set,
+    COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, CORE_BLOCK_BYTES,
+    CORE_BLOCK_SHIFT, FORMAT_VERSION, HEADER_LEN, MAGIC, NONE_CID, PARENT_UNINDEXED_BIT,
+    REPO_FLAG_CLOCK_SKEW, REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, TS34_MASK, WALK_MAGIC,
+    WORDS_BLOCK_SHIFT, WORDS_BLOCK_U64, bit_set,
     cache::{check_zgmeta_status, write_repo_meta_sidecar},
     header_tag,
     probe::{CheapProbeTracker, CompiledProbe, PathSet, QueryGram, compile_probe},
@@ -65,6 +65,7 @@ pub struct MappedIndex {
     pub(super) head_walk_len: usize,
     pub(super) bitset_words_len: usize,
     pub head_oid: Oid20,
+    pub(super) header_tag: u64,
     pub(super) core_tag: u64,
     pub(super) words_tag: u64,
     pub(crate) cg_fp: u32,
@@ -84,9 +85,13 @@ pub struct MappedIndex {
     graph_off: usize,
     walk_off: usize,
     words_off: usize,
+    ctags_off: usize,
     btags_off: usize,
+    num_core_blocks: usize,
     num_blocks: usize,
+    verified_core_blocks: Box<[AtomicU64]>,
     verified_blocks: Vec<AtomicU64>,
+    ctags_state: AtomicU8,
     core_state: AtomicU8,
     btags_state: AtomicU8,
     pub(super) corrupt_block: AtomicBool,
@@ -94,15 +99,15 @@ pub struct MappedIndex {
 }
 
 #[cfg(unix)]
-fn advise_words_region(mmap: &[u8], words_off: usize, btags_off: usize, advice: libc::c_int) {
+fn advise_words_region(mmap: &[u8], words_off: usize, words_end: usize, advice: libc::c_int) {
     let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let pg = if ps > 0 { ps as usize } else { 4096 };
     let start = (words_off + pg - 1) & !(pg - 1);
-    if btags_off > start && btags_off <= mmap.len() {
+    if words_end > start && words_end <= mmap.len() {
         unsafe {
             let _ = libc::madvise(
                 mmap.as_ptr().add(start) as *mut libc::c_void,
-                btags_off - start,
+                words_end - start,
                 advice,
             );
         }
@@ -141,14 +146,13 @@ impl MappedIndex {
 
         let oids_off = HEADER_LEN;
         let (meta_off, graph_off, walk_off, words_off) = table_offsets(num_commits, head_walk_len)?;
+        let core_len = words_off.checked_sub(oids_off)?;
+        let num_core_blocks = core_len.div_ceil(CORE_BLOCK_BYTES);
         let num_blocks = bitset_words_len.div_ceil(WORDS_BLOCK_U64);
-        let btags_off = words_off.checked_add(bitset_words_len.checked_mul(8)?)?;
+        let ctags_off = words_off.checked_add(bitset_words_len.checked_mul(8)?)?;
+        let btags_off = ctags_off.checked_add(num_core_blocks.checked_mul(8)?)?;
         if mmap.len() != btags_off.checked_add(num_blocks.checked_mul(8)?)? {
             return None;
-        }
-        #[cfg(unix)]
-        if bitset_words_len >= 131_072 {
-            advise_words_region(&mmap, words_off, btags_off, libc::MADV_RANDOM);
         }
         let mut maintenance_flags = 0u8;
         #[cfg(unix)]
@@ -182,6 +186,7 @@ impl MappedIndex {
             head_walk_len,
             bitset_words_len,
             head_oid,
+            header_tag: hdr_tag,
             core_tag,
             words_tag,
             cg_fp,
@@ -201,9 +206,15 @@ impl MappedIndex {
             graph_off,
             walk_off,
             words_off,
+            ctags_off,
             btags_off,
+            num_core_blocks,
             num_blocks,
+            verified_core_blocks: (0..num_core_blocks.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             verified_blocks: (0..num_blocks.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            ctags_state: AtomicU8::new(0),
             core_state: AtomicU8::new(0),
             btags_state: AtomicU8::new(0),
             corrupt_block: AtomicBool::new(false),
@@ -249,7 +260,76 @@ impl MappedIndex {
 
     #[cold]
     #[inline(never)]
+    fn verify_ctags_slow(&self) -> bool {
+        let ok = keyed_fast_hash64(&self.secret, &self.mmap[self.ctags_off..self.btags_off])
+            == self.core_tag;
+        self.record_verify(&self.ctags_state, ok)
+    }
+
+    #[inline]
+    pub(super) fn ensure_ctags_verified(&self) -> bool {
+        match self.ctags_state.load(AtomicOrdering::Acquire) {
+            1 => true,
+            2 => false,
+            _ => self.verify_ctags_slow(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_core_block_slow(&self, blk: usize) -> bool {
+        if blk >= self.num_core_blocks || self.has_corrupt_block() || !self.ensure_ctags_verified()
+        {
+            return false;
+        }
+        let core_len = self.words_off - self.oids_off;
+        let start = blk * CORE_BLOCK_BYTES;
+        let end = (start + CORE_BLOCK_BYTES).min(core_len);
+        let bytes = &self.mmap[self.oids_off + start..self.oids_off + end];
+        if keyed_fast_hash64(&self.secret, bytes) != le_u64(&self.mmap, self.ctags_off + blk * 8) {
+            self.corrupt_block.store(true, AtomicOrdering::Release);
+            return false;
+        }
+        self.verified_core_blocks[blk >> 6].fetch_or(1u64 << (blk & 63), AtomicOrdering::Release);
+        true
+    }
+
+    #[inline]
+    fn core_block_is_verified(&self, blk: usize) -> bool {
+        (self.verified_core_blocks[blk >> 6].load(AtomicOrdering::Acquire) & (1u64 << (blk & 63)))
+            != 0
+            || self.verify_core_block_slow(blk)
+    }
+
+    #[inline]
+    fn core_span_verified(&self, abs_off: usize, len: usize) -> bool {
+        match self.core_state.load(AtomicOrdering::Acquire) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        if self.has_corrupt_block() {
+            return false;
+        }
+        if len == 0
+            || abs_off < self.oids_off
+            || abs_off.checked_add(len).is_none_or(|end| end > self.words_off)
+        {
+            self.corrupt_block.store(true, AtomicOrdering::Release);
+            return false;
+        }
+        let rel = abs_off - self.oids_off;
+        let blk0 = rel >> CORE_BLOCK_SHIFT;
+        let blk1 = (rel + len - 1) >> CORE_BLOCK_SHIFT;
+        self.core_block_is_verified(blk0) && (blk0 == blk1 || self.core_block_is_verified(blk1))
+    }
+
+    #[cold]
+    #[inline(never)]
     fn verify_core_slow(&self) -> bool {
+        if self.has_corrupt_block() || !self.ensure_ctags_verified() {
+            return self.record_verify(&self.core_state, false);
+        }
         #[cfg(unix)]
         if self.words_off >= 8 * 1024 * 1024 {
             unsafe {
@@ -260,8 +340,7 @@ impl MappedIndex {
                 );
             }
         }
-        let ok = keyed_fast_hash64(&self.secret, &self.mmap[self.oids_off..self.words_off])
-            == self.core_tag;
+        let ok = (0..self.num_core_blocks).all(|blk| self.core_block_is_verified(blk));
         self.record_verify(&self.core_state, ok)
     }
 
@@ -271,6 +350,14 @@ impl MappedIndex {
             1 => true,
             2 => false,
             _ => self.verify_core_slow(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn advise_words_sequential(&self) {
+        #[cfg(unix)]
+        if self.ctags_off > self.words_off {
+            advise_words_region(&self.mmap, self.words_off, self.ctags_off, libc::MADV_SEQUENTIAL);
         }
     }
 
@@ -335,14 +422,9 @@ impl MappedIndex {
         }
         #[cfg(unix)]
         if self.bitset_words_len >= 131_072 {
-            advise_words_region(&self.mmap, self.words_off, self.btags_off, libc::MADV_SEQUENTIAL);
+            advise_words_region(&self.mmap, self.words_off, self.ctags_off, libc::MADV_SEQUENTIAL);
         }
-        let ok = (0..self.num_blocks).all(|blk| self.block_is_verified(blk));
-        #[cfg(unix)]
-        if ok && self.bitset_words_len >= 131_072 {
-            advise_words_region(&self.mmap, self.words_off, self.btags_off, libc::MADV_RANDOM);
-        }
-        ok
+        (0..self.num_blocks).all(|blk| self.block_is_verified(blk))
     }
 
     pub fn with_query_policy(mut self, p: QueryPolicy<'_>) -> Self {
@@ -385,7 +467,8 @@ impl MappedIndex {
     }
 
     pub fn head_commit_ts(&self, repo: &RepoContext, head_oid: &Oid20) -> Option<u64> {
-        Some(self.graph_at(*self.cached_walk_prefix(repo, head_oid, 1)?.first()?).2)
+        let ts = self.graph_at(*self.cached_walk_prefix(repo, head_oid, 1)?.first()?).2;
+        (!self.has_corrupt_block()).then_some(ts)
     }
 
     pub fn has_early_head_hits(
@@ -451,7 +534,7 @@ impl MappedIndex {
         let mut cur_cid = self.lookup_oid(head_oid)?;
         let mut out = Vec::with_capacity(self.head_walk_len.max(16));
         for _ in 0..=self.num_commits {
-            out.push(self.oid_at(cur_cid));
+            out.push(self.checked_oid_at(cur_cid)?);
             let (p0, p1, _) = self.graph_at(cur_cid);
             if p1 != NONE_CID || (p0 & PARENT_UNINDEXED_BIT) != 0 {
                 return None;
@@ -561,7 +644,7 @@ impl MappedIndex {
 
     pub fn main_walk_oids(&self) -> Vec<Oid20> {
         (0..self.head_walk_len)
-            .filter_map(|p| self.walk_cid_at(p).map(|c| self.oid_at(c)))
+            .filter_map(|p| self.walk_cid_at(p).and_then(|c| self.checked_oid_at(c)))
             .collect()
     }
 
@@ -592,7 +675,7 @@ impl MappedIndex {
                 }
             }
         }
-        tracker.finish()
+        tracker.finish().filter(|_| !self.has_corrupt_block())
     }
 
     pub fn cheapest_non_matching_oid_in_slice(
@@ -611,30 +694,51 @@ impl MappedIndex {
     }
 
     #[inline]
+    pub fn checked_oid_at(&self, cid: usize) -> Option<Oid20> {
+        if cid >= self.num_commits || self.has_corrupt_block() {
+            return None;
+        }
+        let s = self.oids_off + cid * 20;
+        if !self.core_span_verified(s, 20) || self.has_corrupt_block() {
+            return None;
+        }
+        self.mmap.get(s..s + 20)?.try_into().ok()
+    }
+
+    #[inline]
     pub fn oid_at(&self, idx: usize) -> Oid20 {
-        if idx >= self.num_commits || !self.ensure_core_verified() {
+        if idx >= self.num_commits {
             return ZERO_OID;
         }
         let s = self.oids_off + idx * 20;
+        if !self.core_span_verified(s, 20) {
+            return ZERO_OID;
+        }
         self.mmap[s..s + 20].try_into().unwrap_or(ZERO_OID)
     }
 
     #[inline]
     pub(super) fn walk_cid_at(&self, pos: usize) -> Option<usize> {
-        if !self.ensure_core_verified() {
+        if pos >= self.head_walk_len {
             return None;
         }
         let s = self.walk_off.checked_add(pos.checked_mul(4)?)?;
+        if !self.core_span_verified(s, 4) {
+            return None;
+        }
         let cid = le_u32(self.mmap.get(s..s + 4)?, 0) as usize;
         (cid < self.num_commits).then_some(cid)
     }
 
     #[inline]
     pub(super) fn meta_at(&self, idx: usize) -> (usize, usize, u16) {
-        if idx >= self.num_commits || !self.ensure_core_verified() {
+        if idx >= self.num_commits {
             return (0, 0, COMMIT_FLAG_SATURATED);
         }
         let s = self.meta_off + idx * 8;
+        if !self.core_span_verified(s, 8) {
+            return (0, 0, COMMIT_FLAG_SATURATED);
+        }
         let Some(bytes) = self.mmap.get(s..s + 8) else {
             return (0, 0, COMMIT_FLAG_SATURATED);
         };
@@ -648,10 +752,13 @@ impl MappedIndex {
     pub(super) fn graph_gen_at(&self, idx: usize) -> (u32, u32, u64, u32) {
         const INVALID: (u32, u32, u64, u32) =
             (PARENT_UNINDEXED_BIT | NONE_CID, PARENT_UNINDEXED_BIT | NONE_CID, 0, 0);
-        if idx >= self.num_commits || !self.ensure_core_verified() {
+        if idx >= self.num_commits {
             return INVALID;
         }
         let s = self.graph_off + idx * 16;
+        if !self.core_span_verified(s, 16) {
+            return INVALID;
+        }
         let Some(bytes) = self.mmap.get(s..s + 16) else { return INVALID };
         let raw_ts_gen = le_u64(bytes, 8);
         (le_u32(bytes, 0), le_u32(bytes, 4), raw_ts_gen & TS34_MASK, (raw_ts_gen >> 34) as u32)
@@ -674,13 +781,16 @@ impl MappedIndex {
     }
 
     pub fn lookup_oid(&self, oid: &Oid20) -> Option<usize> {
-        if !self.ensure_core_verified() {
+        if self.has_corrupt_block() {
             return None;
         }
         let (mut left, mut right) = (0usize, self.num_commits);
         while left < right {
             let mid = left + (right - left) / 2;
             let s = self.oids_off + mid * 20;
+            if !self.core_span_verified(s, 20) {
+                return None;
+            }
             match self.mmap[s..s + 20].cmp(oid) {
                 Ordering::Less => left = mid + 1,
                 Ordering::Greater => right = mid,

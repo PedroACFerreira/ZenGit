@@ -24,6 +24,11 @@ use crate::{
 };
 
 const SYNC_STDIN_OID_CHUNK: usize = if cfg!(windows) { 64 } else { 256 };
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const LEAD_CHUNK_BYTES: usize = 4 * 1024;
+const STREAM_QUEUE_CHUNKS: usize = 16;
+/// Commits rendered alone ahead of the parallel tail, so `| head` sees output almost at once.
+const FIFO_LEAD_COMMITS: usize = 16;
 
 pub(crate) fn spawn_piped_git(
     bin: &Path,
@@ -246,6 +251,8 @@ fn write_sep<W: Write>(
 struct ActiveSlot<'scope> {
     child: Child,
     rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    /// Returns drained buffers to the reader thread for reuse.
+    free_tx: mpsc::SyncSender<Vec<u8>>,
     err_h: Option<std::thread::ScopedJoinHandle<'scope, Vec<u8>>>,
 }
 
@@ -270,12 +277,15 @@ fn spawn_worker<'s>(
         kill_reap(&mut child);
         return None;
     }
-    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(16);
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(STREAM_QUEUE_CHUNKS);
+    // Holds a full queue plus the buffers in the reader's and writer's hands.
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(STREAM_QUEUE_CHUNKS + 2);
     if let Some(mut so) = child.stdout.take()
         && std::thread::Builder::new()
             .spawn_scoped(s, move || {
                 loop {
-                    let mut buf = vec![0u8; read_sz];
+                    let mut buf = free_rx.try_recv().unwrap_or_default();
+                    buf.resize(read_sz, 0);
                     match so.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
@@ -306,34 +316,45 @@ fn spawn_worker<'s>(
         };
         err_h = Some(h);
     }
-    Some(ActiveSlot { child, rx, err_h })
+    Some(ActiveSlot { child, rx, free_tx, err_h })
 }
 
+/// Copies one worker's stdout to `bw`. `on_surviving_flush` fires once, after the first non-empty
+/// chunk is written (and flushed, when `eager`) while the downstream pipe is still open.
 fn drain_rx<W: Write>(
-    rx: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    slot: &ActiveSlot<'_>,
     bw: &mut W,
     (sep, prev, eager): (Option<u8>, bool, bool),
+    mut on_surviving_flush: Option<&mut dyn FnMut()>,
 ) -> (bool, Option<std::io::Error>, bool) {
-    let (mut wrote, mut w_err, mut r_err) = (false, None, false);
+    let (mut wrote, mut w_err, mut r_err, mut flushes) = (false, None, false, 0usize);
     loop {
-        let next_msg = match rx.try_recv() {
+        let next_msg = match slot.rx.try_recv() {
             Ok(m) => Ok(m),
             Err(mpsc::TryRecvError::Empty) => match bw.flush() {
-                Ok(()) => rx.recv(),
+                Ok(()) => slot.rx.recv(),
                 Err(e) => return (wrote, Some(e), false),
             },
             Err(mpsc::TryRecvError::Disconnected) => break,
         };
         match next_msg {
-            Ok(Ok(buf)) if !buf.is_empty() => {
-                if let Err(e) = write_sep(bw, &buf, sep, prev, &mut wrote)
-                    .and_then(|()| if eager { bw.flush() } else { Ok(()) })
-                {
-                    w_err = Some(e);
-                    break;
+            Ok(Ok(buf)) => {
+                if !buf.is_empty() {
+                    if let Err(e) = write_sep(bw, &buf, sep, prev, &mut wrote)
+                        .and_then(|()| if eager { bw.flush() } else { Ok(()) })
+                    {
+                        w_err = Some(e);
+                        break;
+                    }
+                    flushes += 1;
+                    if flushes >= 2
+                        && let Some(f) = on_surviving_flush.take_if(|_| !stdout_fifo_broken())
+                    {
+                        f();
+                    }
                 }
+                let _ = slot.free_tx.try_send(buf);
             }
-            Ok(Ok(_)) => {}
             Ok(Err(_)) => {
                 r_err = true;
                 break;
@@ -351,6 +372,48 @@ fn drain_rx<W: Write>(
     (wrote, w_err, r_err)
 }
 
+/// Work queue of `stream_render`. With a FIFO stdout it starts as the small lead chunk `c0`, and
+/// `rem_fifo_tail` is split across parallel workers as soon as `c0` proves the reader is there.
+struct RenderQueue<'c, 's> {
+    chunks: Vec<(&'c [Oid20], usize)>,
+    slots: Vec<Option<ActiveSlot<'s>>>,
+    rem_fifo_tail: &'c [Oid20],
+    swarm_lease: Vec<std::fs::File>,
+}
+
+impl<'s> RenderQueue<'_, 's> {
+    /// Appends and starts the tail workers; a no-op once the tail has been queued.
+    fn fan_out_fifo_tail(
+        &mut self,
+        s: &'s std::thread::Scope<'s, '_>,
+        (git_bin, argv): (&Path, &[OsString]),
+        (max_workers, per_worker_min): (usize, usize),
+    ) {
+        let tail = std::mem::take(&mut self.rem_fifo_tail);
+        if tail.is_empty() {
+            return;
+        }
+        let tail_want = tail.len().div_ceil(per_worker_min).clamp(1, max_workers);
+        let broken = stdout_fifo_broken();
+        let (eff_w, lease) = if broken {
+            (1, Vec::new())
+        } else {
+            crate::sys::acquire_swarm_worker_budget(tail_want)
+        };
+        self.swarm_lease = lease;
+        let start_j = self.chunks.len();
+        self.chunks
+            .extend(tail.chunks(tail.len().div_ceil(eff_w)).map(|sl| (sl, STREAM_CHUNK_BYTES)));
+        self.slots.resize_with(self.chunks.len(), || None);
+        if !broken {
+            for j in start_j..self.chunks.len() {
+                let Some(a) = spawn_worker(s, git_bin, argv, self.chunks[j]) else { break };
+                self.slots[j] = Some(a);
+            }
+        }
+    }
+}
+
 /// Single-pass bounded-backpressure parallel streaming renderer (`<= 1 MiB` buffered per worker).
 pub(crate) fn stream_render(
     git_bin: &Path,
@@ -360,11 +423,13 @@ pub(crate) fn stream_render(
     (desired_workers, [omit_max_count, progressive_fifo]): (usize, [bool; 2]),
     extra_warn: Option<&[u8]>,
 ) -> Option<i32> {
-    const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-    const LEAD_CHUNK_BYTES: usize = 4 * 1024;
-
-    let per_worker_min = if has_patch { 48 } else { 96 };
-    let raw_want = candidates.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
+    let per_worker_min = match (progressive_fifo, has_patch) {
+        (true, true) => 32,
+        (true, false) | (false, true) => 48,
+        (false, false) => 96,
+    };
+    let max_workers = desired_workers.max(1);
+    let raw_want = candidates.len().div_ceil(per_worker_min).clamp(1, max_workers);
     if !progressive_fifo && raw_want <= 1 {
         return None;
     }
@@ -372,16 +437,12 @@ pub(crate) fn stream_render(
     let mut chunks: Vec<(&[Oid20], usize)> = Vec::new();
     let mut rem_fifo_tail: &[Oid20] = &[];
     if progressive_fifo {
-        let c0_end = 20.min(candidates.len());
-        chunks.push((&candidates[..c0_end], LEAD_CHUNK_BYTES));
-        if c0_end < candidates.len() {
-            let c1_end = 128.min(candidates.len());
-            chunks.push((&candidates[c0_end..c1_end], LEAD_CHUNK_BYTES));
-            rem_fifo_tail = &candidates[c1_end..];
-        }
-        if chunks.len() + usize::from(!rem_fifo_tail.is_empty()) <= 1 {
+        let (c0, tail) = candidates.split_at_checked(FIFO_LEAD_COMMITS)?;
+        if tail.is_empty() {
             return None;
         }
+        chunks.push((c0, LEAD_CHUNK_BYTES));
+        rem_fifo_tail = tail;
     } else {
         let (eff_workers, lease) = crate::sys::acquire_swarm_worker_budget(raw_want);
         swarm_lease = lease;
@@ -409,27 +470,29 @@ pub(crate) fn stream_render(
             }
         };
 
-        let mut slots: Vec<Option<ActiveSlot<'_>>> = (0..chunks.len()).map(|_| None).collect();
-        for i in 0..if progressive_fifo { 1 } else { chunks.len() } {
-            let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[i]) else {
-                cleanup_slots(&mut slots);
+        let slots = (0..chunks.len()).map(|_| None).collect();
+        let mut q = RenderQueue { chunks, slots, rem_fifo_tail, swarm_lease };
+        let tail_budget = (max_workers, per_worker_min);
+        for i in 0..q.chunks.len() {
+            let Some(a) = spawn_worker(s, git_bin, argv_ref, q.chunks[i]) else {
+                cleanup_slots(&mut q.slots);
                 return None;
             };
-            slots[i] = Some(a);
+            q.slots[i] = Some(a);
         }
 
         let stdout = std::io::stdout();
         let mut bw = BufWriter::with_capacity(65_536, PatientStdout(stdout.lock()));
         let (mut wrote_prev, mut collected_stderr, mut done_oids, mut idx) =
-            (false, Vec::with_capacity(chunks.len() + 8), 0usize, 0usize);
+            (false, Vec::with_capacity(q.chunks.len() + 8), 0usize, 0usize);
 
-        while idx < chunks.len() {
-            if slots[idx].is_none() {
-                slots[idx] = spawn_worker(s, git_bin, argv_ref, chunks[idx]);
+        while idx < q.chunks.len() {
+            if q.slots[idx].is_none() {
+                q.slots[idx] = spawn_worker(s, git_bin, argv_ref, q.chunks[idx]);
             }
 
-            let Some(mut active) = slots[idx].take() else {
-                cleanup_slots(&mut slots);
+            let Some(mut active) = q.slots[idx].take() else {
+                cleanup_slots(&mut q.slots);
                 if !wrote_prev && collected_stderr.iter().all(Vec::is_empty) {
                     return None;
                 }
@@ -445,12 +508,17 @@ pub(crate) fn stream_render(
                 ));
             };
 
-            let (worker_wrote, write_err, read_err) =
-                drain_rx(&active.rx, &mut bw, (sep, wrote_prev, progressive_fifo && idx < 2));
+            let mut fan_out = || q.fan_out_fifo_tail(s, (git_bin, argv_ref), tail_budget);
+            let (worker_wrote, write_err, read_err) = drain_rx(
+                &active,
+                &mut bw,
+                (sep, wrote_prev, progressive_fifo && idx < 2),
+                (idx == 0).then_some(&mut fan_out as &mut dyn FnMut()),
+            );
             if let Some(e) = write_err {
                 drop(active.rx);
                 kill_reap(&mut active.child);
-                cleanup_slots(&mut slots);
+                cleanup_slots(&mut q.slots);
                 return Some(handle_stdout_write_error(e));
             }
 
@@ -462,7 +530,7 @@ pub(crate) fn stream_render(
                     emit_stderr_warn(prev_eb);
                 }
                 emit_stderr_warn(&err_b);
-                cleanup_slots(&mut slots);
+                cleanup_slots(&mut q.slots);
                 if read_err && !wrote_prev && !worker_wrote {
                     return None;
                 }
@@ -471,35 +539,13 @@ pub(crate) fn stream_render(
                 );
             }
             wrote_prev |= worker_wrote;
-            done_oids += chunks[idx].0.len();
+            done_oids += q.chunks[idx].0.len();
             collected_stderr.push(err_b);
             idx += 1;
-            if progressive_fifo && idx == 2 && !rem_fifo_tail.is_empty() {
-                let tail_want =
-                    rem_fifo_tail.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
-                let (eff_w, lease) = if stdout_fifo_broken() {
-                    (1, Vec::new())
-                } else {
-                    crate::sys::acquire_swarm_worker_budget(tail_want)
-                };
-                swarm_lease = lease;
-                let start_j = chunks.len();
-                chunks.extend(
-                    rem_fifo_tail
-                        .chunks(rem_fifo_tail.len().div_ceil(eff_w))
-                        .map(|sl| (sl, STREAM_CHUNK_BYTES)),
-                );
-                slots.resize_with(chunks.len(), || None);
-                if !stdout_fifo_broken() {
-                    for j in start_j..chunks.len() {
-                        let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[j]) else { break };
-                        slots[j] = Some(a);
-                    }
-                }
-                rem_fifo_tail = &[];
-            }
+            // Covers a `c0` that succeeded without printing anything.
+            q.fan_out_fifo_tail(s, (git_bin, argv_ref), tail_budget);
         }
-        drop(swarm_lease);
+        drop(q.swarm_lease);
 
         if let Err(e) = bw.flush() {
             return Some(handle_stdout_write_error(e));
@@ -705,7 +751,10 @@ fn finish_nothread<W: Write>(
                     match so.read(&mut buf) {
                         Ok(n @ 1..) => match write_sep(bw, &buf[..n], sep, *prev, &mut sub_wrote) {
                             Ok(()) => prog = true,
-                            Err(e) => return handle_stdout_write_error(e),
+                            Err(e) => {
+                                kill_reap(&mut child);
+                                return handle_stdout_write_error(e);
+                            }
                         },
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => prog = true,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
