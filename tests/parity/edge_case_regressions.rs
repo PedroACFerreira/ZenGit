@@ -1072,16 +1072,16 @@ fn v41_ctags_zgfp_copied_autowarm_and_sharded_stats_regressions() {
     let git_exe_name = if cfg!(windows) { "git.exe" } else { "git" };
     let copied_git = shim_dir.join(git_exe_name);
     fs::copy(zgit_bin(), &copied_git).unwrap();
-    let warm = Command::new(&copied_git)
-        .arg("-C")
-        .arg(&r.root)
-        .arg("--rebuild-index")
-        .env("ZGIT_GIT_BIN", stock_git())
-        .env("ZGIT_CACHE_DIR", &r.cache)
-        .env("ZGIT_AUTOWARM_CHILD", "1")
-        .env("ZGIT_NO_AUTOWARM", "1")
-        .output()
-        .unwrap();
+    let warm = super::harness::exec_output(
+        Command::new(&copied_git)
+            .arg("-C")
+            .arg(&r.root)
+            .arg("--rebuild-index")
+            .env("ZGIT_GIT_BIN", stock_git())
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .env("ZGIT_AUTOWARM_CHILD", "1")
+            .env("ZGIT_NO_AUTOWARM", "1"),
+    );
     assert!(warm.status.success(), "copied git shim autowarm failed: {warm:?}");
 
     // 2. `--doctor` reports 9-domain Bloom and warm verified index.
@@ -1188,7 +1188,7 @@ fn v41_ctags_zgfp_copied_autowarm_and_sharded_stats_regressions() {
         for &(k, v) in extra {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        super::harness::exec_output(&mut cmd)
     };
     let st_def = run_upd(&["--auto-update", "status"], &[]);
     assert!(st_def.status.success());
