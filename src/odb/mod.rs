@@ -87,6 +87,7 @@ pub struct GitOdb {
     commit_graphs: Vec<graph::CommitGraph>,
     shallow_oids: Vec<Oid20>,
     cached_fp: Option<u32>,
+    loose_buckets: OnceLock<Box<[OnceLock<Vec<Oid20>>]>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -245,6 +246,17 @@ pub fn format_hex_oid(oid: &Oid20) -> [u8; 40] {
         (out[i * 2], out[i * 2 + 1]) = (HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]);
     }
     out
+}
+
+#[inline]
+fn common_hex_prefix_len(a: &Oid20, b: &Oid20) -> usize {
+    for i in 0..20 {
+        let diff = a[i] ^ b[i];
+        if diff != 0 {
+            return i * 2 + usize::from((diff & 0xf0) == 0);
+        }
+    }
+    40
 }
 
 #[inline]
@@ -437,6 +449,7 @@ impl GitOdb {
             commit_graphs,
             shallow_oids,
             cached_fp,
+            loose_buckets: OnceLock::new(),
         })
     }
 
@@ -533,10 +546,9 @@ impl GitOdb {
         if !(4..=40).contains(&hex_prefix.len()) {
             return Ok(None);
         }
-        let (mut lo_oid, mut hi_oid, mut hex_lower) = ([0u8; 20], [0xffu8; 20], [0u8; 40]);
+        let (mut lo_oid, mut hi_oid) = ([0u8; 20], [0xffu8; 20]);
         for (i, &c) in hex_prefix.iter().enumerate() {
             let Some(n) = hex_val(c) else { return Ok(None) };
-            hex_lower[i] = c.to_ascii_lowercase();
             let b_idx = i >> 1;
             if (i & 1) == 0 {
                 (lo_oid[b_idx], hi_oid[b_idx]) = (n << 4, (n << 4) | 0x0f);
@@ -601,29 +613,142 @@ impl GitOdb {
             scan_table(idx, layout, None)?;
         }
 
-        let dir2 = std::str::from_utf8(&hex_lower[0..2]).map_err(|_| ())?;
-        let rest_pref = &hex_lower[2..hex_prefix.len()];
-        for obj_dir in &self.object_dirs {
-            if let Ok(rd) = fs::read_dir(obj_dir.join(dir2)) {
-                for ent in rd.flatten() {
-                    let fname = ent.file_name();
-                    let fb = fname.as_encoded_bytes();
-                    if fb.len() == 38
-                        && fb.starts_with(rest_pref)
-                        && fb.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                        && ent.path().is_file()
-                    {
-                        let mut full40 = [0u8; 40];
-                        full40[0..2].copy_from_slice(&hex_lower[0..2]);
-                        full40[2..40].copy_from_slice(fb);
-                        if let Some(cand) = parse_hex_oid(&full40) {
-                            record(cand)?;
+        let loose = self.loose_bucket_oids(lo_oid[0]);
+        let start = loose.partition_point(|c| *c < lo_oid);
+        for &cand in &loose[start..] {
+            if cand > hi_oid {
+                break;
+            }
+            record(cand)?;
+        }
+        Ok(found.get())
+    }
+
+    fn loose_bucket_oids(&self, bucket: u8) -> &[Oid20] {
+        let buckets = self.loose_buckets.get_or_init(|| {
+            (0..256).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice()
+        });
+        buckets[bucket as usize].get_or_init(|| {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let dir_bytes = [HEX[(bucket >> 4) as usize], HEX[(bucket & 0x0f) as usize]];
+            let dir2 = unsafe { std::str::from_utf8_unchecked(&dir_bytes) };
+            let mut oids = Vec::new();
+            for obj_dir in &self.object_dirs {
+                if let Ok(rd) = fs::read_dir(obj_dir.join(dir2)) {
+                    for ent in rd.flatten() {
+                        let fname = ent.file_name();
+                        let fb = fname.as_encoded_bytes();
+                        if fb.len() == 38
+                            && fb.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                            && ent.path().is_file()
+                        {
+                            let mut full40 = [0u8; 40];
+                            full40[0..2].copy_from_slice(&dir_bytes);
+                            full40[2..40].copy_from_slice(fb);
+                            if let Some(cand) = parse_hex_oid(&full40) {
+                                oids.push(cand);
+                            }
                         }
                     }
                 }
             }
+            oids.sort_unstable();
+            oids.dedup();
+            oids
+        })
+    }
+
+    /// Computes the shortest unique lowercase hex prefix length (`>= start`, `<= 40`) for `oid`
+    /// in a single `O(log N)` binary-search pass per fanout table + cached loose bucket.
+    pub(super) fn min_unique_abbrev_len(&self, oid: &Oid20, start: usize) -> Option<usize> {
+        let bucket = oid[0] as usize;
+        let (mut found, mut needed) = (false, start);
+
+        let check_table = |idx: &[u8],
+                           [oidf_off, rec_base, stride, oid_rel, total]: [usize; 5],
+                           midx_ref: Option<&graph::MultiPackIdx>,
+                           found: &mut bool,
+                           needed: &mut usize|
+         -> Option<()> {
+            let (b_lo, b_hi) = graph::fanout_bucket_bounds(idx, oidf_off, total, bucket)?;
+            let (mut l, mut r) = (b_lo, b_hi);
+            while l < r {
+                let m = l + (r - l) / 2;
+                let off = rec_base + m * stride + oid_rel;
+                if idx[off..off + 20] < oid[..] {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            let valid_at = |k: usize| -> Option<bool> {
+                match midx_ref {
+                    Some(m) => {
+                        let pid = be_u32_at(&m.mmap, m.ooff_off + k * 8)? as usize;
+                        Some(m.pack_map.get(pid).is_some_and(Option::is_some))
+                    }
+                    None => Some(true),
+                }
+            };
+            for k in (b_lo..l).rev() {
+                if !valid_at(k)? {
+                    continue;
+                }
+                let off = rec_base + k * stride + oid_rel;
+                let prev: Oid20 = idx[off..off + 20].try_into().unwrap();
+                *needed = (*needed).max(common_hex_prefix_len(oid, &prev) + 1);
+                break;
+            }
+            for k in l..b_hi {
+                if !valid_at(k)? {
+                    continue;
+                }
+                let off = rec_base + k * stride + oid_rel;
+                let cand: Oid20 = idx[off..off + 20].try_into().unwrap();
+                if cand == *oid {
+                    *found = true;
+                } else {
+                    *needed = (*needed).max(common_hex_prefix_len(oid, &cand) + 1);
+                    break;
+                }
+            }
+            Some(())
+        };
+
+        for m in &self.midxes {
+            check_table(
+                &m.mmap,
+                [m.oidf_off, m.oidl_off, 20, 0, m.num_objects],
+                Some(m),
+                &mut found,
+                &mut needed,
+            )?;
         }
-        Ok(found.get())
+        for &pi in &self.fallback_packs {
+            let pe = &self.packs[pi];
+            let Some(ref idx) = pe.idx else { continue };
+            let n = pe.num_objects as usize;
+            let layout =
+                if pe.idx_version == 1 { [0, 1024, 24, 4, n] } else { [8, 1032, 20, 0, n] };
+            check_table(idx, layout, None, &mut found, &mut needed)?;
+        }
+
+        let loose = self.loose_bucket_oids(oid[0]);
+        let pos = loose.partition_point(|x| x < oid);
+        if pos > 0 {
+            needed = needed.max(common_hex_prefix_len(oid, &loose[pos - 1]) + 1);
+        }
+        if let Some(cand) = loose.get(pos) {
+            if cand == oid {
+                found = true;
+                if let Some(next) = loose.get(pos + 1) {
+                    needed = needed.max(common_hex_prefix_len(oid, next) + 1);
+                }
+            } else {
+                needed = needed.max(common_hex_prefix_len(oid, cand) + 1);
+            }
+        }
+        found.then_some(needed.min(40))
     }
 
     fn read_pack_iterative(

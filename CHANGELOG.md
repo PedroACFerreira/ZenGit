@@ -2,6 +2,10 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## Unreleased
+
+Telemetry-driven zero-spawn plumbing expansion (`diff --cached`, `-C` / `--short` / `<rev>:<path>` `rev-parse`, `show :<path>`, `ls-files`, bounded `log --oneline` / `A..B` / `--first-parent`), unified dual-lane singleflight reuse with real Git config parsing & self-tuning stamp profitability, exact-path `GitOdb` pre-filtering for bounded `log -- <path>`, and truthful `inproc-plumbing` vs `execvp-passthrough` telemetry.
+
 ## v0.1.6 (2026-12-30)
 
 Default-on 24h GitHub Releases auto-update, `ZGITIDX1 v41` lazy `64 KiB` block authentication, `1.40×–1.95×` faster piped coding-agent rendering, `3.81×` faster large-monorepo swarm status coalescing, hardware SHA-1 intrinsics, and illumos / Solaris / BSD / lockless-FS hardening.

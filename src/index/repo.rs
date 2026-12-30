@@ -61,14 +61,119 @@ pub enum ResolveScope {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CoreAbbrev {
+    #[default]
+    Auto,
+    Off,
+    Fixed(usize),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LogDecorate {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExtraConfigFacts {
+    core_abbrev: CoreAbbrev,
+    log_decorate: LogDecorate,
+    log_abbrev_commit: Option<bool>,
+    has_diff_external: bool,
+    has_filter_driver: bool,
+}
+
+impl ExtraConfigFacts {
+    fn apply_entry_opt(
+        &mut self,
+        sec: &[u8],
+        subsec: Option<&[u8]>,
+        key: &[u8],
+        val_opt: Option<&[u8]>,
+    ) {
+        let has_sub = subsec.is_some();
+        match (sec, has_sub, key) {
+            (b"core", false, b"abbrev") => {
+                self.core_abbrev = match val_opt {
+                    None => CoreAbbrev::Unknown,
+                    Some(v) => {
+                        let lc: Vec<u8> = v.iter().map(u8::to_ascii_lowercase).collect();
+                        match lc.as_slice() {
+                            b"auto" => CoreAbbrev::Auto,
+                            b"false" | b"no" | b"off" | b"" => CoreAbbrev::Off,
+                            _ if !lc.is_empty() && lc.iter().all(u8::is_ascii_digit) => {
+                                match std::str::from_utf8(&lc)
+                                    .ok()
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                {
+                                    Some(n) if (4..=40).contains(&n) => CoreAbbrev::Fixed(n),
+                                    _ => CoreAbbrev::Unknown,
+                                }
+                            }
+                            _ => CoreAbbrev::Unknown,
+                        }
+                    }
+                };
+            }
+            (b"log", false, b"decorate") => {
+                self.log_decorate = match val_opt {
+                    None => LogDecorate::On,
+                    Some(v) => {
+                        let lc: Vec<u8> = v.iter().map(u8::to_ascii_lowercase).collect();
+                        match lc.as_slice() {
+                            b"no" | b"false" | b"0" | b"off" | b"" => LogDecorate::Off,
+                            b"auto" => LogDecorate::Auto,
+                            _ => LogDecorate::On,
+                        }
+                    }
+                };
+            }
+            (b"log", false, b"abbrevcommit") => {
+                self.log_abbrev_commit = Some(match val_opt {
+                    None => true,
+                    Some(v) => is_truthy(&v.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>()),
+                });
+            }
+            (b"diff", false, b"external") => {
+                self.has_diff_external = val_opt.is_some_and(|v| !v.is_empty());
+            }
+            (b"diff", true, b"command") if val_opt.is_some_and(|v| !v.is_empty()) => {
+                self.has_diff_external = true;
+            }
+            (b"filter", true, b"clean" | b"smudge" | b"process")
+                if val_opt.is_some_and(|v| !v.is_empty()) =>
+            {
+                self.has_filter_driver = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_dotted_opt(&mut self, full_key_raw: &[u8], val_opt: Option<&[u8]>) {
+        let Some(first_dot) = full_key_raw.iter().position(|&b| b == b'.') else { return };
+        let last_dot = full_key_raw.iter().rposition(|&b| b == b'.').unwrap();
+        let sec: Vec<u8> = full_key_raw[..first_dot].iter().map(u8::to_ascii_lowercase).collect();
+        let key: Vec<u8> =
+            full_key_raw[last_dot + 1..].iter().map(u8::to_ascii_lowercase).collect();
+        let subsec = (last_dot > first_dot).then(|| &full_key_raw[first_dot + 1..last_dot]);
+        self.apply_entry_opt(&sec, subsec, &key, val_opt);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RepoContext {
+    pub orig_cwd: Option<PathBuf>,
     pub work_base: PathBuf,
     pub worktree_root: Option<PathBuf>,
     pub git_dir: PathBuf,
     pub common_git_dir: PathBuf,
     pub head_oid: Option<Oid20>,
     pub cfg: ConfigFacts,
+    extra_cfg: ExtraConfigFacts,
     pub packed_refs: Arc<PackedRefsCache>,
     ambiguous_head_loose: bool,
     fp_cache: OnceLock<Option<(u32, u32)>>,
@@ -140,7 +245,8 @@ impl RepoContext {
                 b == b"--work-tree" || b.starts_with(b"--work-tree=")
             });
 
-        let mut base = env::current_dir().ok()?;
+        let orig_cwd = env::current_dir().ok();
+        let mut base = orig_cwd.clone()?;
         for step in cwd_overrides.iter().filter(|s| !s.is_empty()) {
             let p = Path::new(step);
             base = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
@@ -173,15 +279,21 @@ impl RepoContext {
         cfg.index_off |= hydrate_odb && history_overridden_loose(&common_canon);
 
         let (cfg_paths, missing_win_sys_etc) = candidate_config_paths(git_bin, &common_canon);
+        let mut extra_cfg = ExtraConfigFacts::default();
         let mut need_git_cfg = cli_cfg.saw_include
             || env::var_os("GIT_CONFIG_PARAMETERS").is_some()
             || missing_win_sys_etc;
         for p in cfg_paths {
-            need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, 0);
+            need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, &mut extra_cfg, 0);
         }
         if cfg.worktree_config {
-            need_git_cfg |=
-                scan_git_config_file(&git_canon.join("config.worktree"), &git_canon, &mut cfg, 0);
+            need_git_cfg |= scan_git_config_file(
+                &git_canon.join("config.worktree"),
+                &git_canon,
+                &mut cfg,
+                &mut extra_cfg,
+                0,
+            );
         }
         if let Some(cnt_os) = env::var_os("GIT_CONFIG_COUNT") {
             let parsed_cnt = cnt_os
@@ -199,6 +311,7 @@ impl RepoContext {
                         break;
                     };
                     cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
+                    extra_cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
                 }
                 need_git_cfg |= cfg.saw_include;
             } else {
@@ -224,14 +337,37 @@ impl RepoContext {
                 return None;
             }
             let mut sub_cfg = ConfigFacts::default();
-            if !query_git_config_list(git_bin, global_args, &canon_base, &mut sub_cfg)
-                || (cfg!(windows) && sub_cfg.repo_fmt_ver.is_none())
+            let mut sub_extra = ExtraConfigFacts::default();
+            if !query_git_config_list(
+                git_bin,
+                global_args,
+                &canon_base,
+                &mut sub_cfg,
+                &mut sub_extra,
+            ) || (cfg!(windows) && sub_cfg.repo_fmt_ver.is_none())
             {
                 return None;
             }
             cfg.merge_from(&sub_cfg);
+            extra_cfg = sub_extra;
         }
         cfg.merge_from(cli_cfg);
+        let mut gi = 0usize;
+        while gi < global_args.len() {
+            let gb = global_args[gi].as_encoded_bytes();
+            if gb == b"-c" && gi + 1 < global_args.len() {
+                let kvb = global_args[gi + 1].as_encoded_bytes();
+                match kvb.iter().position(|&c| c == b'=') {
+                    Some(eq) => extra_cfg.apply_dotted_opt(&kvb[..eq], Some(&kvb[eq + 1..])),
+                    None => extra_cfg.apply_dotted_opt(kvb, None),
+                }
+                gi += 2;
+            } else if matches!(gb, b"-C" | b"--git-dir") {
+                gi += 2;
+            } else {
+                gi += 1;
+            }
+        }
 
         let is_reftable = cfg.is_reftable || common_canon.join("reftable").is_dir();
         if is_reftable {
@@ -259,17 +395,65 @@ impl RepoContext {
         };
 
         Some(Self {
+            orig_cwd,
             work_base: canon_base,
             worktree_root,
             git_dir: git_canon,
             common_git_dir: common_canon,
             head_oid,
             cfg,
+            extra_cfg,
             packed_refs,
             ambiguous_head_loose,
             fp_cache: OnceLock::new(),
             warn_wt_gitattr_cache: OnceLock::new(),
         })
+    }
+
+    #[inline]
+    pub fn effective_abbrev_min_len(&self) -> Result<Option<usize>, ()> {
+        match self.extra_cfg.core_abbrev {
+            CoreAbbrev::Auto => Ok(None),
+            CoreAbbrev::Off => Ok(Some(40)),
+            CoreAbbrev::Fixed(n) => Ok(Some(n)),
+            CoreAbbrev::Unknown => Err(()),
+        }
+    }
+
+    #[inline]
+    pub fn log_decorate_always(&self) -> bool {
+        self.extra_cfg.log_decorate == LogDecorate::On
+    }
+
+    #[inline]
+    pub fn log_abbrev_commit(&self) -> Option<bool> {
+        self.extra_cfg.log_abbrev_commit
+    }
+
+    #[inline]
+    pub fn has_custom_diff_drivers_or_external(&self) -> bool {
+        self.cfg.passthrough_only
+            || self.cfg.has_textconv_driver
+            || self.cfg.has_astextplain_textconv
+            || self.extra_cfg.has_diff_external
+            || env::var_os("GIT_EXTERNAL_DIFF").is_some()
+    }
+
+    #[inline]
+    pub fn has_non_trivial_worktree_transforms(&self) -> bool {
+        self.cfg.passthrough_only
+            || self.cfg.is_bare
+            || self.cfg.has_custom_worktree
+            || self.cfg.has_textconv_driver
+            || self.cfg.has_astextplain_textconv
+            || self.extra_cfg.has_filter_driver
+            || env::var_os("GIT_ATTR_SOURCE").is_some()
+            || self.has_warn_worktree_gitattributes()
+    }
+
+    #[inline]
+    pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> bool {
+        dircache_matches_clean_tree(git_dir, expected_tree)
     }
 
     #[inline]
@@ -473,7 +657,17 @@ impl RepoContext {
         let idx_path = env::var_os("GIT_INDEX_FILE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .map(|pb| if pb.is_absolute() { pb } else { self.work_base.join(pb) })
+            .map(|pb| {
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.orig_cwd
+                        .clone()
+                        .or_else(|| env::current_dir().ok())
+                        .unwrap_or_else(|| self.work_base.clone())
+                        .join(pb)
+                }
+            })
             .unwrap_or_else(|| self.git_dir.join("index"));
         let bytes_buf = match read_bounded_regular_file(&idx_path, 64 * 1024 * 1024) {
             Ok(b) => b,
@@ -659,11 +853,197 @@ pub(crate) fn scan_dircache_bytes(
         }
     }
     while pos + 8 <= end {
-        (!matches!(&bytes[pos..pos + 4], b"link" | b"sdir")).then_some(())?;
+        if !bytes[pos].is_ascii_uppercase() {
+            return None;
+        }
         let ext_len = be_u32(bytes, pos + 4) as usize;
         pos = pos.checked_add(8).and_then(|p| p.checked_add(ext_len)).filter(|&p| p <= end)?;
     }
     (pos == end).then_some(false)
+}
+
+const MAX_DIRCACHE_CLEAN_CHECK_BYTES: usize = 8 * 1024 * 1024;
+
+fn eoie_extensions_offset(bytes: &[u8], end: usize) -> Option<usize> {
+    // Git's SHA-1 `EOIE` extension sits immediately before the 20-byte index trailer:
+    // 4-byte `"EOIE"` + 4-byte length (`24` = 4-byte offset + 20-byte SHA-1 of extension headers).
+    let eoie = end.checked_sub(32)?;
+    if eoie < 12 || &bytes[eoie..eoie + 4] != b"EOIE" || be_u32(bytes, eoie + 4) != 24 {
+        return None;
+    }
+    let ext_off = be_u32(bytes, eoie + 8) as usize;
+    if ext_off < 12 || ext_off > eoie {
+        return None;
+    }
+    let mut hdrs = Vec::with_capacity(64);
+    let mut pos = ext_off;
+    while pos < eoie {
+        if pos + 8 > eoie {
+            return None;
+        }
+        hdrs.extend_from_slice(&bytes[pos..pos + 8]);
+        let ext_len = be_u32(bytes, pos + 4) as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_len)?;
+        if pos > eoie {
+            return None;
+        }
+    }
+    (pos == eoie && crate::odb::sha1_bytes(&hdrs) == bytes[eoie + 12..eoie + 32]).then_some(ext_off)
+}
+
+fn scan_dircache_extensions(
+    bytes: &[u8],
+    mut pos: usize,
+    end: usize,
+    num_entries: usize,
+) -> Option<Oid20> {
+    let mut root_tree: Option<Oid20> = None;
+    while pos + 8 <= end {
+        let sig = &bytes[pos..pos + 4];
+        if !sig[0].is_ascii_uppercase() {
+            return None;
+        }
+        let ext_len = be_u32(bytes, pos + 4) as usize;
+        let ext_start = pos + 8;
+        let ext_end = ext_start.checked_add(ext_len).filter(|&p| p <= end)?;
+        if sig == b"TREE" {
+            if root_tree.is_some() {
+                return None;
+            }
+            let tdata = &bytes[ext_start..ext_end];
+            if tdata.first() != Some(&0) {
+                return None;
+            }
+            let rest = &tdata[1..];
+            let nl = rest.iter().position(|&b| b == b'\n')?;
+            let counts = &rest[..nl];
+            let sp = counts.iter().position(|&b| b == b' ')?;
+            let (ec_b, sc_b) = (&counts[..sp], &counts[sp + 1..]);
+            if ec_b.is_empty()
+                || sc_b.is_empty()
+                || !ec_b.iter().all(u8::is_ascii_digit)
+                || !sc_b.iter().all(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            let ec: usize = std::str::from_utf8(ec_b).ok()?.parse().ok()?;
+            if ec != num_entries {
+                return None;
+            }
+            let oid_start = 1 + nl + 1;
+            let oid: Oid20 = tdata.get(oid_start..oid_start + 20)?.try_into().ok()?;
+            root_tree = Some(oid);
+        }
+        pos = ext_end;
+    }
+    (pos == end).then_some(root_tree).flatten()
+}
+
+/// Checks whether `<git_dir>/index` (`<= 8 MiB`, `DIRC` v2/v3/v4) cleanly matches `expected_tree`:
+/// runs an `O(1)` `EOIE` extension pre-check before entry-scanning or SHA-1 hashing so dirty
+/// indexes bail immediately, then verifies all entries (rejecting `stage != 0`, `CE_INTENT_TO_ADD`,
+/// `0o160000` gitlinks), rejects any mandatory extension (`!sig[0].is_ascii_uppercase()`), confirms
+/// the root `TREE` OID & entry count, and verifies the trailing 20-byte SHA-1 (or all-zero
+/// `index.skipHash=true` trailer).
+pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> bool {
+    let idx_path = git_dir.join("index");
+    let Ok(meta) = fs::metadata(&idx_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 32 || meta.len() > MAX_DIRCACHE_CLEAN_CHECK_BYTES as u64 {
+        return false;
+    }
+    let Ok(bytes) = read_bounded_regular_file(&idx_path, MAX_DIRCACHE_CLEAN_CHECK_BYTES) else {
+        return false;
+    };
+    if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
+        return false;
+    }
+    let (ver, num_entries, end) = (be_u32(&bytes, 4), be_u32(&bytes, 8) as usize, bytes.len() - 20);
+    if !matches!(ver, 2..=4) || num_entries > (end - 12) / 62 {
+        return false;
+    }
+
+    if let Some(ext_off) = eoie_extensions_offset(&bytes, end)
+        && scan_dircache_extensions(&bytes, ext_off, end, num_entries) != Some(*expected_tree)
+    {
+        return false;
+    }
+
+    let (mut pos, mut prev_path_len) = (12usize, 0usize);
+    for _ in 0..num_entries {
+        if pos + 62 > end {
+            return false;
+        }
+        let (mode, flags) = (be_u32(&bytes, pos + 24), be_u16(&bytes, pos + 60));
+        let (stage, extended) = ((flags >> 12) & 3, ver >= 3 && (flags & 0x4000) != 0);
+        if stage != 0 || (mode & 0o170000) == 0o160000 {
+            return false;
+        }
+        let hdr_len = if extended { 64usize } else { 62usize };
+        if pos + hdr_len > end {
+            return false;
+        }
+        if extended && (be_u16(&bytes, pos + 62) & 0x2000) != 0 {
+            return false;
+        }
+        if ver <= 3 {
+            let (ps, hint) = (pos + hdr_len, (flags & 0x0fff) as usize);
+            let Some(rel_nul) = (if hint < 0x0fff {
+                (ps + hint < end && bytes[ps + hint] == 0).then_some(hint)
+            } else {
+                bytes[ps..end].iter().position(|&b| b == 0)
+            }) else {
+                return false;
+            };
+            let Some(next_pos) =
+                pos.checked_add((hdr_len + rel_nul + 8) & !7).filter(|&p| p <= end)
+            else {
+                return false;
+            };
+            pos = next_pos;
+        } else {
+            let mut cur = pos + hdr_len;
+            let Some(&first_b) = bytes.get(cur).filter(|_| cur < end) else {
+                return false;
+            };
+            let mut b = first_b;
+            cur += 1;
+            let mut strip = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                let Some(&nb) = bytes.get(cur).filter(|_| cur < end) else {
+                    return false;
+                };
+                b = nb;
+                cur += 1;
+                let Some(next_strip) = strip
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(128))
+                    .map(|v| v | ((b & 0x7f) as usize))
+                else {
+                    return false;
+                };
+                strip = next_strip;
+            }
+            let Some(keep) = prev_path_len.checked_sub(strip) else {
+                return false;
+            };
+            let Some(rel_nul) = bytes[cur..end].iter().position(|&b| b == 0) else {
+                return false;
+            };
+            let Some(new_len) = keep.checked_add(rel_nul) else {
+                return false;
+            };
+            prev_path_len = new_len;
+            pos = cur + rel_nul + 1;
+        }
+    }
+
+    if scan_dircache_extensions(&bytes, pos, end, num_entries) != Some(*expected_tree) {
+        return false;
+    }
+    let trailer = &bytes[end..];
+    trailer == ZERO_OID || crate::odb::sha1_bytes(&bytes[..end]) == trailer
 }
 
 #[cfg(unix)]
@@ -943,6 +1323,7 @@ fn scan_git_config_file(
     path: &Path,
     git_dir_canon: &Path,
     cfg: &mut ConfigFacts,
+    extra: &mut ExtraConfigFacts,
     depth: u8,
 ) -> bool {
     if depth > 8 {
@@ -1054,7 +1435,7 @@ fn scan_git_config_file(
                         (b"include", _, b"path", Some(v))
                         | (b"includeif", Some(true), b"path", Some(v)) => {
                             need_git_cfg |= resolve_included_config_path(path, v).is_none_or(|p| {
-                                scan_git_config_file(&p, git_dir_canon, cfg, depth + 1)
+                                scan_git_config_file(&p, git_dir_canon, cfg, extra, depth + 1)
                             });
                         }
                         (b"includeif", None, _, _) => need_git_cfg = true,
@@ -1073,6 +1454,7 @@ fn scan_git_config_file(
                     }
                 } else {
                     cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
+                    extra.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
                 }
             } else {
                 cfg.passthrough_only = true;
@@ -1101,6 +1483,7 @@ fn query_git_config_list(
     global_args: &[OsString],
     work_base: &Path,
     cfg: &mut ConfigFacts,
+    extra: &mut ExtraConfigFacts,
 ) -> bool {
     let mut cmd = Command::new(git_bin);
     apply_git_context(&mut cmd, global_args, work_base);
@@ -1118,9 +1501,73 @@ fn query_git_config_list(
     };
     for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         match entry.iter().position(|&b| b == b'\n') {
-            Some(nl) => cfg.apply_dotted_opt(&entry[..nl], Some(&entry[nl + 1..])),
-            None => cfg.apply_dotted_opt(entry, None),
+            Some(nl) => {
+                cfg.apply_dotted_opt(&entry[..nl], Some(&entry[nl + 1..]));
+                extra.apply_dotted_opt(&entry[..nl], Some(&entry[nl + 1..]));
+            }
+            None => {
+                cfg.apply_dotted_opt(entry, None);
+                extra.apply_dotted_opt(entry, None);
+            }
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_dircache(
+        ext_sig: &[u8; 4],
+        ext_body: &[u8],
+        tree_oid: Option<Oid20>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        if let Some(oid) = tree_oid {
+            let mut tb = Vec::new();
+            tb.extend_from_slice(b"\x000 0\n");
+            tb.extend_from_slice(&oid);
+            buf.extend_from_slice(b"TREE");
+            buf.extend_from_slice(&(tb.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&tb);
+        }
+        buf.extend_from_slice(ext_sig);
+        buf.extend_from_slice(&(ext_body.len() as u32).to_be_bytes());
+        buf.extend_from_slice(ext_body);
+        let sha = crate::odb::sha1_bytes(&buf);
+        buf.extend_from_slice(&sha);
+        buf
+    }
+
+    #[test]
+    fn dircache_rejects_unknown_mandatory_extensions_and_accepts_optional_uppercase() {
+        let tree_oid = crate::odb::EMPTY_TREE_OID;
+        let base = env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.starts_with("/tmp"))
+            .or_else(|| user_home_dir().map(|h| h.join(".cache").join("scratch")))
+            .unwrap_or_else(env::temp_dir)
+            .join(format!("zgit_dircache_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Unknown lowercase mandatory extension `abcd` must be rejected by both scanners.
+        let mandatory = build_minimal_dircache(b"abcd", b"xyz", Some(tree_oid));
+        assert_eq!(scan_dircache_bytes(&mandatory, usize::MAX, |_, _, _, _, _| false), None);
+        fs::write(base.join("index"), &mandatory).unwrap();
+        assert!(!dircache_matches_clean_tree(&base, &tree_oid));
+
+        // Optional uppercase extension `REUC` must be accepted by both scanners.
+        let optional = build_minimal_dircache(b"REUC", b"", Some(tree_oid));
+        assert_eq!(scan_dircache_bytes(&optional, usize::MAX, |_, _, _, _, _| false), Some(false));
+        fs::write(base.join("index"), &optional).unwrap();
+        assert!(dircache_matches_clean_tree(&base, &tree_oid));
+        assert!(!dircache_matches_clean_tree(&base, &[0x11; 20]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

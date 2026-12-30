@@ -150,14 +150,7 @@ fn main() {
         }
         CommandRoute::ZgitMeta(meta) => tools::run_meta(meta, &git_bin),
         CommandRoute::GuardedReadOnly { is_empty_tree_diff: true } => {
-            if args.iter().any(|a| {
-                let b = a.as_encoded_bytes();
-                b.starts_with(b"-S")
-                    || b.starts_with(b"-G")
-                    || b == b"--name-only"
-                    || b == b"--name-status"
-            }) && let Some(accel_code) = try_accelerated_readonly_subcmd(&git_bin, args)
-            {
+            if let Some(accel_code) = try_accelerated_readonly_subcmd(&git_bin, args) {
                 let (cnt, rk) = recorded_route_pair(stats::CNT_GUARDED_RO, stats::ROUTE_GUARDED_RO);
                 stats::record_completed(args, cnt, rk, t0.elapsed().as_micros() as u64, accel_code);
                 accel_code
@@ -206,6 +199,7 @@ fn recorded_route_pair(default_cnt: usize, default_rk: u16) -> (usize, u16) {
     match tools::get_recorded_route_kind() {
         stats::ROUTE_ZERO_HIT_FAST => (stats::CNT_ZERO_HIT_FAST, stats::ROUTE_ZERO_HIT_FAST),
         stats::ROUTE_ACCEL_LOG => (stats::CNT_ACCEL_LOG, stats::ROUTE_ACCEL_LOG),
+        stats::ROUTE_INPROC_PLUMBING => (stats::CNT_INPROC_PLUMB, stats::ROUTE_INPROC_PLUMBING),
         stats::ROUTE_SF_FOLLOWER => (stats::CNT_SF_FOLLOWER, stats::ROUTE_SF_FOLLOWER),
         stats::ROUTE_SF_LEADER => (stats::CNT_SF_LEADER, stats::ROUTE_SF_LEADER),
         _ => (default_cnt, default_rk),

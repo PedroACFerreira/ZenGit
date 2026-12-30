@@ -157,7 +157,8 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
     if sp.cli_cfg.passthrough_only {
         return None;
     }
-    match sp.sub {
+    let spawns_before = guard::child_spawn_count();
+    let code = match sp.sub {
         b"show" => odb_fast::try_accel_blob_show(git_bin, &sp, false)
             .or_else(|| odb_fast::try_accel_commit_show_or_log1(git_bin, &sp, false)),
         b"cat-file" => odb_fast::try_accel_blob_show(git_bin, &sp, true),
@@ -165,6 +166,7 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
         b"symbolic-ref" => odb_fast::try_accel_symbolic_ref(git_bin, &sp),
         b"show-ref" => odb_fast::try_accel_show_ref(git_bin, &sp),
         b"ls-tree" => odb_fast::try_accel_ls_tree(git_bin, &sp),
+        b"ls-files" => try_accel_ls_files(git_bin, &sp),
         b"merge-base" => pruned::try_accel_merge_base(git_bin, &sp),
         b"tag" => pruned::try_accel_ref_filter(git_bin, args, pruned::RefSubcmd::Tag, &sp),
         b"branch" => odb_fast::try_accel_branch_show_current(git_bin, &sp).or_else(|| {
@@ -188,7 +190,74 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
             })
         }),
         _ => None,
+    }?;
+    // Rewrite-and-run accelerations also report `accelerated-log`; only child-free answers are in-process.
+    if tools::get_recorded_route_kind() == stats::ROUTE_ACCEL_LOG
+        && spawns_before == guard::child_spawn_count()
+    {
+        tools::set_recorded_route_kind(stats::ROUTE_INPROC_PLUMBING);
     }
+    Some(code)
+}
+
+/// Zero-spawn `ls-files [-c|--cached] [-z] [--full-name]` from a clean stage-0 `.git/index`.
+/// Defers on pathspecs, other flags, unmerged/split/sparse indexes, and paths Git would C-quote.
+fn try_accel_ls_files(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    if sp.has_env_gd_wt_or_nonbenign_c()
+        || !global_args_safe_for_odb_fast(&sp.global_args)
+        || env::var_os("GIT_INDEX_FILE").is_some()
+    {
+        return None;
+    }
+    let (mut nul, mut full_name) = (false, false);
+    for a in sp.rest {
+        match a.as_encoded_bytes() {
+            b"--cached" => {}
+            b"--full-name" => full_name = true,
+            [b'-', short @ ..]
+                if !short.is_empty() && short.iter().all(|c| matches!(c, b'c' | b'z')) =>
+            {
+                nul |= short.contains(&b'z');
+            }
+            _ => return None,
+        }
+    }
+    let repo = sp.resolve_trusted_worktree_repo(git_bin)?;
+    if repo.cfg.has_pager_subcmd_cfg && default_paginate_on_tty(&sp.global_args) {
+        return None;
+    }
+    // Both paths are canonical, so this is the same prefix Git filters the listing by.
+    let rel = repo.work_base.strip_prefix(repo.worktree_root.as_ref()?).ok()?;
+    let mut prefix = rel.as_os_str().as_encoded_bytes().to_vec();
+    if !prefix.is_empty() {
+        if !full_name
+            || cfg!(windows)
+            || (repo.cfg.effective_precompose_unicode() && !prefix.is_ascii())
+        {
+            return None;
+        }
+        prefix.push(b'/');
+    }
+    let bytes =
+        crate::sys::read_bounded_regular_file(&repo.git_dir.join("index"), 64 << 20).ok()?;
+    let (mut out, term) = (Vec::with_capacity(bytes.len() / 2), if nul { b'\0' } else { b'\n' });
+    let deferred = index::scan_dircache_bytes(&bytes, usize::MAX, |path, mode, stage, _, _| {
+        // Git dies when run inside an unpopulated submodule; let it.
+        let inside_gitlink = mode & 0o170000 == 0o160000
+            && prefix.strip_prefix(path).is_some_and(|r| r.starts_with(b"/"));
+        let quoted =
+            !nul && path.iter().any(|&c| !(0x20..0x7f).contains(&c) || c == b'"' || c == b'\\');
+        let defer = stage != 0 || inside_gitlink || quoted;
+        if !defer && path.starts_with(&prefix) {
+            out.extend_from_slice(path);
+            out.push(term);
+        }
+        defer
+    })?;
+    if deferred {
+        return None;
+    }
+    emit_accel_raw_or_fallback(&out)
 }
 
 #[inline]

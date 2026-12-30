@@ -1266,3 +1266,199 @@ fn v41_ctags_zgfp_copied_autowarm_and_sharded_stats_regressions() {
         }
     }
 }
+
+#[test]
+fn v017_telemetry_fastpaths_and_round2_parity() {
+    let r = TempRepo::new("v017_round2_parity");
+    // Enable `index.threads=true` and seed enough tracked files so Git writes an `EOIE` extension
+    // into `.git/index`, exercising the O(1) `EOIE` pre-check on both clean and dirty indexes.
+    r.git_ok(&["config", "index.threads", "true"]);
+    for i in 0..32 {
+        r.write_file(&format!("sub/f_{i:02}.txt"), format!("sub_payload_{i}\n").as_bytes());
+    }
+    for i in 0..4 {
+        r.write_file(
+            &format!("src/m_{}.rs", i % 3),
+            format!("pub const V_{i}: u32 = {i};\n").as_bytes(),
+        );
+        r.commit_all(&format!("commit_{i}"));
+    }
+    // Add a merge commit followed by 5 linear commits so both linear `log -5` and
+    // merge-crossing `--first-parent` range traversal are exercised.
+    r.git_ok(&["checkout", "-q", "-b", "side_fp", "HEAD~2"]);
+    r.write_file("src/side.rs", b"pub const SIDE: u32 = 99;\n");
+    r.commit_all("side_commit");
+    r.git_ok(&["checkout", "-q", "main"]);
+    r.git_ok(&["merge", "--no-ff", "-q", "side_fp", "-m", "merge_side_fp"]);
+    for i in 4..9 {
+        r.write_file(
+            &format!("src/m_{}.rs", i % 3),
+            format!("pub const V_{i}: u32 = {i};\n").as_bytes(),
+        );
+        r.commit_all(&format!("linear_tip_{i}"));
+    }
+    r.rebuild();
+
+    // 1. Clean `git diff --cached` & identical-tree `git diff HEAD HEAD` + conflicting output flags (`rc=128`).
+    for accel_diff in [
+        &["diff", "--cached"][..],
+        &["diff", "--cached", "--stat"],
+        &["diff", "--cached", "--quiet"],
+        &["diff", "HEAD", "HEAD"],
+    ] {
+        r.assert_route(accel_diff, "accelerated-log");
+        r.par(accel_diff);
+    }
+    for bad_diff in [
+        &["diff", "--cached", "--name-only", "--name-status"][..],
+        &["diff", "--name-only", "--name-status", "HEAD", "HEAD"],
+        &["diff", "--cached", "-s", "--name-only"],
+        &["diff", "--cached", "--check", "--name-only"],
+    ] {
+        assert_eq!(r.git(bad_diff).status.code(), Some(128), "expected rc=128 for {bad_diff:?}");
+        r.par(bad_diff);
+    }
+
+    // Dirty `git diff --cached` (staged edit -> EOIE fast-bails and defers to stock git).
+    r.write_file("src/m_0.rs", b"pub const V_STAGED: u32 = 888;\n");
+    r.git_ok(&["add", "src/m_0.rs"]);
+    r.par_all(&[
+        &["diff", "--cached"],
+        &["diff", "--cached", "--stat"],
+        &["diff", "--cached", "--quiet"],
+        &["diff", "--cached", "--name-only", "--name-status"],
+    ]);
+    r.git_ok(&["reset", "-q", "HEAD", "--", "src/m_0.rs"]);
+    r.git_ok(&["checkout", "-q", "--", "src/m_0.rs"]);
+
+    // 2. `rev-parse` `--path-format=absolute` (accelerated) vs `--path-format=relative` (`../.git` parity).
+    r.assert_route(
+        &[
+            "-C",
+            "sub",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+        "accelerated-log",
+    );
+    r.par_all(&[
+        &[
+            "-C",
+            "sub",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+        &[
+            "-C",
+            "sub",
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--path-format=absolute",
+        ],
+        &[
+            "-C",
+            "sub",
+            "rev-parse",
+            "--path-format=relative",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+        &[
+            "-C",
+            "sub",
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--path-format=relative",
+        ],
+    ]);
+    let rel_out = r.zgit_stdout(&["-C", "sub", "rev-parse", "--path-format=relative", "--git-dir"]);
+    assert_eq!(rel_out.trim(), "../.git");
+
+    // 3. `rev-parse --short`, empty `core.abbrev=` (40-hex!), multi-rev, and `HEAD:<path>`.
+    for accel_rp in [
+        &["rev-parse", "--short", "HEAD"][..],
+        &["rev-parse", "HEAD", "HEAD~1"],
+        &["rev-parse", "HEAD:src/m_0.rs"],
+    ] {
+        r.assert_route(accel_rp, "accelerated-log");
+        r.par(accel_rp);
+    }
+    r.par(&["-c", "core.abbrev=", "rev-parse", "--short", "HEAD"]);
+    let empty_abbrev = r.zgit_stdout(&["-c", "core.abbrev=", "rev-parse", "--short", "HEAD"]);
+    assert_eq!(empty_abbrev.trim().len(), 40, "empty core.abbrev= must yield full 40-hex OID");
+
+    // 4. `show :path`, `show ':!bang'` ambiguity fallback, and relative `GIT_INDEX_FILE` with `-C`.
+    r.assert_route(&["show", ":src/m_0.rs"], "accelerated-log");
+    r.par(&["show", ":src/m_0.rs"]);
+    r.assert_env_parity(&["-C", "src", "show", ":src/m_0.rs"], &[("GIT_INDEX_FILE", ".git/index")]);
+
+    // Prove relative `GIT_INDEX_FILE` resolves against pre-`-C` `orig_cwd`, not post-`-C` `src/`.
+    let alt_idx_root = r.root.join("alt_root.idx");
+    fs::copy(r.root.join(".git/index"), &alt_idx_root).unwrap();
+    r.write_file("src/m_0.rs", b"pub const V_ALT_SRC: u32 = 1234;\n");
+    r.git_ok(&["add", "src/m_0.rs"]);
+    fs::copy(r.root.join(".git/index"), r.root.join("src/alt_root.idx")).unwrap();
+    r.git_ok(&["reset", "-q", "HEAD", "--", "src/m_0.rs"]);
+    r.git_ok(&["checkout", "-q", "--", "src/m_0.rs"]);
+    r.assert_env_parity(
+        &["-C", "src", "show", ":src/m_0.rs"],
+        &[("GIT_INDEX_FILE", "alt_root.idx")],
+    );
+    let _ = fs::remove_file(&alt_idx_root);
+    let _ = fs::remove_file(r.root.join("src/alt_root.idx"));
+
+    // `:!bang` and `:^caret` ambiguity fallback when `!bang` is in index and `bang` exists on disk.
+    r.write_file("!bang", b"index_bang_blob\n");
+    r.write_file("bang", b"disk_bang_file\n");
+    r.git_ok(&["add", "!bang"]);
+    r.par(&["show", ":!bang"]);
+    r.par(&["show", ":0:!bang"]);
+    r.git_ok(&["reset", "-q", "HEAD", "--", "!bang"]);
+    let _ = fs::remove_file(r.root.join("!bang"));
+    let _ = fs::remove_file(r.root.join("bang"));
+
+    // 5. `log` fast paths: `--oneline`, `GIT_PAGER_IN_USE=1` + `log.decorate=auto`, `--format`, ranges.
+    for accel_log in [
+        &["log", "-5", "--oneline"][..],
+        &["log", "-5", "--format=%h|%t|%p|%ai|%aI|%ci|%cI"],
+        &["log", "HEAD~4..HEAD", "--oneline", "--first-parent"],
+        &["log", "HEAD~6..HEAD", "--oneline", "--first-parent"],
+        &["log", "HEAD..HEAD", "--oneline"],
+    ] {
+        r.assert_route(accel_log, "accelerated-log");
+        r.par(accel_log);
+    }
+    r.par(&["log", "-8", "--oneline"]);
+    r.assert_env_parity(
+        &["-c", "log.decorate=auto", "log", "-2", "--oneline"],
+        &[("GIT_PAGER_IN_USE", "1")],
+    );
+
+    // 6. `ls-files`, `ls-files -z`, and deleted-dir `.gitattributes` edit before `git diff --cached`.
+    r.par_all(&[&["ls-files"], &["ls-files", "-z"]]);
+
+    r.write_file("attr_dir/.gitattributes", b"*.dat text\n");
+    r.write_file("attr_dir/sample.dat", b"row1\nrow2\n");
+    r.commit_all("add attr_dir gitattributes");
+    r.par(&["diff", "--cached"]);
+    // Edit `.gitattributes` with warn syntax, then delete the directory from the working tree.
+    r.write_file("attr_dir/.gitattributes", b"[attr]custom_macro text\n!bad_pat text\n");
+    r.par(&["diff", "--cached"]);
+    fs::remove_dir_all(r.root.join("attr_dir")).unwrap();
+    r.par(&["diff", "--cached"]);
+    r.par(&["diff", "--cached", "--stat"]);
+    r.git_ok(&["add", "-A", "attr_dir"]);
+    r.par(&["diff", "--cached"]);
+    r.par(&["diff", "--cached", "--stat"]);
+}

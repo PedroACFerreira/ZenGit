@@ -56,6 +56,8 @@ pub const CNT_GUARDED_FALLBACK: usize = 8;
 #[cfg(unix)]
 pub const CNT_ORPHAN_REAPED: usize = 9;
 pub const CNT_BYPASS: usize = 10;
+/// Accelerated plumbing answered in-process: no `git` child was spawned.
+pub const CNT_INPROC_PLUMB: usize = 11;
 
 pub const CNT_SUB_STATUS: usize = 16;
 pub const CNT_SUB_DIFF: usize = 17;
@@ -68,6 +70,12 @@ pub const CNT_SUB_REFS: usize = 23;
 pub const CNT_SUB_REMOTE_NET: usize = 24;
 pub const CNT_SUB_WRITE: usize = 25;
 pub const CNT_SUB_OTHER: usize = 26;
+// Detail counters: each call also counts in its `CNT_SUB_{SHOW,OTHER,WRITE}` family above.
+pub const CNT_SUB_CAT_FILE: usize = 27;
+pub const CNT_SUB_LS_FILES: usize = 28;
+pub const CNT_SUB_CONFIG: usize = 29;
+pub const CNT_SUB_WORKTREE: usize = 30;
+pub const CNT_SUB_STASH: usize = 31;
 
 pub const CNT_LOG_PICKAXE: usize = 32;
 pub const CNT_LOG_GREP_AUTHOR: usize = 33;
@@ -85,6 +93,8 @@ pub const CNT_LAT_5_50MS: usize = 49;
 pub const CNT_LAT_50_250MS: usize = 50;
 pub const CNT_LAT_250_1000MS: usize = 51;
 pub const CNT_LAT_GE_1S: usize = 52;
+pub const CNT_INPROC_TIMED: usize = 53;
+pub const CNT_INPROC_WALL_US: usize = 54;
 
 pub const ROUTE_DIRECT_EXEC: u16 = 1;
 pub const ROUTE_FAST_PLUMBING: u16 = 2;
@@ -95,6 +105,7 @@ pub const ROUTE_SF_FOLLOWER: u16 = 6;
 pub const ROUTE_GUARDED_RO: u16 = 7;
 pub const ROUTE_GUARDED_FALLBACK: u16 = 8;
 pub const ROUTE_ORPHAN_REAPED: u16 = 9;
+pub const ROUTE_INPROC_PLUMBING: u16 = 10;
 
 macro_rules! outln { ($($t:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($t)*); }}; }
 macro_rules! errln { ($($t:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($t)*); }}; }
@@ -184,23 +195,25 @@ fn stats_handle() -> Option<&'static SharedStats> {
 
 impl SharedStats {
     #[inline]
-    fn add(&self, idx: usize, val: u64) {
+    fn add(&self, idx: usize, val: u64) -> u64 {
         assert!(idx < NUM_COUNTERS);
         let p = unsafe { self.mmap.as_mut_ptr().add(self.shard_off + idx * 8) as *const AtomicU64 };
-        unsafe { &*p }.fetch_add(val, Ordering::Relaxed);
+        unsafe { &*p }.fetch_add(val, Ordering::Relaxed)
     }
 
     #[inline]
-    fn bump_shape(&self, sh: &ParsedShape, route_counter: usize) {
-        for c in [CNT_TOTAL, route_counter, sh.sub_counter] {
+    /// Returns this shard's `route_counter` value from before the bump.
+    fn bump_shape(&self, sh: &ParsedShape, route_counter: usize) -> u64 {
+        self.add(CNT_TOTAL, 1);
+        let prior = self.add(route_counter, 1);
+        self.add(sh.sub_counter, 1);
+        for c in [sh.detail_counter, sh.log_counter].into_iter().flatten() {
             self.add(c, 1);
-        }
-        if let Some(lc) = sh.log_counter {
-            self.add(lc, 1);
         }
         if sh.is_status_porcelain {
             self.add(CNT_STATUS_PORCELAIN, 1);
         }
+        prior
     }
 
     fn push_shape(&self, sh: &ParsedShape, rkind: u16, dur_us: u64, code: i32) {
@@ -243,6 +256,7 @@ impl SharedStats {
 
 pub struct ParsedShape {
     pub sub_counter: usize,
+    pub detail_counter: Option<usize>,
     pub log_counter: Option<usize>,
     pub is_status_porcelain: bool,
     hint_name: Option<Vec<u8>>,
@@ -311,7 +325,8 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         no-abbrev abbrev-commit no-abbrev-commit abbrev-ref symbolic-full-name verify quiet short
         porcelain long branch untracked-files ignored ignore-submodules cached staged others deleted
         modified exclude-standard deduplicate full-name full-tree show-toplevel show-prefix
-        show-cdup git-dir git-common-dir is-inside-work-tree is-inside-git-dir is-bare-repository
+        show-cdup git-dir git-common-dir format pretty max-count since until get get-all get-regexp get-urlmatch
+        is-inside-work-tree is-inside-git-dir is-bare-repository
         is-shallow-repository show-current contains no-contains merged no-merged points-at sort
         color no-color decorate no-decorate ext-diff no-ext-diff textconv no-textconv use-mailmap
         no-use-mailmap mailmap no-mailmap show-signature no-show-signature line-number
@@ -364,6 +379,14 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         s if in_words(s, "fetch pull push ls-remote clone") => CNT_SUB_REMOTE_NET,
         s if in_words(s, WRITE_SUBCMDS) => CNT_SUB_WRITE,
         _ => CNT_SUB_OTHER,
+    };
+    let detail_counter = match sub {
+        b"cat-file" => Some(CNT_SUB_CAT_FILE),
+        b"ls-files" => Some(CNT_SUB_LS_FILES),
+        b"config" => Some(CNT_SUB_CONFIG),
+        b"worktree" => Some(CNT_SUB_WORKTREE),
+        b"stash" => Some(CNT_SUB_STASH),
+        _ => None,
     };
 
     let (mut summary, mut summary_len) = ([0u8; 128], 0usize);
@@ -484,7 +507,15 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         _ if has_dashdash_paths => CNT_LOG_PATH_ONLY,
         _ => CNT_LOG_PLAIN,
     });
-    ParsedShape { sub_counter, log_counter, is_status_porcelain, hint_name, summary, summary_len }
+    ParsedShape {
+        sub_counter,
+        detail_counter,
+        log_counter,
+        is_status_porcelain,
+        hint_name,
+        summary,
+        summary_len,
+    }
 }
 
 /// Records an immediate `execvp` handoff (`DirectExec`, `fast-plumbing`, or `ZGIT_BYPASS`).
@@ -495,8 +526,13 @@ pub fn record_exec_handoff(args: &[OsString], route_counter: usize, route_kind: 
     }
     let Some(st) = stats_handle() else { return };
     let sh = classify_and_sanitize_args(args);
-    st.bump_shape(&sh, route_counter);
-    if sh.sub_counter == CNT_SUB_LOG && route_kind != ROUTE_FAST_PLUMBING {
+    let prior = st.bump_shape(&sh, route_counter);
+    // Sample 1 in 32 (per shard) fast-plumbing handoffs so the remaining `execvp` shapes stay visible.
+    let notable = match route_kind {
+        ROUTE_FAST_PLUMBING => prior % 32 == 0,
+        _ => sh.sub_counter == CNT_SUB_LOG,
+    };
+    if notable {
         st.push_shape(&sh, route_kind, 0, 0);
     }
 }
@@ -527,12 +563,17 @@ pub fn record_completed(args: &[OsString], rcnt: usize, rk: u16, dur_us: u64, co
         return;
     }
     let Some(st) = stats_handle() else { return };
+    // The plumbing dispatcher marks zero-spawn answers; callers pass their guarded default for it.
+    let (rcnt, rk) = match crate::tools::get_recorded_route_kind() {
+        ROUTE_INPROC_PLUMBING => (CNT_INPROC_PLUMB, ROUTE_INPROC_PLUMBING),
+        _ => (rcnt, rk),
+    };
     let sh = classify_and_sanitize_args(args);
-    st.bump_shape(&sh, rcnt);
-    let (tc, wc) = if matches!(rcnt, CNT_ACCEL_LOG | CNT_ZERO_HIT_FAST) {
-        (CNT_ACCEL_TIMED, CNT_ACCEL_WALL_US)
-    } else {
-        (CNT_GUARDED_TIMED, CNT_GUARDED_WALL_US)
+    let prior = st.bump_shape(&sh, rcnt);
+    let (tc, wc) = match rcnt {
+        CNT_INPROC_PLUMB => (CNT_INPROC_TIMED, CNT_INPROC_WALL_US),
+        CNT_ACCEL_LOG | CNT_ZERO_HIT_FAST => (CNT_ACCEL_TIMED, CNT_ACCEL_WALL_US),
+        _ => (CNT_GUARDED_TIMED, CNT_GUARDED_WALL_US),
     };
     st.add(tc, 1);
     st.add(wc, dur_us);
@@ -546,10 +587,14 @@ pub fn record_completed(args: &[OsString], rcnt: usize, rk: u16, dur_us: u64, co
         },
         1,
     );
-    let notable = matches!(
-        rk,
-        ROUTE_ACCEL_LOG | ROUTE_ZERO_HIT_FAST | ROUTE_SF_FOLLOWER | ROUTE_ORPHAN_REAPED
-    ) || (rk == ROUTE_GUARDED_FALLBACK && (dur_us >= 10_000 || code != 0));
+    let notable = match rk {
+        ROUTE_ACCEL_LOG | ROUTE_ZERO_HIT_FAST | ROUTE_SF_FOLLOWER | ROUTE_ORPHAN_REAPED => true,
+        // In-process answers dominate agent sessions, so after the first few keep 1 in 32 (per shard):
+        // the shared ring stays uncontended and other routes stay visible.
+        ROUTE_INPROC_PLUMBING => prior < 8 || prior.is_multiple_of(32) || code != 0,
+        ROUTE_GUARDED_FALLBACK => dur_us >= 10_000 || code != 0,
+        _ => false,
+    };
     if dur_us >= 50_000 || notable {
         st.push_shape(&sh, rk, dur_us, code);
     }
@@ -594,7 +639,7 @@ fn init_fresh_stats_file(path: &Path) -> std::io::Result<()> {
 #[inline]
 fn route_label(kind: u16) -> &'static str {
     "other direct-exec fast-plumbing accelerated-log zero-hit-fast singleflight-leader \
-     singleflight-coalesced guarded-readonly log-fallback orphan-reaped"
+     singleflight-coalesced guarded-readonly log-fallback orphan-reaped inproc-plumb"
         .split_whitespace()
         .nth(kind as usize)
         .unwrap_or("other")
@@ -638,7 +683,11 @@ fn open_stats_backing(path: &Path) -> Result<StatsBacking, &'static str> {
 
 fn show_stats(path: &Path, json: bool) -> i32 {
     const _: () = assert!(
-        CNT_BYPASS == 10 && CNT_SUB_OTHER == 26 && CNT_LOG_PLAIN == 36 && CNT_LAT_GE_1S == 52
+        CNT_INPROC_PLUMB == 11
+            && CNT_SUB_OTHER == 26
+            && CNT_SUB_STASH == 31
+            && CNT_LOG_PLAIN == 36
+            && CNT_INPROC_WALL_US == 54
     );
     let disp = path.display();
     if !path.exists() {
@@ -689,14 +738,16 @@ fn show_stats(path: &Path, json: bool) -> i32 {
     }
     events.sort_by_key(|e| e.0);
 
-    let [tot, dex, fp, al, zf, sfl, sff, gro, gfb, orp, byp]: [u64; 11] =
-        c[0..11].try_into().unwrap();
+    let [tot, dex, fp, al, zf, sfl, sff, gro, gfb, orp, byp, ipl]: [u64; 12] =
+        c[0..12].try_into().unwrap();
     let [st, df, lg, rp, shw, bl, gr, rf, net, wr, oth]: [u64; 11] = c[16..27].try_into().unwrap();
+    let [cat, lsf, cfg, wkt, sth]: [u64; 5] = c[27..32].try_into().unwrap();
     let [lpk, lga, lpo, lln, lpl]: [u64; 5] = c[32..37].try_into().unwrap();
     let [ac, aw, gc, gw, lt5, m50, m250, m1k, ge1s]: [u64; 9] = c[44..53].try_into().unwrap();
-    let stp = c[CNT_STATUS_PORCELAIN];
+    let (stp, ic, iw) = (c[CNT_STATUS_PORCELAIN], c[CNT_INPROC_TIMED], c[CNT_INPROC_WALL_US]);
     let accel_avg = if ac > 0 { (aw as f64 / 1000.0) / ac as f64 } else { 0.0 };
     let guard_avg = if gc > 0 { (gw as f64 / 1000.0) / gc as f64 } else { 0.0 };
+    let inproc_avg = if ic > 0 { (iw as f64 / 1000.0) / ic as f64 } else { 0.0 };
 
     if json {
         let mut ev_json = String::from("[");
@@ -719,10 +770,10 @@ fn show_stats(path: &Path, json: bool) -> i32 {
         ev_json.push(']');
         outln!(
             "{{\"enabled\":true,\"uptime_secs\":{age_s},\"total\":{tot},\"total_calls\":{tot},\
-             \"routes\":{{\"direct_exec\":{dex},\"fast_plumbing\":{fp},\"accelerated_log\":{al},\"zero_hit_fast\":{zf},\"singleflight_leader\":{sfl},\"singleflight_coalesced\":{sff},\"guarded_readonly\":{gro},\"log_fallback\":{gfb},\"orphan_reaped\":{orp},\"bypass\":{byp}}},\
-             \"subcommands\":{{\"status\":{st},\"status_porcelain\":{stp},\"diff\":{df},\"log\":{lg},\"rev_parse\":{rp},\"show\":{shw},\"blame\":{bl},\"grep\":{gr},\"refs\":{rf},\"remote\":{net},\"write\":{wr},\"other\":{oth}}},\
+             \"routes\":{{\"direct_exec\":{dex},\"fast_plumbing\":{fp},\"accelerated_log\":{al},\"zero_hit_fast\":{zf},\"singleflight_leader\":{sfl},\"singleflight_coalesced\":{sff},\"guarded_readonly\":{gro},\"log_fallback\":{gfb},\"orphan_reaped\":{orp},\"bypass\":{byp},\"inproc_plumbing\":{ipl}}},\
+             \"subcommands\":{{\"status\":{st},\"status_porcelain\":{stp},\"diff\":{df},\"log\":{lg},\"rev_parse\":{rp},\"show\":{shw},\"blame\":{bl},\"grep\":{gr},\"refs\":{rf},\"remote\":{net},\"write\":{wr},\"other\":{oth},\"cat_file\":{cat},\"ls_files\":{lsf},\"config\":{cfg},\"worktree\":{wkt},\"stash\":{sth}}},\
              \"log_shapes\":{{\"pickaxe\":{lpk},\"grep_author\":{lga},\"path_only\":{lpo},\"line_L\":{lln},\"plain\":{lpl}}},\
-             \"latency\":{{\"accel_timed\":{ac},\"accel_avg_ms\":{accel_avg:.3},\"guarded_timed\":{gc},\"guarded_avg_ms\":{guard_avg:.3},\"lt_5ms\":{lt5},\"ms_5_50\":{m50},\"ms_50_250\":{m250},\"ms_250_1000\":{m1k},\"ge_1s\":{ge1s}}},\"recent_events\":{ev_json}}}"
+             \"latency\":{{\"accel_timed\":{ac},\"accel_avg_ms\":{accel_avg:.3},\"guarded_timed\":{gc},\"guarded_avg_ms\":{guard_avg:.3},\"inproc_timed\":{ic},\"inproc_avg_ms\":{inproc_avg:.3},\"lt_5ms\":{lt5},\"ms_5_50\":{m50},\"ms_50_250\":{m250},\"ms_250_1000\":{m1k},\"ge_1s\":{ge1s}}},\"recent_events\":{ev_json}}}"
         );
         return 0;
     }
@@ -733,17 +784,18 @@ fn show_stats(path: &Path, json: bool) -> i32 {
         out,
         "zgit local usage telemetry (window: {mins}m {secs}s, file: {disp})\n  \
          total git calls      : {tot}\n  \
-         routes               : accel-log={al_tot} (0-hit-fast={zf}) | sf-leader={sfl} sf-coalesced={sff} | guarded-ro={gro} | log-fallback={gfb} | fast-plumb={fp} | direct-exec={dex} | orphan-reaps={orp}\n  \
-         subcommands          : status={st} (porcelain={stp}) | rev-parse={rp} | diff={df} | log={lg} | show={shw} | refs={rf} | blame={bl} | grep={gr} | write={wr} | net={net} | other={oth}\n  \
+         routes               : inproc-plumb={ipl} | accel-log={al_tot} (0-hit-fast={zf}) | sf-leader={sfl} sf-coalesced={sff} | guarded-ro={gro} | log-fallback={gfb} | fast-exec={fp} (plumbing handed to git) | direct-exec={dex} | orphan-reaps={orp}\n  \
+         subcommands          : status={st} (porcelain={stp}) | rev-parse={rp} | diff={df} | log={lg} | show={shw} (cat-file={cat} ls-files={lsf}) | refs={rf} | blame={bl} | grep={gr} | write={wr} (stash={sth}) | net={net} | other={oth} (config={cfg} worktree={wkt})\n  \
          git log shapes       : -S/-G={lpk} | --grep/--author={lga} | -- <path>={lpo} | -L={lln} | plain={lpl}\n  \
-         observed latency     : accel avg {accel_avg:.2} ms ({ac} calls) | guarded avg {guard_avg:.2} ms ({gc} calls) | <5ms={lt5} 5-50ms={m50} 50-250ms={m250} 250ms-1s={m1k} >=1s={ge1s}"
+         observed latency     : inproc avg {inproc_avg:.2} ms ({ic} calls) | accel avg {accel_avg:.2} ms ({ac} calls) | guarded avg {guard_avg:.2} ms ({gc} calls) | <5ms={lt5} 5-50ms={m50} 50-250ms={m250} 250ms-1s={m1k} >=1s={ge1s}"
     );
     if !events.is_empty() {
         let _ = writeln!(out, "  recent notable calls (last {}):", events.len().min(16));
         for (_, _, dur_us, code, rkind, repo, summ) in events.iter().rev().take(16) {
             let (rdisp, rl) =
                 (if repo.is_empty() { "-" } else { repo.as_str() }, route_label(*rkind));
-            let col = if *dur_us == 0 && *rkind != ROUTE_ORPHAN_REAPED {
+            let handed_off = matches!(*rkind, ROUTE_DIRECT_EXEC | ROUTE_FAST_PLUMBING);
+            let col = if *dur_us == 0 && handed_off {
                 "    execvp".to_string()
             } else {
                 format!("{:>7.2} ms", *dur_us as f64 / 1000.0)

@@ -13,7 +13,10 @@ use std::{
     io::{self, Write},
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,7 @@ use std::{
     process::Child,
     sync::{
         Once,
-        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8},
     },
 };
 
@@ -55,7 +58,17 @@ extern "C" fn record_signal(sig: libc::c_int) {
     FORWARDED_SIGNAL.store(sig, AtomicOrdering::Relaxed);
 }
 
+static CHILD_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Children this process has started. Unchanged across a call means the call ran no `git`.
+pub fn child_spawn_count() -> u64 {
+    CHILD_SPAWN_COUNT.load(AtomicOrdering::Relaxed)
+}
+
+/// Every `git` child, here and in other modules, is prepared by this just before it spawns, so this is
+/// also where it is counted.
 pub fn scrub_internal_zgit_env(cmd: &mut Command) {
+    CHILD_SPAWN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     const KEYS: &str = "ZGIT_SEEN_BINS ZGIT_BYPASS ZGIT_REPORT_ROUTE_FILE ZGIT_AUTOWARM_CHILD ZGIT_AUTOUPDATE_CHILD ZGIT_FORCE_AUTOWARM";
     for k in KEYS.split_ascii_whitespace() {
         cmd.env_remove(k);

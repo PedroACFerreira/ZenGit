@@ -22,7 +22,7 @@ use crate::{
         MetaPatternMode, NeedlePlan, PickaxeKind, compile_diff_filter_plan, compile_meta_group_ext,
         compile_needle, conjunct_needle_plans,
     },
-    odb::Oid20,
+    odb::{self, FileChange, GitOdb, Oid20, TreeDiffOutcome},
     plumbing::{any_git_trace_enabled, flag_in, has_any_prefix, rev_may_name_a_file},
     regex_valid::is_valid_posix_ere,
     render::{
@@ -394,6 +394,84 @@ fn small_max_pass(
     }
 }
 
+/// Whether `oid` certainly does (`Some(true)`) or does not (`Some(false)`) change one of `paths`
+/// against its only parent. `None` (merge, gitlink, mode-only noise, unreadable) leaves it to Git.
+fn changes_paths(odb: &GitOdb, oid: &Oid20, paths: &[(Vec<u8>, bool)]) -> Option<bool> {
+    let (meta, parent) = odb.read_commit_full(oid)?;
+    if meta.p1.is_some() || meta.extra_parents || (meta.p0.is_some() && parent.is_none()) {
+        return None;
+    }
+    let mut changes = Vec::new();
+    let outcome = odb.diff_trees_with_paths_filtered(
+        parent.as_ref(),
+        Some(&meta.tree),
+        8192,
+        Some(paths),
+        &mut changes,
+    );
+    (outcome == TreeDiffOutcome::Ok).then_some(())?;
+    let mut unsure = false;
+    for pc in &changes {
+        let (gitlink, certain) = match pc.change {
+            FileChange::Added { mode, .. } | FileChange::Deleted { mode, .. } => {
+                (odb::is_gitlink_mode(mode), true)
+            }
+            FileChange::Modified { old_mode, new_mode, old_oid, new_oid } => (
+                odb::is_gitlink_mode(old_mode) || odb::is_gitlink_mode(new_mode),
+                old_oid != new_oid || (old_mode ^ new_mode) & 0o170100 != 0,
+            ),
+        };
+        let matched = paths.iter().any(|(p, dir_only)| {
+            (pc.path.starts_with(p) && pc.path.get(p.len()) == Some(&b'/'))
+                || (pc.path == *p && (!*dir_only || gitlink))
+        });
+        if matched && certain && !gitlink {
+            return Some(true);
+        }
+        unsure |= matched;
+    }
+    (!unsure).then_some(false)
+}
+
+/// Drops path-Bloom false positives in-process and stops at the `need`-th certain hit, so
+/// `log -n K -- <path>` does not make Git parse thousands of `--stdin` commits before printing `K`.
+/// Unsure commits are kept without counting; `None` leaves the candidates untouched.
+fn cap_path_candidates(e: LogEnv<'_>, c: &[Oid20], need: usize) -> Option<Vec<Oid20>> {
+    let p = e.plan;
+    // Any other filter Git applies while rendering could reject a commit counted as a hit here.
+    if p.pathspecs.is_empty()
+        || p.has_pickaxe
+        || p.has_active_diff_filter()
+        || p.has_meta_patterns()
+        || p.has_since_bound
+        || p.has_until_bound
+        || p.has_ignore_diff_flags
+        || p.only_merges
+        || p.follow
+        || p.is_shortlog()
+        || e.repo.cfg.index_off
+    {
+        return None;
+    }
+    let paths = PathSet::compile(p, e.repo)?.exact_repo_paths()?;
+    let odb = GitOdb::open_fast(&e.repo.common_git_dir)?;
+    let (mut kept, mut hits) = (Vec::new(), 0usize);
+    for (i, oid) in c.iter().enumerate() {
+        if hits == need {
+            break;
+        }
+        if i == 4096 {
+            return None;
+        }
+        let change = changes_paths(&odb, oid, &paths);
+        if change != Some(false) {
+            kept.push(*oid);
+            hits += usize::from(change.is_some());
+        }
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
 fn trim_max(e: LogEnv<'_>, c: Vec<Oid20>, w: usize, sk: &mut usize) -> Option<(Vec<Oid20>, bool)> {
     if c.is_empty() {
         return Some((Vec::new(), true));
@@ -404,6 +482,8 @@ fn trim_max(e: LogEnv<'_>, c: Vec<Oid20>, w: usize, sk: &mut usize) -> Option<(V
         return Some((c, false));
     };
     let need = n.saturating_add(*sk);
+    let capped = (n <= 32 && need < c.len()).then(|| cap_path_candidates(e, &c, need)).flatten();
+    let c = capped.unwrap_or(c);
     let cap = if w < 2 && *sk == 0 && !e.plan.is_shortlog() {
         need.saturating_mul(64).clamp(2048, 8192)
     } else {
@@ -601,7 +681,7 @@ pub(crate) fn execute_accelerated_log(git_bin: &Path, raw: &[OsString], mut plan
         } else {
             "guarded-passthrough (unindexed)"
         };
-        return e.pass(r);
+        return e.pass_direct(r, tiny_bounded_out && repo_has_bdat);
     }
 
     let eff_rl = plan.cli_rename_limit.or(repo.cfg.rename_limit);
