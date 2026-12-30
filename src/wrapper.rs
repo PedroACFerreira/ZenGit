@@ -119,6 +119,10 @@ fn sysctl_parent_and_exe(pid: u32) -> Option<(u32, Option<PathBuf>)> {
     // SAFETY: the length covers one `kinfo_proc`, a plain C record.
     let kp = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<libc::kinfo_proc>()) };
     #[cfg(target_os = "freebsd")]
+    if kp.ki_structsize <= 0 || (kp.ki_structsize as usize) > raw.len() {
+        return None;
+    }
+    #[cfg(target_os = "freebsd")]
     let ppid = kp.ki_ppid;
     #[cfg(target_os = "dragonfly")]
     let ppid = kp.kp_ppid;

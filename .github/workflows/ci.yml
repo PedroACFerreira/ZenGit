@@ -124,7 +124,7 @@ jobs:
           target/${{ matrix.target }}/release/zgit --bench --json --min-speedup 2.0 "$bench_repo"
           rm -rf "$bench_repo"
       - name: Smoke-test Unix installer (Linux & macOS Bash 3.2+)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin'
         run: |
           stage="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-unix-stage.XXXXXX")"
           prefix="$stage/prefix/bin"
@@ -134,13 +134,13 @@ jobs:
           chmod 0755 "$stage/pkg/zgit" "$stage/pkg/install.sh"
           printf '#!/bin/sh\necho foreign-git\n' > "$prefix/git"
           chmod 0755 "$prefix/git"
-          "$stage/pkg/install.sh" --dry-run --auto --prefix "$prefix"
+          /bin/bash "$stage/pkg/install.sh" --dry-run --auto --prefix "$prefix"
           test ! -e "$prefix/zgit"
-          "$stage/pkg/install.sh" --auto --prefix "$prefix"
+          /bin/bash "$stage/pkg/install.sh" --auto --prefix "$prefix"
           "$prefix/zgit" --zgit-version
           test -L "$prefix/git"
           test -f "$prefix/git.bak-pre-zgit"
-          "$stage/pkg/install.sh" --uninstall --prefix "$prefix"
+          /bin/bash "$stage/pkg/install.sh" --uninstall --prefix "$prefix"
           test ! -e "$prefix/zgit"
           test "$("$prefix/git")" = "foreign-git"
           rm -rf "$stage"
@@ -207,7 +207,7 @@ jobs:
           MUSL_BIN="$(pwd)/target/x86_64-unknown-linux-musl/release/zgit"
           GNU_BIN="$(pwd)/target/release/zgit"
           cargo build --locked --release
-          # 1. Lockless-FS (`ENOLCK` on `flock`/`fcntl`) zero-stall check (< 1.0s across key setup + log + piped status):
+          # 1. Lockless-FS (`ENOLCK` on `flock`/`fcntl`) zero-stall check (< 1.0s across key setup + status + index rebuild + log):
           work="$(mktemp -d "${RUNNER_TEMP:-$HOME/.cache}/zgit-lockless.XXXXXX")"
           cat > "$work/nolock.c" <<'EOF'
           #define _GNU_SOURCE
@@ -218,17 +218,9 @@ jobs:
           int fcntl(int fd, int cmd, ...) {
             static int (*real_fcntl)(int, int, long) = 0;
             if (!real_fcntl) real_fcntl = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl");
-            if (cmd == 6 || cmd == 7 || cmd == 37 || cmd == 38) { errno = ENOLCK; return -1; }
-            va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
-            return real_fcntl(fd, cmd, arg);
-          }
-          int fcntl64(int fd, int cmd, ...) {
-            static int (*real_fcntl64)(int, int, long) = 0;
-            if (!real_fcntl64) real_fcntl64 = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl64");
-            if (!real_fcntl64) real_fcntl64 = (int (*)(int, int, long))dlsym(RTLD_NEXT, "fcntl");
             if (cmd == 6 || cmd == 7 || cmd == 13 || cmd == 14 || cmd == 37 || cmd == 38) { errno = ENOLCK; return -1; }
             va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
-            return real_fcntl64(fd, cmd, arg);
+            return real_fcntl(fd, cmd, arg);
           }
           EOF
           gcc -shared -fPIC -O2 "$work/nolock.c" -o "$work/libnolock.so" -ldl
@@ -247,8 +239,8 @@ jobs:
               p = subprocess.run([zgit, "-C", repo, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
           dt = time.monotonic() - t0
           print(f"lockless-FS 4-command elapsed: {dt*1000:.1f} ms")
-          assert dt < 1.5, f"lockless-FS stalled ({dt:.2f}s)!"
-          assert os.path.isfile(os.path.join(cache, "zgit/v1/zgit.key")) or os.path.isfile(os.path.join(cache, "zgit.key"))
+          assert dt < 1.0, f"lockless-FS stalled ({dt:.2f}s)!"
+          assert os.path.isfile(os.path.join(cache, "zgit.key"))
           PY
           rm -rf "$work"
           # 2. Real Debian container (`renameLimit=400` warning parity + unprivileged `/dev/urandom`-blocked `SYS_getrandom` test):
@@ -296,13 +288,14 @@ jobs:
           fi
       - name: Check 32-bit x86 portability
         run: cargo clippy --locked --all-targets --target i686-unknown-linux-gnu -- -D warnings
-      - name: Check Linux ARM64 musl, Windows ARM64, & BSD portability
+      - name: Check Linux ARM64 musl, Windows ARM64, BSD, & illumos portability
         run: |
-          rustup target add x86_64-unknown-freebsd x86_64-unknown-netbsd
+          rustup target add x86_64-unknown-freebsd x86_64-unknown-netbsd x86_64-unknown-illumos
           cargo clippy --locked --all-targets --target aarch64-unknown-linux-musl -- -D warnings
           cargo clippy --locked --all-targets --target aarch64-pc-windows-msvc -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-unknown-freebsd -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-unknown-netbsd -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-unknown-illumos -- -D warnings
       - name: Check MSRV 1.89
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:

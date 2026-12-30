@@ -450,18 +450,22 @@ else
   fi
 fi
 
+_ZGIT_INST_DIR="$PREFIX"
+if [[ -n "$EXE_EXT" ]] && command -v cygpath >/dev/null 2>&1; then
+  _ZGIT_INST_DIR="$(cygpath -w "$PREFIX")"
+fi
 if [[ "$AUTO_WIRE" -eq 1 ]]; then
   echo "[3/3] Wiring drop-in git shim in $PREFIX ..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] $PREFIX/zgit${EXE_EXT} --audit-agents --fix (in $PREFIX)"
+    echo "[dry-run] $PREFIX/zgit${EXE_EXT} --audit-agents --fix (in $_ZGIT_INST_DIR)"
   else
-    ZGIT_INSTALL_DIR="$PREFIX" "$PREFIX/zgit${EXE_EXT}" --audit-agents --fix
+    ZGIT_INSTALL_DIR="$_ZGIT_INST_DIR" "$PREFIX/zgit${EXE_EXT}" --audit-agents --fix
     hash -r; _FIRST_GIT="$(command -v "git${EXE_EXT}" || true)"
     [[ "$_FIRST_GIT" == "$PREFIX/git${EXE_EXT}" ]] || printf 'warning: your shell still runs %s; put %s earlier in PATH to use zgit.\n' "${_FIRST_GIT:-no git}" "$PREFIX" >&2
   fi
 else
   echo "[3/3] Installed '$PREFIX/zgit${EXE_EXT}' side-by-side (left system 'git' untouched)."
-  echo "      Tip: run 'ZGIT_INSTALL_DIR=$PREFIX $PREFIX/zgit${EXE_EXT} --audit-agents --fix' (or re-run install.sh with '--auto') for zero-config drop-in acceleration."
+  echo "      Tip: run 'ZGIT_INSTALL_DIR=$_ZGIT_INST_DIR $PREFIX/zgit${EXE_EXT} --audit-agents --fix' (or re-run install.sh with '--auto') for zero-config drop-in acceleration."
 fi
 
 case ":${PATH:-}:" in *":$PREFIX:"*) ;; *)

@@ -135,7 +135,10 @@ fn regex_exceeds_brace_budget(pat: &[u8], extended: bool) -> bool {
     false
 }
 
-#[cfg(any(all(unix, not(target_env = "gnu")), test))]
+#[cfg(any(
+    all(unix, not(any(target_env = "gnu", target_os = "solaris", target_os = "illumos"))),
+    test
+))]
 fn non_gnu_regex_may_diverge(pat: &[u8], ere: bool, ignore_case: bool) -> bool {
     let starts_dup = |r: &[u8]| match r {
         [b'*', ..] => true,
@@ -188,7 +191,7 @@ pub(crate) fn is_valid_posix_ere(pat: &[u8], ignore_case: bool) -> bool {
     is_valid_posix_regex(pat, true, ignore_case)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
 pub(crate) fn is_valid_posix_regex(pat: &[u8], extended: bool, ignore_case: bool) -> bool {
     if pat.is_empty()
         || pat.len() > 8192
@@ -218,7 +221,7 @@ pub(crate) fn is_valid_posix_regex(pat: &[u8], extended: bool, ignore_case: bool
     }
 }
 
-#[cfg(any(not(unix), test))]
+#[cfg(any(not(unix), target_os = "solaris", target_os = "illumos", test))]
 fn parse_ascii_brace_quantifier(rest: &[u8], bre: bool) -> Option<usize> {
     let parse_num = |s: &[u8]| -> Option<(u32, usize)> {
         let len = s.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -304,9 +307,9 @@ fn parse_ascii_bracket_expr(pat: &[u8], start: usize, ignore_case: bool) -> Opti
     None
 }
 
-/// Conservative pure-Rust ASCII POSIX ERE/BRE syntax validator for non-Unix targets (Windows),
-/// delegating any non-ASCII or syntactically invalid/ambiguous pattern straight to stock `git`.
-#[cfg(any(not(unix), test))]
+/// Conservative pure-Rust ASCII POSIX ERE/BRE syntax validator for targets without `libc::regcomp`
+/// (Windows, Solaris, illumos), delegating any non-ASCII or syntactically invalid/ambiguous pattern straight to stock `git`.
+#[cfg(any(not(unix), target_os = "solaris", target_os = "illumos", test))]
 fn validate_ascii_posix_regex_portable(pat: &[u8], extended: bool, ignore_case: bool) -> bool {
     if pat.is_empty()
         || pat.len() > 8192
@@ -376,7 +379,7 @@ fn validate_ascii_posix_regex_portable(pat: &[u8], extended: bool, ignore_case: 
     group_stack.is_empty() && branch_nonempty
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "solaris", target_os = "illumos"))]
 #[inline]
 pub(crate) fn is_valid_posix_regex(pat: &[u8], extended: bool, ignore_case: bool) -> bool {
     validate_ascii_posix_regex_portable(pat, extended, ignore_case)
