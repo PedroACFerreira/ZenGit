@@ -2,6 +2,24 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## v0.1.6 (2026-12-30)
+
+Default-on 24h GitHub Releases auto-update, `ZGITIDX1 v41` lazy `64 KiB` block authentication, `1.40×–1.95×` faster piped coding-agent rendering, `3.81×` faster large-monorepo swarm status coalescing, hardware SHA-1 intrinsics, and illumos / Solaris / BSD / lockless-FS hardening.
+
+### Packaging & Self-Updating
+
+- **Default-on GitHub Releases background auto-update (`src/self_update.rs`):** Standalone installs check GitHub Releases in the background at most once every 24 hours (`~1 µs` single `stat` on normal Git calls), verify 256-bit FIPS 180-4 SHA-256 digests against `SHA256SUMS` with zero external crates, reject unsafe tar/zip paths and links before unpacking, smoke-test the staged binary (falling back from `-gnu` to static `-musl` on older Linux distributions), co-update copied sibling `git` shims before swapping `zgit`, and automatically skip Homebrew, Cargo, Nix, Scoop, Chocolatey, Winget, and local `target/` builds (`zgit --update [--check|--force]` and `zgit --auto-update [on|off|status]`).
+
+### Engine, Piped Agent Latency, & Swarm Scale (`ZGITIDX1 v41`)
+
+- **Parallel piped rendering after 16-commit early-close probe (`src/render.rs`):** Replaces the 128-commit single-core serial lead on non-TTY pipes with a 16-commit probe that fans the tail out across parallel workers as soon as 2 chunks flush without `EPIPE`, cutting piped coding-agent `git log -S/-G` latency by **`1.40×–1.95×`** (`502 ms -> 257 ms` on `pyrefly -S TypeInfo`, `1,129 ms -> 689 ms` on `pyrefly -G 'TypeInfo::.*arc'`, `3,777 ms -> 2,454 ms` on `biome -G 'BiomeDiagnostic.*severity'`) while still spawning only `1` child `git` on `| head -n 5`.
+- **`ZGITIDX1 v41` lazy `64 KiB` `ctags` block authentication, `.zgfp` memoization, `FICLONE` reflinks, & hardware SHA-1:** Verifies only touched `64 KiB` core OID/DAG blocks on point queries (`merge-base`, `blame`, `log -L`, `last-modified`), memoizes post-fetch pack fingerprint checks in a 32-byte authenticated `.zgfp` sidecar, uses Linux `FICLONE` copy-on-write reflinks when refreshing metadata, prefetches exact Bloom target words (`_mm_prefetch` / `prfm`), adds 8-byte SWAR case-folding & binary detection, and accelerates pack SHA-1 with `x86_64` SHA-NI and `aarch64` ARMv8 SHA-1 intrinsics.
+- **Unbounded large-monorepo singleflight coalescing & 14-shard `stats.bin`:** Moves `batch_{stripe}.lock` ahead of worktree stamping with linearizable `started_mono >= arrival` burst coalescing on repositories of any size (`128`-agent `pyrefly status --porcelain` storm: `247.7 ms -> 65.0 ms`, **`3.81×` faster**) and shards `stats.bin` counters across 14 cache-line-disjoint 512-byte stripes.
+
+### Cross-OS Hardening
+
+- **Lockless filesystems, `/dev`-less containers, Windows handle isolation, & BSD/illumos/Solaris portability:** Falls back in `0 ms` on lockless NFS/Lustre (`LockTry::Unsupported`), adds Linux `SYS_getrandom` and BSD/macOS `arc4random_buf` CSPRNG support, clears `HANDLE_FLAG_INHERIT` around detached Windows spawns, supports Windows elevated `TokenOwner` / `BUILTIN\Administrators` cache ownership and Scoop/WinGet `gitconfig` discovery, converts Git Bash `install.sh --auto` prefixes via `cygpath`, validates FreeBSD `kinfo_proc` struct size, and enforces native Apple Silicon `macos-15` Bash 3.2, Debian Bookworm, FreeBSD, NetBSD, and illumos in CI.
+
 ## v0.1.5 (2026-12-30)
 
 9-domain `ZGITIDX1 v40` Bloom architecture (`0` saturated commits on `biome`), `1,008×` faster rename-heavy 0-hit probes, 256-agent swarm worker budgeting (`88×` less CPU), zero-spawn `diff-tree` / `show` plumbing, and older-Debian / BSD / ancient-Git portability.

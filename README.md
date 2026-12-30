@@ -81,7 +81,7 @@ Standalone installs check GitHub Releases in the background at most once every 2
 
 ## Benchmarks
 
-| Query | Repository | `git` 2.56.1 | `zgit` 0.1.5 | Speedup |
+| Query | Repository | `git` 2.56.1 | `zgit` 0.1.6 | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
 | `-S <missing>` / `-G 'BiomeDiagnostic.*severity'` | `biomejs/biome` (12,050) | 15.39 s / 28.55 s | **15.0 ms / 1.46 s** | **1,008× / 19.6×** |
 | `-S <missing>` (string never committed) | `facebook/pyrefly` (20,055) | 2,603 ms | **11.0 ms** | **237×** |
