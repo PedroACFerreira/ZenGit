@@ -22,11 +22,11 @@
   </picture>
 </p>
 
-`zgit` sits in front of your existing `git` as a `~1.8 MiB` Rust binary. History searches (`git log -S`, `git log -G`, `-P`, `--grep`, `--author`, `--diff-filter`, `-- <path>`, `blame`, `rev-list`, `shortlog`, `merge-base`, `tag --contains`, and multi-revision `git grep`) skip commits that could not match and hand the survivors to stock `git` to format byte for byte. Every write command (`commit`, `rebase`, `merge`, `push`, `checkout`, `reset`, `gc`) `exec`s straight into your real `git` — `zgit` itself never writes inside `.git/`.
+`zgit` sits in front of your existing `git` as a `~1.8 MiB` Rust binary. History searches (`git log -S`, `git log -G`, `-P`, `--grep`, `--author`, `--diff-filter`, `-- <path>`, `blame`, `rev-list`, `shortlog`, `merge-base`, `tag --contains`, `diff-tree`, `show --name-only|--name-status`, and multi-revision `git grep`) skip commits that could not match and hand the survivors to stock `git` to format byte for byte. Every write command (`commit`, `rebase`, `merge`, `push`, `checkout`, `reset`, `gc`) `exec`s straight into your real `git` — `zgit` itself never writes inside `.git/`.
 
-- **Millisecond history search.** Finding which commit added, removed, or changed a symbol across 20,000–25,000 commits drops from `0.64–8.79 s` to `3.7–587 ms` (`11×` to `290×` faster), using `1.9×` to `21×` less peak memory than stock `git`.
+- **Millisecond history search.** Finding which commit added, removed, or changed a symbol across 12,000–25,000 commits drops from `0.64–28.55 s` to `2.0–569 ms` (`13×` to `1,008×` faster), using `1.6×` to `21×` less peak memory than stock `git`.
 - **Zero wait on first run, instant after.** On an unindexed repo, `git log` returns immediately at stock `git` speed while warming a compact cache in `~/.cache/zgit` in the background at idle priority (`~258 ms` on a 25,000-commit pack, or build inline anytime with `zgit --rebuild-index` or `zgit --cache --warm`).
-- **Built for heavy terminal and coding-agent traffic.** On Unix, when a timed-out agent abandons a `git log -p` or `git diff` blocked on a closed or full pipe, `zgit` reaps the orphan process group cleanly; when statuslines or hooks fire identical `git status`, `git ls-files`, or `git diff` bursts at once, they share one `git` run.
+- **Built for heavy terminal and massive coding-agent swarms.** On Unix (Linux, macOS, FreeBSD, OpenBSD, NetBSD) and Windows, `zgit` reaps orphaned child groups blocked on closed or stalled pipes, shares a cross-process kernel worker-token pool so 256+ concurrent agents never oversubscribe CPU cores (`78×` faster wall / `88×` less total CPU on a 256-agent swarm), and coalesces identical `status`, `ls-files`, `grep`, and `diff` storms.
 
 ## Install
 
@@ -80,17 +80,17 @@ Re-running `curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGit/
 
 ## Benchmarks
 
-| Query | Repository | `git` 2.56.1 | `zgit` 0.1.4 | Speedup |
+| Query | Repository | `git` 2.56.1 | `zgit` 0.1.5 | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
-| `-S <missing>` (string never committed) | `facebook/pyrefly` (20,043) | 2,836 ms | **9.8 ms** | **290×** |
-| `-S LegacyTypeParameterLookup` (rare symbol) | `facebook/pyrefly` (20,043) | 2,772 ms | **174.0 ms** | **16×** |
-| `-G 'TypeInfo::.*arc'` (regex diff search) | `facebook/pyrefly` (20,043) | 8,793 ms | **587.0 ms** | **15×** |
-| `-S TypeInfo` (ubiquitous core type) | `facebook/pyrefly` (20,043) | 4,388 ms | **402.0 ms** | **11×** |
-| `-S <missing>` / `-G 'BiomeDiagnostic.*severity'` | `biomejs/biome` (12,046) | 17.36 s / 31.94 s | **0.46 s / 4.79 s** | **38× / 6.7×** |
-| `-S <missing>` / `-S TantivyError` | `quickwit-oss/tantivy` (3,950) | 431.6 ms / 458.0 ms | **2.7 ms / 59.0 ms** | **161× / 7.8×** |
-| `-S <rare>` / `-G <regex>` / `-S <missing>` | 25,131-commit pack | 642.6 / 907.0 / 658.7 ms | **7.8 / 31.1 / 3.7 ms** | **82× / 29× / 177×** |
+| `-S <missing>` / `-G 'BiomeDiagnostic.*severity'` | `biomejs/biome` (12,050) | 15.39 s / 28.55 s | **15.0 ms / 1.46 s** | **1,008× / 19.6×** |
+| `-S <missing>` (string never committed) | `facebook/pyrefly` (20,055) | 2,603 ms | **11.0 ms** | **237×** |
+| `-S LegacyTypeParameterLookup` (rare symbol) | `facebook/pyrefly` (20,055) | 2,578 ms | **141.0 ms** | **18.3×** |
+| `-G 'TypeInfo::.*arc'` (regex diff search) | `facebook/pyrefly` (20,055) | 7,543 ms | **569.0 ms** | **13.3×** |
+| `-S TypeInfo` (ubiquitous core type) | `facebook/pyrefly` (20,055) | 3,943 ms | **309.0 ms** | **12.8×** |
+| `-S <missing>` / `-S TantivyError` | `quickwit-oss/tantivy` (3,956) | 369.0 ms / 411.0 ms | **2.0 ms / 69.0 ms** | **185× / 6.0×** |
+| 256-agent concurrent swarm (wall / total CPU) | `pyrefly` + `biome` | 76.28 s / 1,721 s CPU | **0.98 s / 19.6 s CPU** | **78× / 88× less CPU** |
 
-AMD Ryzen 9 9950X3D on Linux, `hyperfine` mean on a warm index, verified byte for byte across 56 automated parity, fault-injection, multi-worktree concurrency, and cross-platform tests. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still diff every commit that touched a matching file. Full methodology, CPU accounting, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+AMD Ryzen 9 9950X3D on Linux, `hyperfine` mean on a warm index, verified byte for byte across 58 automated parity, fault-injection, multi-worktree concurrency, swarm-stampede, and cross-platform tests. Against `git` pre-tuned with `commit-graph --changed-paths` (`BDAT`) and `multi-pack-index`, `zgit` remains `15×` to `36×` faster in wall time with `29×` to `78×` less total CPU time because path Bloom filters still diff every commit that touched a matching file. Full methodology, CPU accounting, and competitor notes live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it works
 
@@ -102,7 +102,7 @@ AMD Ryzen 9 9950X3D on Linux, `hyperfine` mean on a warm index, verified byte fo
 </p>
 
 1. **An authenticated cache outside `.git/`.** Per-repo index files live in `~/.cache/zgit/v1` (or `%LOCALAPPDATA%\zgit\v1` on Windows; `0700`/`0600` on Unix), lazily verifying `4 KiB` pages with keyed SipHash-2-4 so corrupted or foreign cache pages fall back cleanly to stock `git`.
-2. **Per-commit content, path, and metadata filters.** Memory-mapped packfiles, split `commit-graph` chains, and `multi-pack-index` v1/v2 tables index changed 2/3/4-byte tokens, diff hunk junctions, file paths, commit message/author trigrams, and `--diff-filter` status bits alongside a `16 B/commit` 30-bit generation-number revision graph.
+2. **Per-commit content, copy-source, path, and metadata filters (`ZGITIDX1 v40`).** Memory-mapped packfiles, split `commit-graph` chains, and `multi-pack-index` v1/v2 tables index exact net-changed 4-byte line grams, diff junctions, copy-candidate sources, binary printable-ASCII runs, 2/3-byte short lines, file paths, commit message/author trigrams, and `--diff-filter` status bits alongside a `16 B/commit` 30-bit generation-number revision graph (`0` saturated commits across `pyrefly`, `biome`, and `tantivy`).
 3. **Stock `git` formats every match.** Surviving commit IDs stream into `git log --no-walk=unsorted --stdin` with bounded channel backpressure, keeping Git's exact pickaxe count rules, rename detection, color config, and custom `--format` strings intact.
 4. **Zero-overhead handoff on writes and non-indexed sessions.** Mutating subcommands and non-indexed interactive commands `execvp` straight into `git` on Unix; non-TTY agent pipes get `pidfd` / `kqueue` / `SIGCHLD` orphan reaping (and Windows Job Objects) plus 1,024-slot singleflight coalescing.
 

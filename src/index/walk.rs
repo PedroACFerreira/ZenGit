@@ -22,6 +22,7 @@ pub struct FilteredHeadWalk {
     pub cand_words: usize,
     pub fallback_probe: Option<Oid20>,
     pub warn_only_oids: Vec<Oid20>,
+    pub all_rename_warn_oids: Vec<Oid20>,
     pub any_real_rename_heavy: bool,
 }
 
@@ -141,7 +142,8 @@ impl MappedIndex {
         let (probe, words) = (compile_probe(plan), self.words_slice());
         let monotonic_min_ts =
             ((self.repo_flags & REPO_FLAG_CLOCK_SKEW) == 0).then_some(self.min_commit_ts).flatten();
-        let (mut out, mut warn_only_oids) = (Vec::new(), Vec::new());
+        let (mut out, mut warn_only_oids, mut all_rename_warn_oids) =
+            (Vec::new(), Vec::new(), Vec::new());
         let (mut any_real_rename_heavy, mut cand_words) = (false, 0usize);
         let mut tracker = CheapProbeTracker::default();
         for (step, cid_opt) in cids.enumerate() {
@@ -162,6 +164,9 @@ impl MappedIndex {
                     let (_, nw, fl) = self.meta_at(cid);
                     cand_words = cand_words.saturating_add(weighted_cand_words(nw, fl));
                     let oid = self.oid_at(cid);
+                    if (fl & self.rename_warn_mask) != 0 {
+                        all_rename_warn_oids.push(oid);
+                    }
                     if kind == 2 {
                         warn_only_oids.push(oid);
                     } else if (fl & self.rename_warn_mask) != 0 {
@@ -178,6 +183,7 @@ impl MappedIndex {
             candidates: out,
             cand_words,
             warn_only_oids,
+            all_rename_warn_oids,
             any_real_rename_heavy,
         })
     }

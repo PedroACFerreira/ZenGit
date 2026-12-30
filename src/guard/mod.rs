@@ -124,6 +124,21 @@ unsafe fn raw_errno_ptr() -> *mut libc::c_int {
     return unsafe { libc::__error() };
     #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
     return unsafe { libc::__errno() };
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    return unsafe { libc::___errno() };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    return std::ptr::null_mut();
 }
 
 #[cfg(unix)]
@@ -132,9 +147,11 @@ extern "C" fn on_sigchld_wake(_sig: libc::c_int) {
     if w >= 0 {
         unsafe {
             let ep = raw_errno_ptr();
-            let saved = *ep;
+            let saved = if ep.is_null() { 0 } else { *ep };
             let _ = libc::write(w, (&1u8 as *const u8).cast(), 1);
-            *ep = saved;
+            if !ep.is_null() {
+                *ep = saved;
+            }
         }
     }
 }
@@ -535,9 +552,20 @@ fn supervise(
         let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint);
         (fd >= 0).then_some(fd as libc::c_int)
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     let child_pidfd = orphan::open_kqueue_proc_exit(pid).ok();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
     let child_pidfd: Option<libc::c_int> = None;
     let sigchld_rfd = child_pidfd.is_none().then(sigchld_self_pipe_read_fd).flatten();
     let child_wait_fd = child_pidfd.or(sigchld_rfd);

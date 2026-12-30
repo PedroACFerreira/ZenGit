@@ -1,4 +1,4 @@
-//! Per-commit 7-domain gram extractor (`GramCollector`, `LineDiff`, `trimmed_junction_regions`,
+//! Per-commit 8-domain gram extractor (`GramCollector`, `LineDiff`, `trimmed_junction_regions`,
 //! and `build_single_commit_resilient`).
 
 use std::{cell::RefCell, cmp::Ordering, sync::Arc};
@@ -8,8 +8,9 @@ use crate::{
     needle::{
         DIFF_META_DIR_ADD, DIFF_META_DIR_DEL, DIFF_META_KIND_ADD, DIFF_META_KIND_DEL,
         DIFF_META_KIND_MOD, DIFF_META_KIND_RENAME, DIFF_META_KIND_TYPE, DIFF_META_PATH_ADD,
-        DIFF_META_PATH_DEL, DOM_JUNCTION_G4, DOM_LINE_G2, DOM_LINE_G3, DOM_META_G3, DOM_PATH_DIR,
-        DOM_PATH_FILE, TaggedGram, diff_meta_kind_grams4, diff_meta_path_grams4, tag_gram,
+        DIFF_META_PATH_DEL, DOM_COPY_G4, DOM_DIFF_LINE_G4, DOM_JUNCTION_G4, DOM_LINE_G2,
+        DOM_LINE_G3, DOM_META_G3, DOM_PATH_DIR, DOM_PATH_FILE, TaggedGram, diff_meta_kind_grams4,
+        diff_meta_path_grams4, tag_gram,
     },
     odb::{
         CommitMetaText, FileChange, FullCommitMeta, GitOdb, ObjKind, Oid20, PathFileChange,
@@ -19,13 +20,15 @@ use crate::{
 };
 
 use super::{
-    COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_HAS_COPIES,
+    ADD_DEL_DIFF_LINE_BUDGET, COMMIT_FLAG_BIN_ASCII, COMMIT_FLAG_CONTENT_SAT,
+    COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_DIFF_LINE_SKIP, COMMIT_FLAG_HAS_COPIES,
     COMMIT_FLAG_HAS_RENAMES, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_META_SAT,
-    COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, FAST_DEDUP_LIMIT,
-    MAX_BLOOM_WORDS, MAX_CHANGED_FILES_PER_COMMIT, MAX_COMMIT_CONTENT_BYTES,
-    MAX_INDEXED_BLOB_BYTES, MAX_MERGE_CONTENT_BYTES, REPO_FLAG_HAS_GITLINKS,
-    REPO_FLAG_MAY_NEED_ASTEXTPLAIN, REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
-    probe::{SHORT_DUAL_BIT, compile_query_gram, is_short_gram, path_payloads4},
+    COMMIT_FLAG_MOD_COPY_SRC, COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED,
+    COMMIT_FLAG_SHORT_SKIP, DIFF_LINE_BYTE_BUDGET, FAST_DEDUP_LIMIT, MAX_BLOOM_WORDS,
+    MAX_CHANGED_FILES_PER_COMMIT, MAX_COMMIT_CONTENT_BYTES, MAX_INDEXED_BLOB_BYTES,
+    MAX_MERGE_CONTENT_BYTES, REPO_FLAG_HAS_GITLINKS, REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
+    REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
+    probe::{SHORT_DUAL_BIT, compile_query_gram, is_print_ws_byte, is_short_gram, path_payloads4},
 };
 
 const SAT_HEAVY_FLAGS: u16 = COMMIT_FLAG_SATURATED
@@ -55,7 +58,7 @@ impl BuiltCommit {
     }
 }
 
-const DEDUP_CAP: usize = 32_768;
+const DEDUP_CAP: usize = 131_072;
 const DEDUP_MASK: usize = DEDUP_CAP - 1;
 const LOWER_LUT: [u8; 256] = {
     let (mut t, mut i) = ([0u8; 256], 0usize);
@@ -94,8 +97,12 @@ struct GramCollector {
     structural_spilled: Option<StructuralSnap>,
     in_overflow: bool,
     icase_fold: bool,
+    bin_ascii: bool,
     short_bytes: usize,
     short_skip: bool,
+    diff_line_bytes: usize,
+    add_del_line_bytes: usize,
+    diff_line_skip: bool,
 }
 
 impl GramCollector {
@@ -116,8 +123,9 @@ impl GramCollector {
             self.overflow_bloom.fill(0);
         }
         (self.structural_len, self.structural_spilled) = (None, None);
-        (self.in_overflow, self.icase_fold, self.short_bytes, self.short_skip) =
-            (false, false, 0, false);
+        (self.in_overflow, self.icase_fold, self.bin_ascii) = (false, false, false);
+        (self.short_bytes, self.short_skip) = (0, false);
+        (self.diff_line_bytes, self.add_del_line_bytes, self.diff_line_skip) = (0, 0, false);
     }
 
     #[inline]
@@ -235,11 +243,16 @@ impl GramCollector {
         non_merge_short: bool,
     ) -> (u16, Vec<u64>) {
         if content_sat || self.is_overdense() {
+            let skip_fl = if non_merge_short {
+                COMMIT_FLAG_SHORT_SKIP | COMMIT_FLAG_DIFF_LINE_SKIP
+            } else {
+                0
+            };
             return match self.finish_structural_words() {
                 Some(w) => (
                     flags
                         | COMMIT_FLAG_CONTENT_SAT
-                        | if non_merge_short { COMMIT_FLAG_SHORT_SKIP } else { 0 }
+                        | skip_fl
                         | if meta_icase { COMMIT_FLAG_ICASE_FOLD } else { 0 },
                     w,
                 ),
@@ -248,7 +261,9 @@ impl GramCollector {
         }
         let out_fl = flags
             | if self.icase_fold { COMMIT_FLAG_ICASE_FOLD } else { 0 }
-            | if non_merge_short && self.short_skip { COMMIT_FLAG_SHORT_SKIP } else { 0 };
+            | if self.bin_ascii { COMMIT_FLAG_BIN_ASCII } else { 0 }
+            | if non_merge_short && self.short_skip { COMMIT_FLAG_SHORT_SKIP } else { 0 }
+            | if non_merge_short && self.diff_line_skip { COMMIT_FLAG_DIFF_LINE_SKIP } else { 0 };
         let words = if self.in_overflow {
             let n = Self::fold_bloom_in_place(&mut self.overflow_bloom);
             self.overflow_bloom[..n].to_vec()
@@ -300,7 +315,7 @@ impl GramCollector {
         );
     }
 
-    fn add_junction_region(&mut self, region: &[u8]) {
+    fn add_junction_dom(&mut self, dom: u8, region: &[u8]) {
         if region.is_empty() {
             return;
         }
@@ -314,14 +329,76 @@ impl GramCollector {
             g = (g >> 8) | ((LOWER_LUT[b as usize] as u32) << 24);
             seen += 1;
             if seen >= 4 {
-                self.insert(tag_gram(DOM_JUNCTION_G4, g));
+                self.insert(tag_gram(dom, g));
             }
+        }
+    }
+
+    #[inline]
+    fn add_junction_region(&mut self, region: &[u8]) {
+        self.add_junction_dom(DOM_JUNCTION_G4, region);
+    }
+
+    fn add_binary_ascii_dom(&mut self, dom: u8, blob: &[u8]) {
+        (self.bin_ascii, self.icase_fold) = (true, true);
+        if dom == DOM_JUNCTION_G4 {
+            (self.short_skip, self.diff_line_skip) = (true, true);
+        }
+        if blob.is_empty() {
+            return;
+        }
+        let tail_nl = *blob.last().unwrap() != b'\n';
+        if blob.len() + 1 + usize::from(tail_nl) < 4 {
+            return;
+        }
+        let (mut g, mut seen) = ((b'\n' as u32) << 24, 1usize);
+        for &b in blob.iter().chain(if tail_nl { &b"\n"[..] } else { &[][..] }) {
+            if is_print_ws_byte(b) {
+                g = (g >> 8) | ((LOWER_LUT[b as usize] as u32) << 24);
+                seen += 1;
+                if seen >= 4 {
+                    self.insert(tag_gram(dom, g));
+                }
+            } else {
+                seen = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_binary_ascii_g4(&mut self, blob: &[u8]) {
+        self.add_binary_ascii_dom(DOM_JUNCTION_G4, blob);
+    }
+
+    fn add_copy_source_blob(&mut self, blob: &[u8]) {
+        if is_binary_blob(blob) {
+            self.add_binary_ascii_dom(DOM_COPY_G4, blob);
+        } else {
+            self.add_junction_dom(DOM_COPY_G4, blob);
         }
     }
 
     fn add_changed_line(&mut self, raw_line: &[u8]) {
         let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
-        if self.short_skip || line.len() < 2 {
+        if line.len() < 2 || (self.short_skip && self.diff_line_skip) {
+            return;
+        }
+        if !self.diff_line_skip && line.len() >= 4 {
+            self.diff_line_bytes = self.diff_line_bytes.saturating_add(line.len());
+            if self.diff_line_bytes > DIFF_LINE_BYTE_BUDGET {
+                self.diff_line_skip = true;
+            } else {
+                let mut g = (LOWER_LUT[line[0] as usize] as u32)
+                    | ((LOWER_LUT[line[1] as usize] as u32) << 8)
+                    | ((LOWER_LUT[line[2] as usize] as u32) << 16);
+                for &rb in &line[3..] {
+                    g = (g & 0x00ff_ffff) | ((LOWER_LUT[rb as usize] as u32) << 24);
+                    self.insert(tag_gram(DOM_DIFF_LINE_G4, g));
+                    g >>= 8;
+                }
+            }
+        }
+        if self.short_skip {
             return;
         }
         self.short_bytes = self.short_bytes.saturating_add(line.len());
@@ -347,16 +424,24 @@ impl GramCollector {
     }
 
     fn add_whole_blob_lines(&mut self, blob: &[u8]) {
-        if self.short_skip {
+        if self.short_skip && self.diff_line_skip {
             return;
+        }
+        if !self.diff_line_skip {
+            self.add_del_line_bytes = self.add_del_line_bytes.saturating_add(blob.len());
+            if self.add_del_line_bytes > ADD_DEL_DIFF_LINE_BUDGET {
+                self.diff_line_skip = true;
+            }
         }
         if blob.len() > SHORT_GRAM_BYTE_BUDGET {
             self.short_skip = true;
+        }
+        if self.short_skip && self.diff_line_skip {
             return;
         }
         for line in blob.split_inclusive(|&c| c == b'\n') {
             self.add_changed_line(line);
-            if self.short_skip {
+            if self.short_skip && self.diff_line_skip {
                 break;
             }
         }
@@ -368,10 +453,12 @@ impl GramCollector {
             *content_sat = true;
         } else if !*content_sat {
             for &b in blobs {
-                self.add_junction_region(b);
-            }
-            for &b in blobs {
-                self.add_whole_blob_lines(b);
+                if is_binary_blob(b) {
+                    self.add_binary_ascii_g4(b);
+                } else {
+                    self.add_junction_region(b);
+                    self.add_whole_blob_lines(b);
+                }
             }
         }
     }
@@ -390,22 +477,26 @@ impl GramCollector {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NetLine {
+    net: i32,
+    side_st: u32,
+    en: u32,
+}
+
 #[derive(Default)]
 struct LineDiff {
     tab: Vec<(u64, u32, u32)>,
     epoch: u32,
-    net: Vec<(i32, u32, u32)>,
+    net: Vec<NetLine>,
 }
 
 impl LineDiff {
-    fn emit_changed<'x>(
-        &mut self,
-        a: &'x [u8],
-        b: &'x [u8],
-        mut emit: impl FnMut(&'x [u8]),
-    ) -> bool {
+    fn process(&mut self, a: &[u8], b: &[u8], col: &mut GramCollector) -> bool {
         let nl = bytecount_nl(a) + bytecount_nl(b) + 2;
-        if nl > 262_144 {
+        if nl > 262_144 || a.len() >= (1 << 31) || b.len() >= (1 << 31) {
+            col.add_junction_region(a);
+            col.add_junction_region(b);
             return false;
         }
         let cap = nl.saturating_mul(2).next_power_of_two().max(128);
@@ -430,26 +521,28 @@ impl LineDiff {
             let (delta, mut st) = (if side == 0 { 1 } else { -1 }, 0usize);
             for l in src.split_inclusive(|&c| c == b'\n') {
                 let en = st + l.len();
-                let (Some(st32), Ok(en32)) =
-                    (u32::try_from(st).ok().filter(|&v| v < (1 << 31)), u32::try_from(en))
-                else {
-                    emit(l);
-                    st = en;
-                    continue;
-                };
+                let (st32, en32) = (st as u32, en as u32);
                 let h = fast_hash64(l);
                 let mut i = (h as usize) & mask;
                 loop {
                     let e = self.tab[i];
                     if e.1 != ep {
-                        self.tab[i] = (h, ep, self.net.len() as u32);
-                        self.net.push((delta, (st32 << 1) | (side as u32), en32));
+                        let nid = self.net.len() as u32;
+                        self.tab[i] = (h, ep, nid);
+                        self.net.push(NetLine {
+                            net: delta,
+                            side_st: (st32 << 1) | (side as u32),
+                            en: en32,
+                        });
                         break;
                     }
                     if e.0 == h {
                         let n = &mut self.net[e.2 as usize];
-                        if &[a, b][(n.1 & 1) as usize][(n.1 >> 1) as usize..n.2 as usize] == l {
-                            n.0 += delta;
+                        if &[a, b][(n.side_st & 1) as usize]
+                            [(n.side_st >> 1) as usize..n.en as usize]
+                            == l
+                        {
+                            n.net += delta;
                             break;
                         }
                     }
@@ -459,12 +552,24 @@ impl LineDiff {
             }
         }
         for n in &self.net {
-            if n.0 != 0 {
-                emit(&[a, b][(n.1 & 1) as usize][(n.1 >> 1) as usize..n.2 as usize]);
+            if n.net != 0 {
+                col.add_changed_line(
+                    &[a, b][(n.side_st & 1) as usize][(n.side_st >> 1) as usize..n.en as usize],
+                );
             }
         }
+
+        // Index full trimmed junction regions into `DOM_JUNCTION_G4` (sound across all diff
+        // algorithms, `xdl_cleanup_records` multi-match discards, and Myers `mxcost` cutoffs).
+        col.add_junction_region(a);
+        col.add_junction_region(b);
         true
     }
+}
+
+#[inline]
+fn is_binary_blob(b: &[u8]) -> bool {
+    b[..b.len().min(8000)].contains(&0)
 }
 
 #[inline]
@@ -888,6 +993,8 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                         content_bytes = content_bytes.saturating_add(b.len());
                         if content_bytes > MAX_MERGE_CONTENT_BYTES {
                             content_sat = true;
+                        } else if is_binary_blob(&b) {
+                            col.add_binary_ascii_g4(&b);
                         } else {
                             col.add_junction_region(&b);
                         }
@@ -924,7 +1031,13 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                                     load_blob_or_sat(odb, old_mode, &old_oid, &mut content_sat)?
                                 && may_copy_size(a.len())
                             {
-                                col.ingest_blobs(&[&a], &mut content_bytes, &mut content_sat);
+                                content_bytes = content_bytes.saturating_add(a.len());
+                                if content_bytes > MAX_COMMIT_CONTENT_BYTES {
+                                    content_sat = true;
+                                } else if !content_sat {
+                                    flags |= COMMIT_FLAG_MOD_COPY_SRC;
+                                    col.add_copy_source_blob(&a);
+                                }
                             }
                             continue;
                         }
@@ -936,29 +1049,30 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                         else {
                             continue;
                         };
+                        let copy_pair = may_copy_size(a.len());
                         if !same_gl {
                             col.ingest_blobs(&[&a, &b], &mut content_bytes, &mut content_sat);
                         } else {
                             let (ra, rb) = trimmed_junction_regions(&a, &b);
-                            let copy_pair = may_copy_size(a.len());
                             let r_len =
                                 if copy_pair { a.len() + rb.len() } else { ra.len() + rb.len() };
                             content_bytes = content_bytes.saturating_add(r_len);
                             if content_bytes > MAX_COMMIT_CONTENT_BYTES {
                                 content_sat = true;
-                            } else {
+                            } else if !content_sat {
                                 if copy_pair {
-                                    col.add_junction_region(&a);
-                                    col.add_whole_blob_lines(&a);
-                                } else {
-                                    col.add_junction_region(ra);
+                                    flags |= COMMIT_FLAG_MOD_COPY_SRC;
+                                    col.add_copy_source_blob(&a);
                                 }
-                                col.add_junction_region(rb);
-                                if !col.short_skip {
-                                    col.short_skip |= !TLS_LINEDIFF.with(|ld| {
-                                        ld.borrow_mut()
-                                            .emit_changed(ra, rb, |l| col.add_changed_line(l))
-                                    });
+                                if is_binary_blob(&a) || is_binary_blob(&b) {
+                                    col.add_binary_ascii_g4(ra);
+                                    col.add_binary_ascii_g4(rb);
+                                } else {
+                                    let ok = TLS_LINEDIFF
+                                        .with(|ld| ld.borrow_mut().process(ra, rb, &mut col));
+                                    if !ok {
+                                        (col.short_skip, col.diff_line_skip) = (true, true);
+                                    }
                                 }
                             }
                         }

@@ -178,8 +178,19 @@ impl GitOdb {
         max_files: usize,
         out: &mut Vec<PathFileChange>,
     ) -> TreeDiffOutcome {
+        self.diff_trees_with_paths_filtered(old_t, new_t, max_files, None, out)
+    }
+
+    pub fn diff_trees_with_paths_filtered(
+        &self,
+        old_t: Option<&Oid20>,
+        new_t: Option<&Oid20>,
+        max_files: usize,
+        exact_paths: Option<&[(Vec<u8>, bool)]>,
+        out: &mut Vec<PathFileChange>,
+    ) -> TreeDiffOutcome {
         let mut path_buf = Vec::with_capacity(128);
-        self.diff_trees_depth(old_t, new_t, 0, max_files, &mut path_buf, out)
+        self.diff_trees_depth(old_t, new_t, 0, max_files, exact_paths, &mut path_buf, out)
     }
 
     /// Resolves `comps` (`["src", "core", "planner.rs"]`) under `root_tree`.
@@ -407,12 +418,23 @@ impl GitOdb {
         }
     }
 
+    fn subtree_may_intersect(sub_path: &[u8], exact_paths: Option<&[(Vec<u8>, bool)]>) -> bool {
+        let Some(eps) = exact_paths else { return true };
+        eps.iter().any(|(ep, _)| {
+            sub_path == ep.as_slice()
+                || (ep.starts_with(sub_path) && ep.get(sub_path.len()) == Some(&b'/'))
+                || (sub_path.starts_with(ep) && sub_path.get(ep.len()) == Some(&b'/'))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn diff_trees_depth(
         &self,
         old_t: Option<&Oid20>,
         new_t: Option<&Oid20>,
         depth: usize,
         max_files: usize,
+        exact_paths: Option<&[(Vec<u8>, bool)]>,
         path_buf: &mut Vec<u8>,
         out: &mut Vec<PathFileChange>,
     ) -> TreeDiffOutcome {
@@ -458,7 +480,15 @@ impl GitOdb {
             match ord {
                 Ordering::Less => {
                     let a = cur_a.take().unwrap();
-                    let r = self.emit_one_side(&a, false, depth + 1, max_files, path_buf, out);
+                    let r = self.emit_one_side(
+                        &a,
+                        false,
+                        depth + 1,
+                        max_files,
+                        exact_paths,
+                        path_buf,
+                        out,
+                    );
                     if r != TreeDiffOutcome::Ok {
                         return r;
                     }
@@ -467,7 +497,15 @@ impl GitOdb {
                 }
                 Ordering::Greater => {
                     let b = cur_b.take().unwrap();
-                    let r = self.emit_one_side(&b, true, depth + 1, max_files, path_buf, out);
+                    let r = self.emit_one_side(
+                        &b,
+                        true,
+                        depth + 1,
+                        max_files,
+                        exact_paths,
+                        path_buf,
+                        out,
+                    );
                     if r != TreeDiffOutcome::Ok {
                         return r;
                     }
@@ -480,14 +518,19 @@ impl GitOdb {
                         match (is_tree_mode(a.mode), is_tree_mode(b.mode)) {
                             (true, true) => {
                                 let saved = push_path_comp(path_buf, a.name);
-                                let r = self.diff_trees_depth(
-                                    Some(&a.oid),
-                                    Some(&b.oid),
-                                    depth + 1,
-                                    max_files,
-                                    path_buf,
-                                    out,
-                                );
+                                let r = if Self::subtree_may_intersect(path_buf, exact_paths) {
+                                    self.diff_trees_depth(
+                                        Some(&a.oid),
+                                        Some(&b.oid),
+                                        depth + 1,
+                                        max_files,
+                                        exact_paths,
+                                        path_buf,
+                                        out,
+                                    )
+                                } else {
+                                    TreeDiffOutcome::Ok
+                                };
                                 path_buf.truncate(saved);
                                 if r != TreeDiffOutcome::Ok {
                                     return r;
@@ -495,15 +538,17 @@ impl GitOdb {
                             }
                             (false, false) => {
                                 let saved = push_path_comp(path_buf, a.name);
-                                out.push(PathFileChange {
-                                    path: path_buf.clone(),
-                                    change: FileChange::Modified {
-                                        old_mode: a.mode,
-                                        new_mode: b.mode,
-                                        old_oid: a.oid,
-                                        new_oid: b.oid,
-                                    },
-                                });
+                                if Self::subtree_may_intersect(path_buf, exact_paths) {
+                                    out.push(PathFileChange {
+                                        path: path_buf.clone(),
+                                        change: FileChange::Modified {
+                                            old_mode: a.mode,
+                                            new_mode: b.mode,
+                                            old_oid: a.oid,
+                                            new_oid: b.oid,
+                                        },
+                                    });
+                                }
                                 path_buf.truncate(saved);
                                 if out.len() > max_files {
                                     return TreeDiffOutcome::Saturated;
@@ -515,6 +560,7 @@ impl GitOdb {
                                     false,
                                     depth + 1,
                                     max_files,
+                                    exact_paths,
                                     path_buf,
                                     out,
                                 );
@@ -526,6 +572,7 @@ impl GitOdb {
                                     true,
                                     depth + 1,
                                     max_files,
+                                    exact_paths,
                                     path_buf,
                                     out,
                                 );
@@ -544,21 +591,41 @@ impl GitOdb {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_one_side(
         &self,
         e: &TreeEntry<'_>,
         added: bool,
         depth: usize,
         max_files: usize,
+        exact_paths: Option<&[(Vec<u8>, bool)]>,
         path_buf: &mut Vec<u8>,
         out: &mut Vec<PathFileChange>,
     ) -> TreeDiffOutcome {
         let saved = push_path_comp(path_buf, e.name);
-        let r = if is_tree_mode(e.mode) {
+        let r = if !Self::subtree_may_intersect(path_buf, exact_paths) {
+            TreeDiffOutcome::Ok
+        } else if is_tree_mode(e.mode) {
             if added {
-                self.diff_trees_depth(None, Some(&e.oid), depth, max_files, path_buf, out)
+                self.diff_trees_depth(
+                    None,
+                    Some(&e.oid),
+                    depth,
+                    max_files,
+                    exact_paths,
+                    path_buf,
+                    out,
+                )
             } else {
-                self.diff_trees_depth(Some(&e.oid), None, depth, max_files, path_buf, out)
+                self.diff_trees_depth(
+                    Some(&e.oid),
+                    None,
+                    depth,
+                    max_files,
+                    exact_paths,
+                    path_buf,
+                    out,
+                )
             }
         } else {
             out.push(PathFileChange {

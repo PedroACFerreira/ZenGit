@@ -1279,18 +1279,28 @@ fn sigchld_ign_autowarm_cloexec_split_graph_and_shim_backup() {
         assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
         let (r_fd, w_fd) = (pfds[0], pfds[1]);
         unsafe {
-            let fl = libc::fcntl(w_fd, libc::F_GETFD);
-            libc::fcntl(w_fd, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
+            libc::fcntl(r_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(w_fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let cold_out = Command::new(&zgit)
+        let mut cold_cmd = Command::new(&zgit);
+        cold_cmd
             .current_dir(&repo.root)
             .env("ZGIT_GIT_BIN", stock_git())
             .env("ZGIT_CACHE_DIR", &cold_cache)
             .env_remove("ZGIT_NO_AUTOWARM")
             .env("ZGIT_FORCE_AUTOWARM", "1")
-            .args(["log", "-n", "3", "--oneline", "-S", "tok_alpha_"])
-            .output()
-            .unwrap();
+            .args(["log", "-n", "3", "--oneline", "-S", "tok_alpha_"]);
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cold_cmd.pre_exec(move || {
+                let fl = libc::fcntl(w_fd, libc::F_GETFD);
+                if fl >= 0 {
+                    libc::fcntl(w_fd, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+        let cold_out = cold_cmd.output().unwrap();
         assert!(cold_out.status.success());
         unsafe { libc::close(w_fd) };
         let mut pfd = libc::pollfd { fd: r_fd, events: libc::POLLIN, revents: 0 };

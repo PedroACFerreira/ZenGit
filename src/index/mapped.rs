@@ -28,8 +28,9 @@ use crate::{
 };
 
 use super::{
-    COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY, COMMIT_FLAG_HAS_COPIES,
-    COMMIT_FLAG_HAS_RENAMES, COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_META_SAT,
+    COMMIT_FLAG_BIN_ASCII, COMMIT_FLAG_CONTENT_SAT, COMMIT_FLAG_COPY_HEAVY,
+    COMMIT_FLAG_DIFF_LINE_SKIP, COMMIT_FLAG_HAS_COPIES, COMMIT_FLAG_HAS_RENAMES,
+    COMMIT_FLAG_ICASE_FOLD, COMMIT_FLAG_MERGE, COMMIT_FLAG_META_SAT, COMMIT_FLAG_MOD_COPY_SRC,
     COMMIT_FLAG_RENAME_HEAVY, COMMIT_FLAG_SATURATED, COMMIT_FLAG_SHORT_SKIP, FORMAT_VERSION,
     HEADER_LEN, MAGIC, NONE_CID, PARENT_UNINDEXED_BIT, REPO_FLAG_CLOCK_SKEW,
     REPO_FLAG_MAIN_WALK_LINEAR, RepoContext, TS34_MASK, WALK_MAGIC, WORDS_BLOCK_SHIFT,
@@ -71,6 +72,7 @@ pub struct MappedIndex {
     pub repo_flags: u32,
     pub rename_warn_mask: u16,
     maintenance_flags: u8,
+    pub(super) copy_detection: bool,
     pub(super) meta_probe: Option<CompiledProbe>,
     pub(super) meta_icase: bool,
     pub(super) exclude_merges: bool,
@@ -187,6 +189,7 @@ impl MappedIndex {
             repo_flags,
             rename_warn_mask: COMMIT_FLAG_RENAME_HEAVY,
             maintenance_flags,
+            copy_detection: false,
             meta_probe: None,
             meta_icase: false,
             exclude_merges: false,
@@ -354,6 +357,7 @@ impl MappedIndex {
         } else {
             heavy
         };
+        self.copy_detection = p.copy_detection;
         self.meta_probe = p.meta_plan.and_then(compile_probe);
         (self.meta_icase, self.exclude_merges, self.only_merges) =
             (p.meta_icase, p.exclude_merges, p.only_merges);
@@ -635,9 +639,9 @@ impl MappedIndex {
             return (0, 0, COMMIT_FLAG_SATURATED);
         };
         let raw = le_u64(bytes, 0);
-        let w_off = usize::try_from(raw & ((1u64 << 34) - 1)).unwrap_or(usize::MAX);
-        let nw = usize::try_from((raw >> 34) & ((1u64 << 19) - 1)).unwrap_or(usize::MAX);
-        (w_off, nw, (raw >> 53) as u16)
+        let w_off = usize::try_from(raw & ((1u64 << 32) - 1)).unwrap_or(usize::MAX);
+        let nw = usize::try_from((raw >> 32) & ((1u64 << 19) - 1)).unwrap_or(usize::MAX);
+        (w_off, nw, (raw >> 51) as u16)
     }
 
     #[inline]
@@ -806,16 +810,36 @@ impl MappedIndex {
         arena: &[u64],
         cp: &CompiledProbe,
     ) -> bool {
-        if (flags & COMMIT_FLAG_CONTENT_SAT) != 0 {
+        if (flags & COMMIT_FLAG_CONTENT_SAT) != 0
+            || (!cp.ascii_printable && (flags & COMMIT_FLAG_BIN_ASCII) != 0)
+        {
             return true;
         }
-        if cp.uses_short && (flags & (COMMIT_FLAG_SHORT_SKIP | COMMIT_FLAG_MERGE)) != 0 {
-            return cp
-                .long_only_branches
+        let need_long_only = (flags & COMMIT_FLAG_MERGE) != 0
+            || (cp.uses_diff_g4 && (flags & COMMIT_FLAG_DIFF_LINE_SKIP) != 0)
+            || (cp.uses_short && !cp.uses_diff_g4 && (flags & COMMIT_FLAG_SHORT_SKIP) != 0);
+        let base_hit = if need_long_only {
+            if cp.uses_short || cp.uses_diff_g4 {
+                cp.long_only_branches
+                    .as_ref()
+                    .is_none_or(|lb| self.slice_matches_branches(w_off, n_words, arena, lb))
+            } else {
+                self.slice_matches_branches(w_off, n_words, arena, &cp.branches)
+            }
+        } else if cp.uses_short && (flags & COMMIT_FLAG_SHORT_SKIP) != 0 {
+            cp.diff_g4_branches
                 .as_ref()
-                .is_none_or(|lb| self.slice_matches_branches(w_off, n_words, arena, lb));
-        }
-        self.slice_matches_branches(w_off, n_words, arena, &cp.branches)
+                .is_none_or(|db| self.slice_matches_branches(w_off, n_words, arena, db))
+        } else {
+            self.slice_matches_branches(w_off, n_words, arena, &cp.branches)
+        };
+        base_hit
+            || (self.copy_detection
+                && (flags & COMMIT_FLAG_MOD_COPY_SRC) != 0
+                && cp
+                    .copy_g4_branches
+                    .as_ref()
+                    .is_none_or(|cb| self.slice_matches_branches(w_off, n_words, arena, cb)))
     }
 
     #[inline]

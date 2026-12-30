@@ -11,7 +11,8 @@ use crate::{
     auth::{fast_hash64, mix64},
     cli::LogPlan,
     needle::{
-        DOM_LINE_G2, DOM_LINE_G3, DOM_PATH_DIR, DOM_PATH_FILE, NeedlePlan, TaggedGram, tag_gram,
+        DOM_COPY_G4, DOM_DIFF_LINE_G4, DOM_JUNCTION_G4, DOM_LINE_G2, DOM_LINE_G3, DOM_PATH_DIR,
+        DOM_PATH_FILE, NeedlePlan, TaggedGram, gram_rarity_cost, tag_gram,
     },
     odb::Oid20,
 };
@@ -29,6 +30,27 @@ pub(super) struct QueryGram {
 #[inline]
 pub(super) const fn is_short_gram(g: TaggedGram) -> bool {
     matches!((g >> 32) as u8, DOM_LINE_G2 | DOM_LINE_G3)
+}
+
+#[inline]
+pub(super) const fn is_diff_line_g4(g: TaggedGram) -> bool {
+    ((g >> 32) as u8) == DOM_DIFF_LINE_G4
+}
+
+#[inline]
+pub(super) const fn is_print_ws_byte(b: u8) -> bool {
+    matches!(b, 0x20..=0x7e | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+fn gram_is_ascii_printable(g: TaggedGram) -> bool {
+    let raw = (g as u32).to_le_bytes();
+    match (g >> 32) as u8 {
+        DOM_JUNCTION_G4 | DOM_DIFF_LINE_G4 | DOM_COPY_G4 => raw.into_iter().all(is_print_ws_byte),
+        DOM_LINE_G3 => raw[..3].iter().copied().all(is_print_ws_byte),
+        DOM_LINE_G2 => raw[..2].iter().copied().all(is_print_ws_byte),
+        _ => true,
+    }
 }
 
 #[inline]
@@ -55,41 +77,89 @@ pub(super) fn compile_path_grams4(dom: u8, p4: [u32; 4]) -> [QueryGram; 4] {
 #[derive(Clone)]
 pub(super) struct CompiledProbe {
     pub branches: Vec<Vec<QueryGram>>,
+    pub diff_g4_branches: Option<Vec<Vec<QueryGram>>>,
     pub long_only_branches: Option<Vec<Vec<QueryGram>>>,
+    pub copy_g4_branches: Option<Vec<Vec<QueryGram>>>,
     pub uses_short: bool,
+    pub uses_diff_g4: bool,
+    pub ascii_printable: bool,
+}
+
+#[inline]
+fn gram_probe_sort_key(g: TaggedGram, qg: QueryGram) -> u32 {
+    let dom_tier: u32 = match (g >> 32) as u8 {
+        DOM_DIFF_LINE_G4 => 0,
+        DOM_LINE_G3 => 2,
+        DOM_LINE_G2 => 3,
+        _ => 1,
+    };
+    let bit_pen = 3u32.saturating_sub(qg.mask.count_ones());
+    (dom_tier << 24) | (bit_pen << 16) | u32::from(gram_rarity_cost(g))
 }
 
 fn expand_branch_grams(br: &[TaggedGram]) -> Vec<QueryGram> {
-    let mut out = Vec::with_capacity(br.len() + 2);
+    let mut keyed = Vec::with_capacity(br.len() + 2);
     for &g in br {
-        out.push(compile_query_gram(g));
+        let qg = compile_query_gram(g);
+        keyed.push((gram_probe_sort_key(g, qg), qg));
         if is_short_gram(g) {
-            out.push(compile_query_gram(g | SHORT_DUAL_BIT));
+            let dual = compile_query_gram(g | SHORT_DUAL_BIT);
+            keyed.push((gram_probe_sort_key(g, dual), dual));
         }
     }
-    out
+    keyed.sort_unstable_by_key(|&(k, _)| k);
+    keyed.into_iter().map(|(_, qg)| qg).collect()
+}
+
+fn filter_probe_branches(
+    brs: &[Vec<TaggedGram>],
+    keep: fn(TaggedGram) -> Option<TaggedGram>,
+) -> Option<Vec<Vec<QueryGram>>> {
+    brs.iter()
+        .map(|br| {
+            let mut keyed: Vec<_> = br
+                .iter()
+                .copied()
+                .filter_map(keep)
+                .map(|g| {
+                    let qg = compile_query_gram(g);
+                    (gram_probe_sort_key(g, qg), qg)
+                })
+                .collect();
+            keyed.sort_unstable_by_key(|&(k, _)| k);
+            (!keyed.is_empty()).then(|| keyed.into_iter().map(|(_, qg)| qg).collect())
+        })
+        .collect()
 }
 
 pub(super) fn compile_probe(plan: &NeedlePlan) -> Option<CompiledProbe> {
     let NeedlePlan::Indexed(brs) = plan else { return None };
     let uses_short = brs.iter().flatten().copied().any(is_short_gram);
+    let uses_diff_g4 = brs.iter().flatten().copied().any(is_diff_line_g4);
+    let ascii_printable = brs.iter().flatten().copied().all(gram_is_ascii_printable);
     let branches = brs.iter().map(|br| expand_branch_grams(br)).collect();
-    let long_only_branches = uses_short
+    let diff_g4_branches = uses_short
+        .then(|| filter_probe_branches(brs, |g| (!is_short_gram(g)).then_some(g)))
+        .flatten();
+    let long_only_branches = (uses_short || uses_diff_g4)
         .then(|| {
-            brs.iter()
-                .map(|br| {
-                    let v: Vec<_> = br
-                        .iter()
-                        .copied()
-                        .filter(|&g| !is_short_gram(g))
-                        .map(compile_query_gram)
-                        .collect();
-                    (!v.is_empty()).then_some(v)
-                })
-                .collect::<Option<Vec<_>>>()
+            filter_probe_branches(brs, |g| (!is_short_gram(g) && !is_diff_line_g4(g)).then_some(g))
         })
         .flatten();
-    Some(CompiledProbe { branches, long_only_branches, uses_short })
+    let copy_g4_branches = filter_probe_branches(brs, |g| match (g >> 32) as u8 {
+        DOM_JUNCTION_G4 => Some(tag_gram(DOM_COPY_G4, g as u32)),
+        d if d != DOM_DIFF_LINE_G4 && d != DOM_LINE_G3 && d != DOM_LINE_G2 => Some(g),
+        _ => None,
+    });
+    Some(CompiledProbe {
+        branches,
+        diff_g4_branches,
+        long_only_branches,
+        copy_g4_branches,
+        uses_short,
+        uses_diff_g4,
+        ascii_printable,
+    })
 }
 
 #[derive(Clone, Debug)]

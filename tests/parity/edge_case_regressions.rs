@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::harness::{
-    TempRepo, assert_dir_parity, git_in, git_in_ok, scratch_dir, stock_git, utf8_locale, zgit_bin,
-    zgit_in,
+    TempRepo, assert_dir_parity, find_ext, git_in, git_in_ok, scratch_dir, stock_git, utf8_locale,
+    zgit_bin, zgit_in,
 };
 
 #[test]
@@ -697,4 +697,361 @@ fn negative_range_boundary_merge_simplification_replace_refs_and_crlf_blame() {
     sup.git_ok(&["commit", "-q", "-m", "sup2"]);
     sup.par(&["diff", "--name-status", "HEAD~1", "HEAD", "--", "submod/"]);
     sup.par(&["diff", "--name-only", "HEAD~1", "HEAD", "--", "submod/"]);
+}
+
+#[test]
+fn v015_hunk_splitter_binary_copy_oldgit_multi_shim_and_swarm_parity() {
+    let r = TempRepo::new("v015_comprehensive");
+
+    // 1. Multi-hunk source file with duplicate blank lines and `}` between hunks across all 4 diff algorithms.
+    let make_src = |top_tok: &str, bot_tok: &str| -> String {
+        let mut s = String::with_capacity(8192);
+        s.push_str(&format!("pub fn top_entry() {{\n    let v = \"{top_tok}\";\n}}\n\n"));
+        for i in 0..80 {
+            s.push_str(&format!(
+                "pub fn unique_anchor_fn_{i:03}() -> usize {{\n    let x = {i};\n    x + 1\n}}\n\n"
+            ));
+        }
+        s.push_str(&format!("pub fn bot_entry() {{\n    let w = \"{bot_tok}\";\n}}\n"));
+        s
+    };
+    r.write_file("crates/core/src/lib.rs", make_src("alpha_top_v1", "omega_bot_v1").as_bytes());
+    r.write_file("crates/other/src/unused.rs", b"pub const OTHER: u32 = 1;\n");
+    // 2. Binary blob (`\0` in first 8000 bytes) with embedded ASCII + non-ASCII bytes.
+    let mut bin1 = vec![0u8, 0x01, 0x02];
+    bin1.extend_from_slice(b"BIN_ASCII_OLD_TOKEN_7711\n");
+    bin1.extend_from_slice(&[0xff, 0xfe, 0x81, 0x99]);
+    r.write_file("assets/payload.bin", &bin1);
+    r.commit_all("c1_base");
+
+    r.write_file("crates/core/src/lib.rs", make_src("alpha_top_v2", "omega_bot_v2").as_bytes());
+    // 3. Modified copy-source (`DOM_COPY_G4`): copy unchanged body of `lib.rs` into a brand-new file in the same commit!
+    r.write_file(
+        "crates/core/src/copied_lib.rs",
+        make_src("copied_top", "omega_bot_v1").as_bytes(),
+    );
+    let mut bin2 = vec![0u8, 0x01, 0x02];
+    bin2.extend_from_slice(b"BIN_ASCII_NEW_TOKEN_8822\n");
+    bin2.extend_from_slice(&[0xff, 0xa3, 0xb4, 0xc5, 0xd6]);
+    r.write_file("assets/payload.bin", &bin2);
+    r.commit_all("c2_multi_hunk_copy_and_bin");
+
+    // Pure modify commit (`adds == 0`) so `show --name-status` / `diff-tree` accelerate even under `diff.renames=copies`.
+    r.write_file("crates/other/src/unused.rs", b"pub const OTHER: u32 = 2;\n");
+    r.commit_all("c3_pure_modify");
+
+    r.rebuild();
+
+    for algo in ["myers", "minimal", "patience", "histogram"] {
+        let algo_arg = format!("--diff-algorithm={algo}");
+        r.par_all(&[
+            &["log", "--oneline", &algo_arg, "-S", "alpha_top_v2"],
+            &["log", "--oneline", &algo_arg, "-S", "omega_bot_v2"],
+            &["log", "--oneline", &algo_arg, "-S", "unique_anchor_fn_040"],
+            &["log", "--oneline", &algo_arg, "-S", "let x = 40;\n    x + 1"],
+            &["log", "--oneline", &algo_arg, "--pickaxe-regex", "-S", "omega_bot_v[12]"],
+            &["log", "--oneline", &algo_arg, "-G", "alpha_top_v2|omega_bot_v2"],
+            &["log", "--oneline", &algo_arg, "-G", "unique_anchor_fn_040"],
+        ]);
+    }
+
+    // Binary ASCII + non-ASCII `-S`, `DOM_COPY_G4` under `diff.renames=copies`, and zero-spawn `diff-tree` / `show`.
+    r.par_all(&[
+        &["log", "--oneline", "-S", "BIN_ASCII_NEW_TOKEN_8822"],
+        &["log", "--oneline", "-S", "BIN_ASCII_NEVER_9999"],
+        &["-c", "diff.renames=copies", "log", "--oneline", "-S", "unique_anchor_fn_055"],
+        &["-c", "diff.renames=true", "log", "--oneline", "-S", "unique_anchor_fn_055"],
+        &["diff-tree", "--no-commit-id", "-r", "--name-only", "HEAD"],
+        &["diff-tree", "--no-commit-id", "-r", "--name-status", "-z", "HEAD~1"],
+        &["diff-tree", "--no-commit-id", "-r", "--name-only", "HEAD~1", "--", "crates/core"],
+        &["-c", "diff.renames=copies", "show", "--name-status", "--format=%H", "HEAD"],
+        &["show", "--no-renames", "--name-only", "--format=%H %s", "HEAD~1"],
+    ]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let non_ascii_needle = std::ffi::OsStr::from_bytes(&[0xa3, 0xb4, 0xc5, 0xd6]);
+        let g = Command::new(stock_git())
+            .current_dir(&r.root)
+            .arg("log")
+            .arg("--oneline")
+            .arg("-S")
+            .arg(non_ascii_needle)
+            .output()
+            .unwrap();
+        let z = Command::new(zgit_bin())
+            .current_dir(&r.root)
+            .env("ZGIT_GIT_BIN", stock_git())
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .arg("log")
+            .arg("--oneline")
+            .arg("-S")
+            .arg(non_ascii_needle)
+            .output()
+            .unwrap();
+        assert_eq!((g.status.code(), g.stdout, g.stderr), (z.status.code(), z.stdout, z.stderr));
+
+        // 4. Older-Git (`git < 2.10` / `< 2.23`) compatibility: reject `--no-show-signature` & `--no-use-mailmap`.
+        let old_git_dir = r.root.parent().unwrap().join("old_git_wrap");
+        fs::create_dir_all(&old_git_dir).unwrap();
+        let old_git = old_git_dir.join("git");
+        fs::write(
+            &old_git,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --no-show-signature|--no-use-mailmap)\n      echo \"fatal: unrecognized argument: $a\" >&2; exit 128 ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+                stock_git().display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&old_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_cache = r.root.parent().unwrap().join("old_git_cache");
+        fs::create_dir_all(&old_cache).unwrap();
+        for args in [
+            &["--rebuild-index"][..],
+            &["log", "--oneline", "-S", "alpha_top_v2"],
+            &["rev-list", "--author=Test", "HEAD"],
+        ] {
+            let out = Command::new(zgit_bin())
+                .current_dir(&r.root)
+                .env("ZGIT_GIT_BIN", &old_git)
+                .env("ZGIT_CACHE_DIR", &old_cache)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        // 5. Multi-install `zgit` shim loop guard: `shim_dir/git` is a SEPARATE copy (different inode!) of `zgit`,
+        //    backed by `git.bak-pre-zgit -> stock_git`. Invoking `zgit_bin()` without `ZGIT_GIT_BIN` must skip `shim_dir/git`!
+        let multi_dir = r.root.parent().unwrap().join("multi_zgit_shim");
+        fs::create_dir_all(&multi_dir).unwrap();
+        fs::copy(zgit_bin(), multi_dir.join("git")).unwrap();
+        fs::set_permissions(multi_dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(stock_git(), multi_dir.join("git.bak-pre-zgit")).unwrap();
+        let path_with_shim =
+            format!("{}:{}", multi_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let mz = Command::new(zgit_bin())
+            .current_dir(&r.root)
+            .env_remove("ZGIT_GIT_BIN")
+            .env("PATH", &path_with_shim)
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .args(["log", "--oneline", "-S", "alpha_top_v2"])
+            .output()
+            .unwrap();
+        let mg = r.git(&["log", "--oneline", "-S", "alpha_top_v2"]);
+        assert_eq!(
+            (mg.status.code(), &mg.stdout, &mg.stderr),
+            (mz.status.code(), &mz.stdout, &mz.stderr)
+        );
+
+        // 6. Rolling-upgrade `FORMAT_VERSION + 1` `.zgidx` preservation (`is_newer_authentic_zgidx`):
+        //    in-place write + restored `mtime` preserves `(dev, ino, len, mtime)` matching `.zgmeta`'s HMAC stamp,
+        //    whereas an unauthenticated `mtime` tamper is detected and healed back to `cur_ver`.
+        let zgidx = find_ext(&r.cache, "zgidx").unwrap();
+        let orig_mtime = fs::metadata(&zgidx).unwrap().modified().unwrap();
+        let orig_bytes = fs::read(&zgidx).unwrap();
+        let cur_ver = u32::from_le_bytes(orig_bytes[8..12].try_into().unwrap());
+        let mut newer_bytes = orig_bytes.clone();
+        newer_bytes[8..12].copy_from_slice(&(cur_ver + 1).to_le_bytes());
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&zgidx).unwrap();
+            f.write_all(&newer_bytes).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let downgrade_out = r.zgit_ok(&["log", "--oneline", "-S", "alpha_top_v2"]);
+        assert_eq!(downgrade_out.stdout, mg.stdout);
+        let after_bytes = fs::read(&zgidx).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(after_bytes[8..12].try_into().unwrap()),
+            cur_ver + 1,
+            "older zgit must preserve authentic newer FORMAT_VERSION .zgidx without ping-pong overwrite"
+        );
+        // Now tamper without matching `.zgmeta` stamp -> `zgit` must detect tampering and heal on `--rebuild-index` / warm!
+        fs::write(&zgidx, &newer_bytes).unwrap();
+        r.rebuild();
+        let healed_bytes = fs::read(&zgidx).unwrap();
+        assert_eq!(u32::from_le_bytes(healed_bytes[8..12].try_into().unwrap()), cur_ver);
+    }
+
+    // 7. Concurrent 32-agent swarm stampede with low `diff.renameLimit=1` (`RENAME_HEAVY` + `COPY_HEAVY` warnings).
+    let sw = TempRepo::new("v015_swarm_stampede");
+    for i in 0..8 {
+        sw.write_file(&format!("d/f_{i}.txt"), format!("shared_body_{i}\nline_a\n").as_bytes());
+    }
+    sw.commit_all("sw_base");
+    for i in 0..8 {
+        fs::remove_file(sw.root.join(format!("d/f_{i}.txt"))).unwrap();
+        sw.write_file(&format!("d/ren_{i}.txt"), format!("shared_body_{i}\nline_b\n").as_bytes());
+    }
+    sw.commit_all("sw_mass_rename");
+    sw.git_ok(&["config", "diff.renames", "copies"]);
+    sw.git_ok(&["config", "diff.renameLimit", "1"]);
+    sw.rebuild();
+
+    let exp_miss = sw.git(&["log", "--oneline", "-S", "__swarm_never_999__"]);
+    let exp_hit = sw.git(&["log", "--oneline", "-S", "line_b"]);
+    let exp_dt = sw.git(&["diff-tree", "--no-commit-id", "-r", "--name-only", "HEAD"]);
+    assert!(!exp_miss.stderr.is_empty(), "expected stock git renameLimit warning");
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(32);
+        for tid in 0..32usize {
+            let root = &sw.root;
+            let cache = &sw.cache;
+            let (em, eh, ed) = (&exp_miss, &exp_hit, &exp_dt);
+            handles.push(s.spawn(move || {
+                let (args, exp): (&[&str], _) = match tid % 3 {
+                    0 => (&["log", "--oneline", "-S", "__swarm_never_999__"], em),
+                    1 => (&["log", "--oneline", "-S", "line_b"], eh),
+                    _ => (&["diff-tree", "--no-commit-id", "-r", "--name-only", "HEAD"], ed),
+                };
+                let got = zgit_in(root, cache, args, &[]);
+                assert_eq!(
+                    (exp.status.code(), &exp.stdout, &exp.stderr),
+                    (got.status.code(), &got.stdout, &got.stderr),
+                    "swarm worker {tid} mismatch on {args:?}"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn v015_adversarial_panel_regressions() {
+    let r = TempRepo::new("v015_panel_regressions");
+
+    // 1. Opus F1: `xdl_cleanup_records` discards lines unique inside `trimmed_junction_regions`
+    //    when those lines occur >= `mlim` times in the common prefix, causing Git `-G` to match `-`/`+`.
+    let triplet = "alphaLineX();\nbetaMiddleY();\ngammaLineZ();\n";
+    let f1_pre = format!("{}uniq_prefix_line\n", triplet.repeat(8));
+    let n1: String = (0..10).map(|i| format!("newtop_{i:02}\n")).collect();
+    let n2: String = (0..10).map(|i| format!("newbot_{i:02}\n")).collect();
+    let f1_a = format!("{f1_pre}{triplet}uniq_tail\n");
+    let f1_b = format!("{f1_pre}{n1}{triplet}{n2}uniq_tail\n");
+
+    r.write_file("f1.txt", f1_a.as_bytes());
+    r.write_file("side_root.txt", b"root_v1\n");
+    let root_sha = {
+        r.commit_all("root_commit_no_body");
+        String::from_utf8(r.git(&["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned()
+    };
+    r.write_file("f1.txt", f1_b.as_bytes());
+    r.commit_all("f1_edit_no_body");
+
+    // 2. Opus F2: Large (>800-line) non-minimal Myers diff (`mxcost = 256` heuristic cutoff)
+    //    where file-unique anchors inside the interior are emitted as `-`/`+` under default Myers.
+    let (mut f2_a, mut f2_b) = (String::new(), String::new());
+    for i in 0..420 {
+        f2_a.push_str(&format!("only_left_line_{i:04}\n"));
+        f2_b.push_str(&format!("only_right_line_{i:04}\n"));
+        if i % 3 == 0 {
+            let anc = format!("nonminimal_myers_unique_anchor_{i:04}\n");
+            f2_a.push_str(&anc);
+            f2_b.push_str(&anc);
+        }
+    }
+    r.write_file("f2.txt", f2_a.as_bytes());
+    r.commit_all("f2_base\n\nDetailed commit body text here.");
+    r.write_file("f2.txt", f2_b.as_bytes());
+    r.commit_all("f2_large_edit\n\nSecond detailed body.");
+
+    r.rebuild();
+
+    // Verify `-G` and `-S` parity on F1 and F2 across default Myers, `--minimal`, and `--histogram`.
+    for args in [
+        &["log", "--oneline", "-G", "betaMiddleY"][..],
+        &["log", "--oneline", "--minimal", "-G", "betaMiddleY"],
+        &["log", "--oneline", "--diff-algorithm=patience", "-G", "betaMiddleY"],
+        &["log", "--oneline", "--diff-algorithm=histogram", "-G", "betaMiddleY"],
+        &["log", "--oneline", "-S", "betaMiddleY"],
+        &["log", "--oneline", "-G", "nonminimal_myers_unique_anchor_0210"],
+        &["log", "--oneline", "--minimal", "-G", "nonminimal_myers_unique_anchor_0210"],
+        &[
+            "log",
+            "--oneline",
+            "--diff-algorithm=histogram",
+            "-G",
+            "nonminimal_myers_unique_anchor_0210",
+        ],
+    ] {
+        r.assert_parity(args);
+    }
+
+    // 3. Opus F3, F4, F5, F6 + DeepSeek CRIT-1 & HIGH-1: `show` and `diff-tree` exact CLI parity!
+    for rev in [&root_sha[..], "HEAD~2", "HEAD"] {
+        for fmt in [
+            "--format=",
+            "--format=format:",
+            "--format=tformat:",
+            "--format=%b",
+            "--format=format:%b",
+            "--format=tformat:%b",
+            "--format=%H",
+            "--format=format:%H",
+        ] {
+            r.assert_parity(&["show", "--name-only", fmt, rev]);
+            r.assert_parity(&["-c", "log.showRoot=false", "show", "--name-only", fmt, rev]);
+            r.assert_parity(&[
+                "-c",
+                "log.showRoot=false",
+                "show",
+                "--root",
+                "--name-only",
+                fmt,
+                rev,
+            ]);
+        }
+    }
+    for bad_args in [
+        &["show", "-s", "--name-only", "--format=%H", "HEAD"][..],
+        &["show", "--no-patch", "--name-status", "--format=%H", "HEAD"],
+        &["show", "--name-only", "-s", "--format=%H", "HEAD"],
+        &["show", "--no-root", "--name-only", "--format=%H", "HEAD"],
+        &["diff-tree", "--no-commit-id", "-r", "--no-root", "--name-only", "HEAD"],
+        &["diff-tree", "--no-commit-id", "-rr", "--name-only", "HEAD"],
+        &["diff-tree", "--no-commit-id", "-rz", "--name-only", "HEAD"],
+        &["diff-tree", "--no-commit-id", "-zr", "--name-only", "HEAD"],
+    ] {
+        r.assert_parity(bad_args);
+    }
+
+    // 4. Neon C1 & L2: Multi-hop symlink + >16 MiB debug-sized `zgit` shim detection.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hop_dir = r.root.parent().unwrap().join("hop_shim_dir");
+        fs::create_dir_all(&hop_dir).unwrap();
+        let big_zgit = hop_dir.join("zgit_unstripped_copy");
+        let mut bytes = fs::read(zgit_bin()).unwrap();
+        if bytes.len() < 18 * 1024 * 1024 {
+            bytes.resize(18 * 1024 * 1024, 0u8);
+        }
+        fs::write(&big_zgit, &bytes).unwrap();
+        fs::set_permissions(&big_zgit, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&big_zgit, hop_dir.join("hop1")).unwrap();
+        std::os::unix::fs::symlink(hop_dir.join("hop1"), hop_dir.join("git")).unwrap();
+        std::os::unix::fs::symlink(stock_git(), hop_dir.join("git.bak-pre-zgit")).unwrap();
+
+        let path_env =
+            format!("{}:{}", hop_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let got = Command::new(zgit_bin())
+            .current_dir(&r.root)
+            .env_remove("ZGIT_GIT_BIN")
+            .env("PATH", &path_env)
+            .env("ZGIT_CACHE_DIR", &r.cache)
+            .args(["log", "--oneline", "-G", "betaMiddleY"])
+            .output()
+            .unwrap();
+        let exp = r.git(&["log", "--oneline", "-G", "betaMiddleY"]);
+        assert_eq!(
+            (exp.status.code(), &exp.stdout, &exp.stderr),
+            (got.status.code(), &got.stdout, &got.stderr)
+        );
+    }
 }

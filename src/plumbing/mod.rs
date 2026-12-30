@@ -179,7 +179,8 @@ pub(crate) fn try_accelerated_readonly_subcmd(git_bin: &Path, args: &[OsString])
         b"last-modified" => pruned::try_accel_last_modified(git_bin, args, &sp),
         b"diff" => odb_fast::try_accel_diff_names(git_bin, &sp)
             .or_else(|| pruned::try_accel_diff_pickaxe(git_bin, args, &sp, false)),
-        b"diff-tree" => pruned::try_accel_diff_pickaxe(git_bin, args, &sp, true),
+        b"diff-tree" => odb_fast::try_accel_diff_tree_names(git_bin, &sp)
+            .or_else(|| pruned::try_accel_diff_pickaxe(git_bin, args, &sp, true)),
         b"grep" => pruned_grep::try_accel_git_grep(git_bin, args, &sp).or_else(|| {
             cli::is_shareable_grep(sp.rest).then(|| {
                 report_executed_route("singleflight-diff");

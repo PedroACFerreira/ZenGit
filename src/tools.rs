@@ -309,10 +309,21 @@ fn run_subproc(bin: &Path, args: &[OsString], gb: Option<&Path>, rf: Option<&Pat
         let (mut out_pipe, mut err_pipe) = (child.stdout.take()?, child.stderr.take()?);
         drop(child.stdin.take());
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        std::thread::scope(|s| {
-            s.spawn(|| drop(err_pipe.read_to_end(&mut stderr)));
+        let spawn_ok = std::thread::scope(|s| {
+            let Ok(eh) = std::thread::Builder::new()
+                .spawn_scoped(s, || drop(err_pipe.read_to_end(&mut stderr)))
+            else {
+                return false;
+            };
             let _ = out_pipe.read_to_end(&mut stdout);
+            let _ = eh.join();
+            true
         });
+        if !spawn_ok {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         let (mut raw_st, mut ru): (libc::c_int, libc::rusage) = unsafe { (0, std::mem::zeroed()) };
         let rc = loop {
             let r = unsafe { libc::wait4(pid, &mut raw_st, 0, &mut ru) };
@@ -855,7 +866,8 @@ fn cache_gc(root: &Path) -> i32 {
                 .common_git_dir
                 .as_ref()
                 .is_some_and(|g| !is_removable_mount_path(g) && !g.exists());
-            if (!info.valid_current || dead)
+            let keep_valid = info.valid_current || crate::index::is_newer_authentic_zgidx(&p);
+            if (!keep_valid || dead)
                 && let Ok(lf) = open_private_rw(&p.with_extension("zgidx.lock"), false)
                 && lf.try_lock().is_ok()
             {
@@ -891,7 +903,7 @@ fn cache_gc(root: &Path) -> i32 {
         let stale_flight = age >= 60 && (sf_ext == "flight" || sf_name.contains(".tmp."));
         let lock_guard = (sf_ext == "lock"
             && age >= 3600
-            && !["slot_", "batch_"].iter().any(|p| sf_name.starts_with(p))
+            && !["slot_", "batch_", "wtoken_", "rnw_"].iter().any(|p| sf_name.starts_with(p))
             && sf_name != ".prune.lock"
             && !sp.with_extension("flight").exists())
         .then(|| open_private_rw(&sp, false).ok())

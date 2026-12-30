@@ -26,7 +26,7 @@
     "@type": "SoftwareApplication",
     "name": "ZenGit",
     "alternateName": "zgit",
-    "softwareVersion": "0.1.4",
+    "softwareVersion": "0.1.5",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
     "description": "A drop-in read-only git accelerator and headless coding-agent supervisor with an external Bloom and DAG commit index.",
@@ -845,7 +845,7 @@
           <circle cx="22.5" cy="19" r="3" fill="var(--accent)"/>
         </svg>
         <span>ZenGit</span>
-        <span class="brand-tag mono">v0.1.4</span>
+        <span class="brand-tag mono">v0.1.5</span>
       </a>
       <div class="nav-links">
         <a class="hide-sm" href="#benchmarks">Benchmarks</a>
@@ -875,7 +875,7 @@
             <span>remembers your history.</span>
           </h1>
           <p class="lede">
-            <strong>zgit</strong> accelerates <code>git log -S</code>, <code>git log -G</code>, <code>--grep</code>, and read-only plumbing through an external 7-domain Bloom + DAG index, while supervising headless coding-agent pipes so orphaned processes and statusline diff storms never wedge your machine. Every commit write, merge, and rebase hands straight off to stock <code>git</code>.
+            <strong>zgit</strong> accelerates <code>git log -S</code>, <code>git log -G</code>, <code>--grep</code>, and read-only plumbing through an external 9-domain Bloom + DAG index, while supervising headless coding-agent swarms so orphaned pipes, worker stampedes, and statusline diff storms never wedge your machine. Every commit write, merge, and rebase hands straight off to stock <code>git</code>.
           </p>
 
           <div class="install-card">
@@ -896,9 +896,9 @@
 
           <div class="kpi-row">
             <div class="kpi">
-              <div class="kpi-val mono">Up to 177x</div>
+              <div class="kpi-val mono">Up to 1,008x</div>
               <div class="kpi-lbl">Faster git log -S</div>
-              <div class="kpi-sub mono">3.7 ms vs 658.7 ms (25k commits)</div>
+              <div class="kpi-sub mono">15.0 ms vs 15.39 s (biome)</div>
             </div>
             <div class="kpi">
               <div class="kpi-val mono">Up to 29x</div>
@@ -906,9 +906,9 @@
               <div class="kpi-sub mono">31.1 ms vs 907.0 ms regex</div>
             </div>
             <div class="kpi">
-              <div class="kpi-val mono">Up to 21x</div>
-              <div class="kpi-lbl">Less peak memory</div>
-              <div class="kpi-sub mono">6.5 MiB vs 137.2 MiB RSS</div>
+              <div class="kpi-val mono">88x less</div>
+              <div class="kpi-lbl">256-agent swarm CPU</div>
+              <div class="kpi-sub mono">0.98 s vs 76.28 s wall</div>
             </div>
           </div>
         </div>
@@ -969,7 +969,7 @@
           </div>
           <div class="install-tabs" id="benchTabs" role="group" aria-label="Benchmark dataset">
             <button class="tab-btn active" type="button" aria-pressed="true" data-suite="pyrefly">facebook/pyrefly (20k)</button>
-            <button class="tab-btn" type="button" aria-pressed="false" data-suite="scale25k">25,131-commit pack</button>
+            <button class="tab-btn" type="button" aria-pressed="false" data-suite="scale25k">biomejs/biome + Swarm</button>
             <button class="tab-btn" type="button" aria-pressed="false" data-suite="tantivy">quickwit-oss/tantivy (4k)</button>
             <button class="tab-btn" type="button" aria-pressed="false" data-suite="patches">Parallel -p patches (6k)</button>
           </div>
@@ -978,8 +978,8 @@
         <div class="bench-layout">
           <div class="bench-card">
             <div class="sim-head">
-              <span class="sim-title" id="suiteTitle">facebook/pyrefly (20,043 commits, ZGITIDX1 v38)</span>
-              <span class="badge mono" id="suiteCold">Cold build: 2.95 s (~1 -S search)</span>
+              <span class="sim-title" id="suiteTitle">facebook/pyrefly (20,055 commits, ZGITIDX1 v40)</span>
+              <span class="badge mono" id="suiteCold">Cold build: 2.96 s (~1 -S search)</span>
             </div>
             <div class="bench-rows" id="benchRows"></div>
           </div>
@@ -1063,17 +1063,17 @@
           <div class="arch-item">
             <div class="arch-file mono">src/index/ + needle.rs</div>
             <div class="arch-title">Authenticated ZGITIDX1 cache</div>
-            <div class="arch-body">7-domain 2/3/4-gram Bloom + 30-bit generation DAG in ~/.cache/zgit/v1 (0600), authenticated via lazy per-4 KiB page 8-lane NH-SipHash-2-4 over zgit.key.</div>
+            <div class="arch-body">9-domain 2/3/4-gram Bloom + 30-bit generation DAG in ~/.cache/zgit/v1 (0600), authenticated via lazy per-4 KiB page 8-lane NH-SipHash-2-4 over zgit.key.</div>
           </div>
           <div class="arch-item">
             <div class="arch-file mono">src/log_engine/ + render.rs</div>
             <div class="arch-title">Strict exactness &amp; streaming</div>
-            <div class="arch-body">16-byte .rodata loop marker (scanned up to 16 MiB), unified global/worktree ConfigFacts INI validator, bounded-backpressure -p streamer, and multi-locale rename-warning dedup.</div>
+            <div class="arch-body">16-byte .rodata loop marker (scanned up to 128 MiB), unified global/worktree ConfigFacts INI validator, bounded-backpressure -p streamer, and cached rename-warning dedup.</div>
           </div>
           <div class="arch-item">
             <div class="arch-file mono">src/guard/ + tools.rs</div>
-            <div class="arch-title">Orphan, TTY &amp; audit tools</div>
-            <div class="arch-body">pidfd / SIGCHLD self-pipe / kqueue headless orphan reaper, direct TTY handoff, 1,024-slot ZGITFLT8 singleflight, plus built-in --doctor, --verify, --bench, and --audit-agents.</div>
+            <div class="arch-title">Swarm, orphan &amp; audit tools</div>
+            <div class="arch-body">pidfd / kqueue / SIGCHLD headless orphan reaper, cross-process swarm worker-token pool, 1,024-slot ZGITFLT8 singleflight, plus --doctor, --verify, --bench, and --audit-agents.</div>
           </div>
         </div>
       </div>
@@ -1353,33 +1353,33 @@
       // Benchmark Suites
       const SUITES = {
         pyrefly: {
-          title: "facebook/pyrefly (20,043 commits, ZGITIDX1 v38)",
-          cold: "Cold build: 2.95 s (~1 -S search)",
-          maxMs: 8900,
+          title: "facebook/pyrefly (20,055 commits, ZGITIDX1 v40)",
+          cold: "Cold build: 2.96 s (~1 -S search)",
+          maxMs: 7600,
           rows: [
-            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 290x faster", zMs: 9.8, gMs: 2836.0, zRam: "88.1 MiB", gRam: "278.8 MiB" },
-            { cmd: "git log --oneline -S LegacyTypeParameterLookup", gain: "Up to 15.9x faster", zMs: 174.0, gMs: 2772.0, zRam: "137.5 MiB", gRam: "281.2 MiB" },
-            { cmd: "git log --oneline -G 'TypeInfo::.*arc'", gain: "Up to 15.0x faster", zMs: 587.0, gMs: 8793.0, zRam: "144.2 MiB", gRam: "279.0 MiB" }
+            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 237x faster", zMs: 11.0, gMs: 2603.0, zRam: "75.1 MiB", gRam: "279.2 MiB" },
+            { cmd: "git log --oneline -S LegacyTypeParameterLookup", gain: "Up to 18.3x faster", zMs: 141.0, gMs: 2578.0, zRam: "157.5 MiB", gRam: "278.6 MiB" },
+            { cmd: "git log --oneline -G 'TypeInfo::.*arc'", gain: "Up to 13.3x faster", zMs: 569.0, gMs: 7543.0, zRam: "142.6 MiB", gRam: "283.1 MiB" }
           ]
         },
         scale25k: {
-          title: "25,131-commit repository (2.64 MiB ZGITIDX1 cache)",
-          cold: "Cold build: 257.5 ms @ 85.4 MiB RSS",
-          maxMs: 920,
+          title: "biomejs/biome (12,050 commits, 535 merges, 0 saturated)",
+          cold: "Cold build: 7.19 s (< 0.5 -S search)",
+          maxMs: 76500,
           rows: [
-            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 177x faster", zMs: 3.7, gMs: 658.7, zRam: "6.5 MiB", gRam: "137.2 MiB" },
-            { cmd: "git log --oneline -S <rare_symbol>", gain: "Up to 82x faster", zMs: 7.8, gMs: 642.6, zRam: "17.0 MiB", gRam: "137.5 MiB" },
-            { cmd: "git log --oneline -G 'sym_035[0-3]_005'", gain: "Up to 29x faster", zMs: 31.1, gMs: 907.0, zRam: "71.6 MiB", gRam: "137.4 MiB" }
+            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 1,008x faster", zMs: 15.0, gMs: 15390.0, zRam: "80.8 MiB", gRam: "546.4 MiB" },
+            { cmd: "git log --oneline -G 'BiomeDiagnostic.*severity'", gain: "Up to 19.6x faster", zMs: 1455.0, gMs: 28551.0, zRam: "337.7 MiB", gRam: "532.9 MiB" },
+            { cmd: "256-agent concurrent swarm (wall ms)", gain: "77.8x faster / 88x less CPU", zMs: 981.0, gMs: 76280.0, zRam: "19.6s CPU", gRam: "1,721s CPU" }
           ]
         },
         tantivy: {
-          title: "quickwit-oss/tantivy (3,950 commits, 368 merges)",
-          cold: "Cold build: 290 ms (< 1 search)",
-          maxMs: 540,
+          title: "quickwit-oss/tantivy (3,956 commits, 368 merges)",
+          cold: "Cold build: 651 ms (~1.5 searches)",
+          maxMs: 420,
           rows: [
-            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 161x faster", zMs: 2.7, gMs: 431.6, zRam: "15.5 MiB", gRam: "123.9 MiB" },
-            { cmd: "git log --oneline -S TantivyError", gain: "Up to 7.8x faster", zMs: 59.0, gMs: 458.0, zRam: "34.2 MiB", gRam: "125.1 MiB" },
-            { cmd: "git log --oneline -S TopDocs", gain: "Up to 6.6x faster", zMs: 79.0, gMs: 524.0, zRam: "44.3 MiB", gRam: "124.5 MiB" }
+            { cmd: "git log --oneline -S <missing_symbol>", gain: "Up to 185x faster", zMs: 2.0, gMs: 369.0, zRam: "15.3 MiB", gRam: "123.5 MiB" },
+            { cmd: "git log --oneline -S TantivyError", gain: "Up to 6.0x faster", zMs: 69.0, gMs: 411.0, zRam: "42.8 MiB", gRam: "124.9 MiB" },
+            { cmd: "git diff-tree --no-commit-id -r --name-only HEAD", gain: "2.0x faster, 1.7x less RAM", zMs: 1.0, gMs: 2.0, zRam: "5.9 MiB", gRam: "10.2 MiB" }
           ]
         },
         patches: {
@@ -1404,8 +1404,8 @@
         suiteTitleEl.textContent = s.title;
         suiteColdEl.textContent = s.cold;
         rowsContainer.innerHTML = s.rows.map(function (r) {
-          const zw = Math.max(1.2, (r.zMs / s.maxMs) * 100).toFixed(1);
-          const gw = Math.max(1.2, (r.gMs / s.maxMs) * 100).toFixed(1);
+          const zw = Math.min(100, Math.max(1.2, (r.zMs / s.maxMs) * 100)).toFixed(1);
+          const gw = Math.min(100, Math.max(1.2, (r.gMs / s.maxMs) * 100)).toFixed(1);
           return (
             '<div class="b-item">' +
               '<div class="b-top">' +
@@ -1466,10 +1466,10 @@
           ],
           term:
             "$ zgit --doctor\n" +
-            "zgit 0.1.4 doctor\n" +
+            "zgit 0.1.5 doctor\n" +
             "  stock git binary : /usr/bin/git\n" +
             "  cache directory  : ~/.cache/zgit/v1 (external; never touches .git)\n" +
-            "  ZGITIDX1 index   : 25131 commits (0 saturated, 1842 merges), 2.64 MiB (warm & current (full-body checksum verified))"
+            "  ZGITIDX1 index   : 20055 commits (0 saturated, 0 merges), 79.74 MiB (warm & current (full-body checksum verified))"
         }
       };
 

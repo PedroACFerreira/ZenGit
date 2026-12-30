@@ -8,12 +8,14 @@
 pub type TaggedGram = u64;
 
 pub const DOM_JUNCTION_G4: u8 = 0;
+pub const DOM_DIFF_LINE_G4: u8 = 1;
 pub const DOM_LINE_G3: u8 = 2;
 pub const DOM_LINE_G2: u8 = 3;
 pub const DOM_PATH_FILE: u8 = 4;
 pub const DOM_PATH_DIR: u8 = 5;
 pub const DOM_META_G3: u8 = 6;
 pub const DOM_DIFF_META: u8 = 7;
+pub const DOM_COPY_G4: u8 = 8;
 
 pub const DIFF_META_KIND_ADD: u8 = 1;
 pub const DIFF_META_KIND_DEL: u8 = 2;
@@ -78,6 +80,48 @@ pub const fn pack_gram2(b0: u8, b1: u8) -> u32 {
 }
 
 #[inline]
+const fn byte_freq_cost(b: u8) -> u16 {
+    match ascii_lower_byte(b) {
+        b' ' | b'\t' | b'\n' | b'\r' | b'_' => 32,
+        b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 24,
+        b'l' | b'c' | b'u' | b'd' | b'p' | b'm' => 16,
+        b'.' | b'/' | b'(' | b')' | b',' | b';' | b':' | b'=' | b'-' | b'"' | b'\'' => 12,
+        b'h' | b'g' | b'b' | b'f' | b'y' | b'w' | b'k' | b'v' => 6,
+        b'0'..=b'9' => 3,
+        b'x' | b'j' | b'q' | b'z' => 1,
+        0x80..=0xff => 0,
+        _ => 4,
+    }
+}
+
+#[inline]
+pub const fn pack_gram4_rarity_cost(p: u32) -> u16 {
+    let b = p.to_le_bytes();
+    let mut s =
+        byte_freq_cost(b[0]) + byte_freq_cost(b[1]) + byte_freq_cost(b[2]) + byte_freq_cost(b[3]);
+    if b[0] == b[1] && b[1] == b[2] {
+        s += 24;
+    }
+    s
+}
+
+#[inline]
+pub const fn gram_rarity_cost(g: TaggedGram) -> u16 {
+    let p = g as u32;
+    match (g >> 32) as u8 {
+        DOM_LINE_G3 => {
+            let b = p.to_le_bytes();
+            (byte_freq_cost(b[0]) + byte_freq_cost(b[1]) + byte_freq_cost(b[2])) * 2
+        }
+        DOM_LINE_G2 => {
+            let b = p.to_le_bytes();
+            (byte_freq_cost(b[0]) + byte_freq_cost(b[1])) * 4
+        }
+        _ => pack_gram4_rarity_cost(p),
+    }
+}
+
+#[inline]
 fn dedup_sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
     v.sort_unstable();
     v.dedup();
@@ -89,8 +133,43 @@ fn push_content_grams(r: &[u8], allow_short: bool, no_nl: bool, out: &mut Vec<Ta
         out.extend(
             r.windows(4).map(|w| tag_gram(DOM_JUNCTION_G4, pack_gram4(w[0], w[1], w[2], w[3]))),
         );
-        if allow_short && (4..=7).contains(&r.len()) && !r.contains(&b'\n') {
-            out.extend(r.windows(3).map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))));
+        if allow_short && !r.contains(&b'\n') {
+            let total = r.len() - 3;
+            let step = total.div_ceil(8).max(1);
+            let mut idx = 0usize;
+            while idx < total {
+                let w = &r[idx..idx + 4];
+                out.push(tag_gram(DOM_DIFF_LINE_G4, pack_gram4(w[0], w[1], w[2], w[3])));
+                idx += step;
+            }
+            let lw = &r[total - 1..total + 3];
+            out.push(tag_gram(DOM_DIFF_LINE_G4, pack_gram4(lw[0], lw[1], lw[2], lw[3])));
+            if step > 1 {
+                let (mut best1, mut best2) = ((u16::MAX, 0u32), (u16::MAX, 0u32));
+                for w in r.windows(4) {
+                    let p = pack_gram4(w[0], w[1], w[2], w[3]);
+                    let c = pack_gram4_rarity_cost(p);
+                    if c < best1.0 {
+                        if p != best1.1 {
+                            best2 = best1;
+                        }
+                        best1 = (c, p);
+                    } else if p != best1.1 && c < best2.0 {
+                        best2 = (c, p);
+                    }
+                }
+                if best1.0 < u16::MAX {
+                    out.push(tag_gram(DOM_DIFF_LINE_G4, best1.1));
+                }
+                if best2.0 < u16::MAX {
+                    out.push(tag_gram(DOM_DIFF_LINE_G4, best2.1));
+                }
+            }
+            if r.len() <= 7 {
+                out.extend(
+                    r.windows(3).map(|w| tag_gram(DOM_LINE_G3, pack_gram3(w[0], w[1], w[2]))),
+                );
+            }
         }
     } else if allow_short && (!no_nl || !r.contains(&b'\n')) {
         if r.len() == 3 {

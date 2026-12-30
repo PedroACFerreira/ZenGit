@@ -26,8 +26,8 @@ use crate::{
     plumbing::{any_git_trace_enabled, flag_in, has_any_prefix, rev_may_name_a_file},
     regex_valid::is_valid_posix_ere,
     render::{
-        emit_stderr_warn, parallel_render_separator, parallel_verify_candidates, run_stage1_walk,
-        stdout_is_fifo, stream_render, verify_chunk_with_git,
+        parallel_render_separator, parallel_verify_candidates, run_stage1_walk, stdout_is_fifo,
+        stream_render, verify_chunk_with_git,
     },
     tools::report_executed_route,
 };
@@ -90,6 +90,7 @@ pub(super) struct WalkOutcome {
     pub(super) repo_flags: u32,
     pub(super) stage1_walk_ran: bool,
     pub(super) warn_only_oids: Vec<Oid20>,
+    pub(super) all_rename_warn_oids: Vec<Oid20>,
     pub(super) any_real_rename_heavy: bool,
     pub(super) split_warn: Option<Vec<u8>>,
 }
@@ -139,12 +140,7 @@ fn build_qp<'a>(e: LogEnv<'a>, mp: &'a NeedlePlan, ic: bool, small_rl: bool) -> 
 
 fn try_stream(e: LogEnv<'_>, c: &[Oid20], o: (usize, [bool; 2]), w: Option<&[u8]>) -> Option<i32> {
     let fmt = parallel_render_separator(e.plan, e.repo, c.len(), o.1[0], o.1[1]).ok()?;
-    let code = stream_render(e.git_bin, e.plan, c, fmt, o.0, o.1[0], o.1[1])?;
-    if code == 0
-        && let Some(b) = w
-    {
-        emit_stderr_warn(b);
-    }
+    let code = stream_render(e.git_bin, e.plan, c, fmt, o, w)?;
     report_executed_route("accelerated-log (parallel-render)");
     Some(code)
 }
@@ -196,6 +192,7 @@ fn head_wo(e: LogEnv<'_>, m: &MappedIndex, h: &Oid20, s: &FilterSpec<'_>) -> Opt
     let fw = m.filter_cached_head_walk(e.repo, h, s.needle, s.include_merges, s.icase_regex)?;
     let mut wo = WalkOutcome::indexed(fw.candidates, fw.fallback_probe, true, fw.cand_words, m);
     wo.warn_only_oids = fw.warn_only_oids;
+    wo.all_rename_warn_oids = fw.all_rename_warn_oids;
     wo.any_real_rename_heavy = fw.any_real_rename_heavy;
     Some(wo)
 }
@@ -245,6 +242,7 @@ fn execute_indexed_walk(
                 (wo.cand_words, wo.total_words) =
                     (wo.cand_words.saturating_add(tw), wo.total_words.saturating_add(tw));
                 wo.warn_only_oids.clear();
+                wo.all_rename_warn_oids.clear();
                 wo.any_real_rename_heavy = true;
                 return Ok((wo, false));
             }

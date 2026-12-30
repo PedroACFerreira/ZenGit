@@ -154,9 +154,16 @@ fn replay_flight_output(code: i32, out_b: &[u8], err_b: &[u8]) -> i32 {
     let out_res = if !err_b.is_empty() && !out_b.is_empty() && err_b.len() > 4096 {
         // Drain stderr concurrently when > 4 KiB so stdout-first readers never deadlock on a full pipe.
         std::thread::scope(|s| {
-            let eh = s.spawn(|| write_stream_patient(err_b, true));
+            let eh = std::thread::Builder::new()
+                .spawn_scoped(s, || write_stream_patient(err_b, true))
+                .ok();
+            if eh.is_none() {
+                let _ = write_stream_patient(err_b, true);
+            }
             let or = write_stream_patient(out_b, false);
-            let _ = eh.join();
+            if let Some(h) = eh {
+                let _ = h.join();
+            }
             or
         })
     } else {

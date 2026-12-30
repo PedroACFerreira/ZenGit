@@ -44,6 +44,7 @@ pub struct ConfigFacts {
     pub commit_enc_non_utf8: Option<bool>,
     pub custom_log_encoding: bool,
     pub log_show_signature: bool,
+    pub log_show_root_false: bool,
     pub color_always_mask: u8,
     pub color_set_mask: u8,
     pub repo_fmt_ver: Option<u8>,
@@ -67,6 +68,7 @@ const CFG_SET_SUBMOD_RECURSE: u32 = 1 << 10;
 const CFG_SET_BRANCH_SORT: u32 = 1 << 11;
 const CFG_SET_SHOW_SIG: u32 = 1 << 12;
 const CFG_SET_COLOR_ALWAYS: u32 = 1 << 13;
+const CFG_SET_SHOW_ROOT: u32 = 1 << 14;
 
 #[inline]
 pub fn mix_config_bytes(h: &mut u64, tag: &[u8], val: &[u8]) {
@@ -464,7 +466,12 @@ impl ConfigFacts {
                         self.log_show_signature = b;
                     }
                 }
-                b"abbrevcommit" | b"showroot" => self.require(is_valid_git_bool(val)),
+                b"abbrevcommit" => self.require(is_valid_git_bool(val)),
+                b"showroot" => {
+                    if let Some(b) = self.parse_masked_bool(val, CFG_SET_SHOW_ROOT) {
+                        self.log_show_root_false = !b;
+                    }
+                }
                 b"decorate" => {
                     self.require(is_valid_git_bool(val) || in_words(val, "short full auto no"))
                 }
@@ -715,6 +722,7 @@ impl ConfigFacts {
         );
         merge_masked!(
             (CFG_SET_SHOW_SIG, log_show_signature),
+            (CFG_SET_SHOW_ROOT, log_show_root_false),
             (CFG_SET_COL_UI, col_ui),
             (CFG_SET_COL_TAG, col_tag),
             (CFG_SET_COL_BRANCH, col_branch)

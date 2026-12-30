@@ -12,7 +12,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -353,13 +353,19 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
 
 #[cfg(unix)]
 fn heal_dir_0700(dir: &Path, mask: u32, want: u32) {
-    if let Ok(m) = fs::symlink_metadata(dir)
+    use std::os::fd::AsRawFd as _;
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if let Ok(f) = opts.open(dir)
+        && let Ok(m) = f.metadata()
         && m.file_type().is_dir()
         && m.uid() == euid()
         && (m.permissions().mode() & mask) != want
         && is_dedicated_zgit_cache_dir(dir, &m)
     {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        unsafe {
+            let _ = libc::fchmod(f.as_raw_fd(), 0o700);
+        }
     }
 }
 
@@ -377,7 +383,7 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
 pub(crate) fn heal_cache_permissions(cache_file: &Path) {
     #[cfg(unix)]
     {
-        let cur_euid = euid();
+        use std::os::fd::AsRawFd as _;
         let mut files = vec![
             cache_file.to_path_buf(),
             cache_file.with_extension("zgmeta"),
@@ -391,12 +397,12 @@ pub(crate) fn heal_cache_permissions(cache_file: &Path) {
             }
         }
         for p in files {
-            if let Ok(m) = fs::symlink_metadata(&p)
-                && m.file_type().is_file()
-                && m.uid() == cur_euid
+            if let Some((f, m)) = open_private_ro_meta(&p)
                 && (m.permissions().mode() & 0o077) != 0
             {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                unsafe {
+                    let _ = libc::fchmod(f.as_raw_fd(), 0o600);
+                }
             }
         }
     }
@@ -507,4 +513,76 @@ pub fn cache_root_dir() -> Option<PathBuf> {
         check_dir_owner(&user_home_dir().filter(|p| is_safe_cache_path(p))?.join(".cache/zgit/v1"))
     })
     .clone()
+}
+
+/// Acquires an advisory exclusive lock on `file` with bounded wait and PID-jittered backoff.
+pub(crate) fn try_lock_bounded(file: &File, timeout: Duration) -> bool {
+    if file.try_lock().is_ok() {
+        return true;
+    }
+    let dl = Instant::now() + timeout;
+    let jitter_ms = u64::from(std::process::id().wrapping_mul(0x9e37_79b9) & 3);
+    let mut sleep_ms = 1u64 + jitter_ms;
+    loop {
+        let now = Instant::now();
+        if now >= dl {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(sleep_ms).min(dl.saturating_duration_since(now)));
+        if file.try_lock().is_ok() {
+            return true;
+        }
+        sleep_ms = (sleep_ms * 2).min(10 + jitter_ms);
+    }
+}
+
+/// Self-regulating cross-process worker budget for massive agent swarms.
+/// Always grants `1` non-blocking baseline worker; extra workers `2..=desired_max` lease kernel
+/// `flock`/`LockFileEx` tokens from `singleflight/wtoken_<NN>.lock` (auto-freed by OS on exit).
+pub(crate) fn acquire_swarm_worker_budget(desired_max: usize) -> (usize, Vec<File>) {
+    static SWARM_SEQ: AtomicU32 = AtomicU32::new(0);
+    if desired_max <= 1 {
+        return (1, Vec::new());
+    }
+    let Some(dir) = cache_root_dir().map(|d| d.join("singleflight")) else {
+        return (desired_max.min(2), Vec::new());
+    };
+    let pool_n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 32);
+    let want_extra = (desired_max - 1).min(pool_n.saturating_sub(1).max(1));
+    let max_probes = pool_n.min(want_extra.saturating_mul(3).max(4));
+    let seed = (std::process::id()
+        ^ SWARM_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x85eb_ca6b))
+    .wrapping_mul(0x9e37_79b9) as usize;
+
+    let mut held = Vec::with_capacity(want_extra);
+    let mut dir_created = false;
+    for step in 0..max_probes {
+        if held.len() >= want_extra {
+            break;
+        }
+        let slot = (seed + step) % pool_n;
+        let path = dir.join(format!("wtoken_{slot:02x}.lock"));
+        let file = match open_private_rw(&path, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound && !dir_created => {
+                dir_created = true;
+                if create_private_dir_all(&dir).is_err() {
+                    break;
+                }
+                match open_private_rw(&path, false) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                }
+            }
+            Err(_) => continue,
+        };
+        #[cfg(windows)]
+        if file.metadata().map_or(0, |m| m.len()) == 0 {
+            let _ = file.set_len(1);
+        }
+        if file.try_lock().is_ok() {
+            held.push(file);
+        }
+    }
+    (1 + held.len(), held)
 }

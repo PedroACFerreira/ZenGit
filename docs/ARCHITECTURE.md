@@ -17,13 +17,15 @@ Wrapper loops (`~/.local/bin/git -> zgit` alongside custom `PATH` wrappers) are 
 
 ---
 
-## 2. `ZGITIDX1` (`v38`) Bloom + Generation DAG Index (`src/index/`, `src/odb/`, `src/needle.rs`, `src/auth.rs`)
+## 2. `ZGITIDX1` (`v40`) 9-Domain Bloom + Generation DAG Index (`src/index/`, `src/odb/`, `src/needle.rs`, `src/auth.rs`)
 
 Stock `git log -S` / `-G` walks reachable commits, unpacks trees, and diffs blob pairs sequentially even when 99%+ of commits never touched the queried token. `zgit` stores an external sidecar index under `${XDG_CACHE_HOME:-~/.cache}/zgit/v1/<repo_hash>.zgidx` (`%LOCALAPPDATA%\zgit\v1` on Windows — never inside `.git/`):
 
-1. **Zero-copy ODB & streaming builder (`src/odb/`, `src/index/extract.rs`, `src/index/build.rs`):** Reads packfiles (`.idx` v1/v2 + `.pack` with SHA-1 trailer checks), 5-hop `alternates`, split `commit-graph` chains (`CGPH` + `BDAT` + `EDGE`), `MIDX` v1/v2 (`RIDX`), and SHA-1-verified loose objects via `memmap2` and `zlib-rs`. Cold builds stream commits through bounded `2 MiB`-stack worker threads directly into page-aligned blocks (`46–85 MiB` Peak RSS on 25k–50k commits).
-2. **Seven-domain tagged Bloom + regex CNF (`src/needle.rs`, `src/regex_valid.rs`):** Skips identical subtrees in $O(1)$ by OID equality, trims shared blob prefixes/suffixes, and hashes grams into seven tagged domains:
-   - `DOM_JUNCTION_G4`: 4-byte grams over trimmed edit regions, copy-candidate sources, and merge conflict hunks.
+1. **Zero-copy ODB & streaming builder (`src/odb/`, `src/index/extract.rs`, `src/index/build.rs`):** Reads packfiles (`.idx` v1/v2 + `.pack` with SHA-1 trailer checks), 5-hop `alternates`, split `commit-graph` chains (`CGPH` + `BDAT` + `EDGE`), `MIDX` v1/v2 (`RIDX`), and SHA-1-verified loose objects via `memmap2` and `zlib-rs`. Cold builds stream commits through bounded `2 MiB`-stack worker threads leased via `singleflight/wtoken_<NN>.lock` directly into page-aligned blocks.
+2. **Nine-domain tagged Bloom + rarity-ordered regex CNF (`src/needle.rs`, `src/regex_valid.rs`):** Skips identical subtrees in $O(1)$ by OID equality, trims shared blob prefixes/suffixes, scans printable ASCII inside binary blobs (`COMMIT_FLAG_BIN_ASCII`), and hashes grams into nine tagged domains:
+   - `DOM_JUNCTION_G4`: 4-byte grams over trimmed edit regions and merge conflict hunks.
+   - `DOM_DIFF_LINE_G4`: exact net-changed (`net != 0`) single-line 4-grams for `-S` and single-line `-G` pruning.
+   - `DOM_COPY_G4`: modified copy-candidate source blob 4-grams (`COMMIT_FLAG_MOD_COPY_SRC`), probed only when `-C` / `diff.renames=copies` is active and a commit also added files.
    - `DOM_LINE_G3` & `DOM_LINE_G2`: 3-byte and dual-probed 2-byte single-line grams (also conjoined onto `4..=7`-byte `-S` queries).
    - `DOM_PATH_FILE` & `DOM_PATH_DIR`: 4-gram 12-bit changed file and directory hashes with evil-merge and `TREESAME` support.
    - `DOM_META_G3`: lowercased 3-byte trigrams across `author`, `committer`, and commit message body (isolated via `COMMIT_FLAG_META_SAT` on non-UTF-8 encodings).
@@ -37,6 +39,6 @@ Stock `git log -S` / `-G` walks reachable commits, unpacks trees, and diffs blob
 ## 3. Orphan Supervision, Singleflight, & Telemetry (`src/guard/`, `src/sys.rs`, `src/stats.rs`)
 
 - **Interactive TTY handoff (`src/guard/mod.rs`):** Non-accelerated commands on interactive terminals `execvp` straight into stock `git` so pagers, colors, GPG prompts, and job control behave identically to bare `git`.
-- **Headless orphan reaping (`src/guard/orphan.rs`):** Detects parent death (`pidfd_open` on Linux 5.3+, `SIGCHLD` self-pipe + `getppid` on older Unix/BSDs, `kqueue` `EVFILT_PROC` on macOS) alongside pipe/CPU/I/O progress and terminates wedged orphan process groups cleanly (`SIGTERM -> SIGKILL`).
+- **Headless orphan reaping & swarm worker budget (`src/guard/orphan.rs`, `src/sys.rs`):** Detects parent death (`pidfd_open` on Linux 5.3+, `kqueue` `EVFILT_PROC` on macOS/FreeBSD/OpenBSD/DragonFlyBSD, `SIGCHLD` self-pipe + `getppid` on NetBSD/Solaris/older Unix) alongside pipe/CPU/I/O progress and terminates wedged orphan process groups cleanly (`SIGTERM -> SIGKILL`), while `acquire_swarm_worker_budget` coordinates cross-process worker tokens across `singleflight/wtoken_<NN>.lock`.
 - **Linearizable storm singleflight (`src/guard/singleflight.rs`):** Coalesces concurrent headless `status`, `ls-files`, `grep`, and `diff` bursts across a 1,024-slot lock table (`started_mono >= arrival_mono`), stamping `.git/index` (`DIRC` v2/v3/v4 + `link`/`sdir` extensions), tracked working-tree files/parents, submodules, and `.gitignore` / `info/exclude`.
 - **Redacted local telemetry (`src/stats.rs`):** Opt-in `zgit --stats` records route/latency counters in `0600` `stats.bin` using finite subcommand/flag allowlists and `zgit.key`-hashed `repo#<hex>` tokens so search needles, paths, and config values never touch disk.

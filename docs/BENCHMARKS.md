@@ -1,35 +1,33 @@
 # ZenGit Benchmarks, CPU Accounting, & Competitor Comparison
 
-All Section 1 public open-source measurements below were recorded directly on the release `zgit 0.1.4` binary (`~1.8 MiB` stripped LTO `gnu` / static `musl`, `ZGITIDX1 v38`) against **Stock `git 2.56.1`** on an AMD Ryzen 9 9950X3D (Fedora Linux `x86_64`, NVMe Btrfs). Section 2 reports the controlled 25,000- and 50,000-commit CPU-accounting and monorepo reference tables (including **Fully-Tuned `git`** with `repack -ad --write-bitmap-index --write-midx` + `commit-graph write --reachable --changed-paths` `BDAT` filters), verified byte-for-byte on `zgit 0.1.4`.
+All Section 1 public open-source and 256-agent swarm measurements below were recorded directly on the release `zgit 0.1.5` binary (`~1.8 MiB` stripped LTO `gnu` / static `musl`, `ZGITIDX1 v40`) against **Stock `git 2.56.1`** on an AMD Ryzen 9 9950X3D (Fedora Linux `x86_64`, NVMe Btrfs). Section 2 reports the controlled 25,000- and 50,000-commit CPU-accounting and monorepo reference tables (including **Fully-Tuned `git`** with `repack -ad --write-bitmap-index --write-midx` + `commit-graph write --reachable --changed-paths` `BDAT` filters), verified byte-for-byte.
 
-Every accelerated query was verified byte-for-byte (`stdout`, `stderr`, and exit code) via `zgit --verify`, and total CPU time (`ru_utime + ru_stime` summed across `zgit` and all waited child processes via Linux `wait4`) was measured alongside wall-clock latency and Peak RSS.
+Every accelerated query was verified byte-for-byte (`stdout`, `stderr`, and exit code) via `zgit --verify`, and total CPU time (`ru_utime + ru_stime` summed across `zgit` and all waited child processes) was measured alongside wall-clock latency and Peak RSS.
 
 ---
 
-## 1. Public Open-Source Repositories (`hyperfine -N`, Warm Index)
+## 1. Public Open-Source Repositories & 256-Agent Swarm (`hyperfine -N`, Warm Index)
 
-Measured directly on unmodified upstream clones of [`facebook/pyrefly`](https://github.com/facebook/pyrefly) (`20,043` commits, `2.95 s` cold index build — roughly one unindexed `-S` search and `3.0×` faster than a single `-G`), [`biomejs/biome`](https://github.com/biomejs/biome) (`12,046` commits, 535 merges), and [`quickwit-oss/tantivy`](https://github.com/quickwit-oss/tantivy) (`3,950` commits, 368 merges):
+Measured directly on unmodified upstream clones of [`facebook/pyrefly`](https://github.com/facebook/pyrefly) (`20,055` commits, `0` saturated, `2.96 s` cold index build), [`biomejs/biome`](https://github.com/biomejs/biome) (`12,050` commits, `535` merges, `0` saturated), and [`quickwit-oss/tantivy`](https://github.com/quickwit-oss/tantivy) (`3,956` commits, `368` merges, `0` saturated):
 
-| Repository & Query | Stock `git 2.56.1` | `zgit 0.1.4` (`ZGITIDX1 v38`) | Speedup | Peak RSS (`git` -> `zgit`) |
+| Repository & Query | Stock `git 2.56.1` | `zgit 0.1.5` (`ZGITIDX1 v40`) | Speedup | Peak RSS (`git` -> `zgit`) |
 | :--- | ---: | ---: | ---: | ---: |
-| `facebook/pyrefly`: `log --oneline -S <missing_symbol>` (0 hits) | `2,836.0 ms` | **`9.8 ms`** | **290× faster** | `278.8 MiB` -> **`88.1 MiB` (3.2× less)** |
-| `facebook/pyrefly`: `log --oneline -S LegacyTypeParameterLookup` (rare) | `2,772.0 ms` | **`174.0 ms`** | **15.9× faster** | `281.2 MiB` -> **`137.5 MiB` (2.0× less)** |
-| `facebook/pyrefly`: `log --oneline -G 'TypeInfo::.*arc'` (regex diff) | `8,793.0 ms` | **`587.0 ms`** | **15.0× faster** | `279.0 MiB` -> **`144.2 MiB` (1.9× less)** |
-| `facebook/pyrefly`: `log --oneline -S TypeInfo` (ubiquitous core type) | `4,388.0 ms` | **`402.0 ms`** | **10.9× faster** | `282.2 MiB` -> **`148.1 MiB` (1.9× less)** |
-| `biomejs/biome`: `log --oneline -S <missing_symbol>` (0 hits) | `17.36 s` | **`0.46 s`** | **37.6× faster** | `546.7 MiB` -> **`109.5 MiB` (5.0× less)** |
-| `biomejs/biome`: `log --oneline -G 'BiomeDiagnostic.*severity'` | `31.94 s` | **`4.79 s`** | **6.7× faster** | `533.1 MiB` -> **`390.0 MiB` (1.4× less)** |
-| `biomejs/biome`: `log --oneline -S JsSyntaxNode` (core AST type) | `18.19 s` | **`4.54 s`** | **4.0× faster** | `549.5 MiB` -> **`299.1 MiB` (1.8× less)** |
-| `quickwit-oss/tantivy`: `log --oneline -S <missing_symbol>` (0 hits) | `431.6 ms` | **`2.7 ms`** | **161× faster** | `123.9 MiB` -> **`15.5 MiB` (8.0× less)** |
-| `quickwit-oss/tantivy`: `log --oneline -S TantivyError` | `458.0 ms` | **`59.0 ms`** | **7.8× faster** | `125.1 MiB` -> **`34.2 MiB` (3.7× less)** |
-| `quickwit-oss/tantivy`: `log --oneline -S TopDocs` | `524.0 ms` | **`79.0 ms`** | **6.6× faster** | `124.5 MiB` -> **`44.3 MiB` (2.8× less)** |
-| `ZenGrep` (`2,395` commits): `log --oneline -S <missing_symbol>` | `141.6 ms` | **`4.2 ms`** | **33.7× faster** | `84.2 MiB` -> **`6.8 MiB` (12.3× less)** |
-| `ZenGrep` (`2,395` commits): `log -p -S WalkParallel` (7 patches) | `178.6 ms` | **`64.9 ms`** | **2.8× faster** | `84.4 MiB` -> **`44.2 MiB` (1.9× less)** |
+| `biomejs/biome`: `log --oneline -S <missing_symbol>` (0 hits + rename warn) | `15.39 s` | **`15.0 ms`** | **1,008× faster** | `546.4 MiB` -> **`80.8 MiB` (6.8× less)** |
+| `biomejs/biome`: `log --oneline -G 'BiomeDiagnostic.*severity'` | `28.55 s` | **`1.455 s`** | **19.6× faster** | `532.9 MiB` -> **`337.7 MiB` (1.6× less)** |
+| `facebook/pyrefly`: `log --oneline -S <missing_symbol>` (0 hits) | `2,603.0 ms` | **`11.0 ms`** | **237× faster** | `279.2 MiB` -> **`75.1 MiB` (3.7× less)** |
+| `facebook/pyrefly`: `log --oneline -S LegacyTypeParameterLookup` (rare) | `2,578.0 ms` | **`141.0 ms`** | **18.3× faster** | `278.6 MiB` -> **`157.5 MiB` (1.8× less)** |
+| `facebook/pyrefly`: `log --oneline -G 'TypeInfo::.*arc'` (regex diff) | `7,543.0 ms` | **`569.0 ms`** | **13.3× faster** | `283.1 MiB` -> **`142.6 MiB` (2.0× less)** |
+| `facebook/pyrefly`: `log --oneline -S TypeInfo` (ubiquitous core type) | `3,943.0 ms` | **`309.0 ms`** | **12.8× faster** | `283.1 MiB` -> **`150.4 MiB` (1.9× less)** |
+| `facebook/pyrefly`: `diff-tree --no-commit-id -r --name-only HEAD` | `2.0 ms` | **`1.0 ms`** | **2.0× faster** | `10.2 MiB` -> **`5.9 MiB` (1.7× less)** |
+| `quickwit-oss/tantivy`: `log --oneline -S <missing_symbol>` (0 hits) | `369.0 ms` | **`2.0 ms`** | **185× faster** | `123.5 MiB` -> **`15.3 MiB` (8.1× less)** |
+| `quickwit-oss/tantivy`: `log --oneline -S TantivyError` | `411.0 ms` | **`69.0 ms`** | **6.0× faster** | `124.9 MiB` -> **`42.8 MiB` (2.9× less)** |
+| **256-Agent Concurrent Swarm** (`pyrefly` + `biome` mixed workload) | `76.28 s` / `1,720.97 s` CPU | **`0.981 s` / `19.58 s` CPU** | **77.8× wall / 87.9× less CPU** | `0 / 256` mismatches |
 
 ---
 
 ## 2. 25,000-Commit & 50,000-Commit Head-to-Head: Wall Time, Total CPU (`user + sys`), & Peak RSS
 
-- **Index footprint (`ZGITIDX1 v38`):** `~190–265 B/commit` outside `.git/` (`~/.cache/zgit/v1` on Unix, `%LOCALAPPDATA%\zgit\v1` on Windows), packing 7-domain Bloom filters (diff junctions, 2B/3B lines, 4-gram file/dir paths, commit metadata trigrams, and `--diff-filter` status markers), a `16 B/commit` 30-bit generation-number DAG table, and lazy `4 KiB` NH-SipHash-2-4 page authentication tags.
+- **Index footprint (`ZGITIDX1 v40`):** `~190–265 B/commit` on synthetic monorepos (`~4–8.7 KiB/commit` on dense real-world TypeScript/Rust repositories with `0` saturated commits) outside `.git/` (`~/.cache/zgit/v1` on Unix, `%LOCALAPPDATA%\zgit\v1` on Windows), packing 9-domain Bloom filters (diff junctions, exact net-changed 4-gram lines, copy-candidate sources, 2B/3B lines, 4-gram file/dir paths, commit metadata trigrams, and `--diff-filter` status markers), a `16 B/commit` 30-bit generation-number DAG table, and lazy `4 KiB` NH-SipHash-2-4 page authentication tags.
 - **Cold index build (`zgit --rebuild-index` + background idle auto-warmer):**
   - **25,131-commit single-pack repo (`hyperfine` 20-run CLI):** **`257.5 ms` cold build (`85.4 MiB` Peak RSS, `2.64 MiB` `.zgidx`)**; warm `-S <missing>` runs in **`3.7 ms`** vs `658.7 ms` (**177× faster**); `-S <rare>` runs in **`7.8 ms`** vs `642.6 ms` (**82× faster**); `-G 'sym_035[0-3]_005'` runs in **`31.1 ms`** vs `907.0 ms` (**29× faster**).
   - **50,000-commit multi-package monorepo:** **`186–218 ms` cold build (`78.6 MiB` Peak RSS, `9.2–9.9 MiB` `.zgidx`)**.
@@ -77,7 +75,7 @@ Measured directly on unmodified upstream clones of [`facebook/pyrefly`](https://
 | **`gitoxide` (`gix`) / `libgit2` CLI tools** | No pickaxe Bloom index | No pickaxe Bloom index | No | Partial CLI coverage | Yes |
 | **Zoekt / `ripgrep` / `ZenGrep`** | Indexes `HEAD` tree, not commit diffs | `HEAD` only | `HEAD` only | Different query model | Yes |
 | **Sourcegraph Commit Search** | Unindexed scan or multi-GB server | Server-hosted | Server-hosted | Web/API format | Requires server stack |
-| **`ZenGit` (`zgit 0.1.4`)** | **38×–85× less CPU (`29×–78×` vs Tuned)** | **29× less CPU than Tuned `git` `BDAT`** | **38×–68× less CPU** | **100% (`git` renders hits)** | **Yes (`~1.8 MiB` binary)** |
+| **`ZenGit` (`zgit 0.1.5`)** | **38×–1,008× faster (`88×` less swarm CPU)** | **29× less CPU than Tuned `git` `BDAT`** | **38×–68× less CPU** | **100% (`git` renders hits)** | **Yes (`~1.8 MiB` binary)** |
 
 ---
 

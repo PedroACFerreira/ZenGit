@@ -23,7 +23,8 @@ use crate::{
     regex_valid::{is_valid_posix_ere, is_valid_posix_regex},
     render::{
         build_render_argv, build_shortlog_render_argv, build_single_oid_render_argv,
-        build_zero_walk_validation_argv, emit_stderr_warn, spawn_piped_git,
+        build_zero_walk_validation_argv, emit_stderr_warn, render_with_merged_warn,
+        spawn_piped_git,
     },
     stats,
     sys::{
@@ -79,7 +80,7 @@ fn append_setup_key_prefix(rk: &mut Vec<u8>, e: LogEnv<'_>, include_locale: bool
                 && !has_any_prefix(kb, "GIT_AUTHOR_ GIT_COMMITTER_");
             git_v
                 || flag_in(kb, "HOME USERPROFILE XDG_CONFIG_HOME LOCALAPPDATA")
-                || (include_locale && flag_in(kb, "LC_ALL LC_MESSAGES LANG LANGUAGE"))
+                || (include_locale && flag_in(kb, "LC_ALL LC_MESSAGES LC_CTYPE LANG LANGUAGE"))
         })
         .collect();
     vars.sort_unstable();
@@ -153,10 +154,42 @@ fn run_whole_repo_stdin_probe(git_bin: &Path, plan: &LogPlan, oids: &[Oid20]) ->
     whole_repo.pathspecs.clear();
     let mut child =
         spawn_piped_git(git_bin, false, &build_render_argv(&whole_repo, false, 0)).ok()?;
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(&serialize_oids_hex_lines(oids));
+    let sin_bytes = serialize_oids_hex_lines(oids);
+    let sin = child.stdin.take();
+    std::thread::scope(|s| {
+        if let Some(mut sin) = sin
+            && std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let _ = sin.write_all(&sin_bytes);
+                })
+                .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        child.wait_with_output().ok()
+    })
+}
+
+fn run_rename_warn_probe(git_bin: &Path, plan: &LogPlan, oids: &[Oid20]) -> Option<Output> {
+    let probe_tok = format!("__zgit_rnw_{}_{:x}__", "probe", 0x9f8e_7d6c_5b4a_3210u64);
+    let mut probe_plan = plan.clone();
+    let mut i = 0usize;
+    while i < probe_plan.render_args.len() {
+        let b = probe_plan.render_args[i].as_encoded_bytes();
+        if matches!(b, b"-S" | b"-G") && i + 1 < probe_plan.render_args.len() {
+            probe_plan.render_args[i + 1] = OsString::from(&probe_tok);
+            i += 2;
+            continue;
+        } else if b.starts_with(b"-S") && b.len() > 2 {
+            probe_plan.render_args[i] = OsString::from(format!("-S{probe_tok}"));
+        } else if b.starts_with(b"-G") && b.len() > 2 {
+            probe_plan.render_args[i] = OsString::from(format!("-G{probe_tok}"));
+        }
+        i += 1;
     }
-    child.wait_with_output().ok()
+    run_whole_repo_stdin_probe(git_bin, &probe_plan, oids)
 }
 
 fn write_cache_slot(table: &Path, at: u64, bytes: &[u8]) {
@@ -170,14 +203,15 @@ fn write_cache_slot(table: &Path, at: u64, bytes: &[u8]) {
 fn lookup_or_populate_rename_warns(e: LogEnv<'_>, warn_oids: &[Oid20]) -> Option<Vec<u8>> {
     const SLOT_BYTES: usize = 1024;
     const MAX_WARN_LEN: usize = SLOT_BYTES - 18;
-    if warn_oids.is_empty() || warn_oids.len() > 64 {
+    if warn_oids.is_empty() || warn_oids.len() > 4096 {
         return None;
     }
     let (table, secret, key) = cache_slot("rename-warns", e, true, |rk| {
         rk.extend_from_slice(&(warn_oids.len() as u32).to_le_bytes());
         warn_oids.iter().for_each(|oid| rk.extend_from_slice(oid));
     })?;
-    let at = (key % 256) * (SLOT_BYTES as u64);
+    let slot_idx = (key % 256) as u8;
+    let at = u64::from(slot_idx) * (SLOT_BYTES as u64);
     let slot_mac = |k: u64, msg: &[u8]| -> u64 {
         let mut t = [0u8; 18];
         t[0..8].copy_from_slice(&k.to_le_bytes());
@@ -185,17 +219,30 @@ fn lookup_or_populate_rename_warns(e: LogEnv<'_>, warn_oids: &[Oid20]) -> Option
         t[10..18].copy_from_slice(&keyed_fast_hash64(&secret, msg).to_le_bytes());
         siphash24_keyed(&secret, &t)
     };
-    let mut slot = [0u8; SLOT_BYTES];
-    if let Some(f) = open_private_ro(&table)
-        && read_exact_at_file(&f, &mut slot, at).is_ok()
-        && le_u64(&slot, 0) == key
-    {
+    let read_cached = || -> Option<Vec<u8>> {
+        let mut slot = [0u8; SLOT_BYTES];
+        let f = open_private_ro(&table)?;
+        read_exact_at_file(&f, &mut slot, at).ok()?;
+        (le_u64(&slot, 0) == key).then_some(())?;
         let len = le_u16(&slot, 16) as usize;
-        if len <= MAX_WARN_LEN && slot_mac(key, &slot[18..18 + len]) == le_u64(&slot, 8) {
-            return Some(slot[18..18 + len].to_vec());
-        }
+        (len <= MAX_WARN_LEN && slot_mac(key, &slot[18..18 + len]) == le_u64(&slot, 8))
+            .then(|| slot[18..18 + len].to_vec())
+    };
+    if let Some(hit) = read_cached() {
+        return Some(hit);
     }
-    let out = run_whole_repo_stdin_probe(e.git_bin, e.plan, warn_oids)?;
+    // Coalesce concurrent cold swarm probes on 16 lock stripes (`singleflight/rnw_<X>.lock`).
+    let sf_dir = table.parent()?.join("singleflight");
+    create_private_dir_all(&sf_dir).ok()?;
+    let lf =
+        open_private_rw(&sf_dir.join(format!("rnw_{:01x}.lock", slot_idx & 0x0f)), false).ok()?;
+    if !crate::sys::try_lock_bounded(&lf, std::time::Duration::from_secs(10)) {
+        return read_cached();
+    }
+    if let Some(hit) = read_cached() {
+        return Some(hit);
+    }
+    let out = run_rename_warn_probe(e.git_bin, e.plan, warn_oids)?;
     if !out.status.success() || !out.stdout.is_empty() || out.stderr.len() > MAX_WARN_LEN {
         return None;
     }
@@ -205,6 +252,7 @@ fn lookup_or_populate_rename_warns(e: LogEnv<'_>, warn_oids: &[Oid20]) -> Option
     ns[16..18].copy_from_slice(&(out.stderr.len() as u16).to_le_bytes());
     ns[18..18 + out.stderr.len()].copy_from_slice(&out.stderr);
     write_cache_slot(&table, at, &ns);
+    drop(lf);
     Some(out.stderr)
 }
 
@@ -355,7 +403,6 @@ pub(super) fn split_warns(e: LogEnv<'_>, wo: &mut WalkOutcome, fl: [bool; 3]) ->
     let clean = !p.has_active_diff_filter() && !p.has_meta_patterns() && !dash_c;
     let env_ok = global_args_safe_for_quiet_setup(&p.global_args) && !any_git_trace_enabled();
     if wo.warn_only_oids.is_empty()
-        || wo.any_real_rename_heavy
         || !plain
         || !unlim
         || !clean
@@ -378,7 +425,12 @@ pub(super) fn split_warns(e: LogEnv<'_>, wo: &mut WalkOutcome, fl: [bool; 3]) ->
     if !real_cands.is_empty() && guard::stdout_and_stderr_share_target() {
         return Ok(());
     }
-    let Some(wb) = lookup_or_populate_rename_warns(e, &wo.warn_only_oids) else { return Ok(()) };
+    let probe_oids = if wo.all_rename_warn_oids.is_empty() {
+        &wo.warn_only_oids
+    } else {
+        &wo.all_rename_warn_oids
+    };
+    let Some(wb) = lookup_or_populate_rename_warns(e, probe_oids) else { return Ok(()) };
     if real_cands.is_empty() {
         let vf = [wo.walk_had_commits, v_ps, v_revs];
         if check_silent_zero_hit(e, wo.fallback_probe_oid.as_ref(), vf) == Some(true) {
@@ -513,7 +565,13 @@ pub(super) fn render_tail(e: LogEnv<'_>, wo: &WalkOutcome, vf: [bool; 3], skip: 
     if plan.is_shortlog() {
         return run_fb(&build_shortlog_render_argv(plan, cands, skip), Some(b""));
     }
-    let rc = run_fb(&build_render_argv(plan, false, skip), Some(&serialize_oids_hex_lines(cands)));
+    let argv = build_render_argv(plan, false, skip);
+    if wo.any_real_rename_heavy
+        && let Some(b) = wo.split_warn.as_deref()
+    {
+        return render_with_merged_warn(e.git_bin, &argv, cands, b, e.raw_args);
+    }
+    let rc = run_fb(&argv, Some(&serialize_oids_hex_lines(cands)));
     if rc == 0
         && let Some(b) = wo.split_warn.as_deref()
     {

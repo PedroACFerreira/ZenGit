@@ -378,6 +378,8 @@ pub(crate) fn is_confirmed_stock_git(p: &Path) -> bool {
         && fs::metadata(&canon).is_ok_and(|m| m.is_file() && check_cand(&canon, m.len()))
 }
 
+const MAX_SHIM_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+
 fn clean_bin_cache_slot(p: &Path, meta: &fs::Metadata, domain: u8) -> Option<(PathBuf, u64, u64)> {
     let table = cache_root_dir().filter(|d| d.is_dir())?.join("stock-git-bins");
     let secret = cache_secret_for_file(&table)?;
@@ -411,11 +413,12 @@ fn clean_bin_cache_slot(p: &Path, meta: &fs::Metadata, domain: u8) -> Option<(Pa
 }
 
 /// Keyed `(dev, ino, size, mtime, ctime)` cache (`256` 8-byte slots) for verified stock `git` bins.
+/// Records a slot ONLY on `Some(false)` (verified clean EOF), never on `None` (transient I/O/FD error).
 fn lookup_or_record_clean_git_bin(
     p: &Path,
     meta: &fs::Metadata,
     domain: u8,
-    compute_is_wrapper: impl FnOnce() -> bool,
+    compute_is_wrapper: impl FnOnce() -> Option<bool>,
 ) -> bool {
     let slot = clean_bin_cache_slot(p, meta, domain);
     if let Some((ref table, key, at)) = slot {
@@ -426,61 +429,94 @@ fn lookup_or_record_clean_git_bin(
             return false;
         }
     }
-    let is_wrapper = compute_is_wrapper();
-    if !is_wrapper
-        && let Some((table, key, at)) = slot
-        && let Ok(f) = open_private_rw(&table, false)
-    {
-        let _ = write_all_at_file(&f, &key.to_le_bytes(), at);
+    match compute_is_wrapper() {
+        Some(true) => true,
+        Some(false) => {
+            if let Some((table, key, at)) = slot
+                && let Ok(f) = open_private_rw(&table, false)
+            {
+                let _ = write_all_at_file(&f, &key.to_le_bytes(), at);
+            }
+            false
+        }
+        None => false,
     }
-    is_wrapper
 }
 
-/// Checks whether a regular file `<= 16 MiB` embeds `ZGIT_SELF_MARKER` via bounded streaming reads.
+fn has_zgit_symlink_hop(p: &Path) -> bool {
+    let mut cur = p.to_path_buf();
+    for _ in 0..4 {
+        let Ok(tgt) = fs::read_link(&cur) else { return false };
+        if tgt.file_name().is_some_and(|n| {
+            let b = n.as_encoded_bytes();
+            b.eq_ignore_ascii_case(b"zgit") || b.eq_ignore_ascii_case(b"zgit.exe")
+        }) {
+            return true;
+        }
+        cur = if tgt.is_absolute() {
+            tgt
+        } else {
+            cur.parent().map_or(tgt.clone(), |d| d.join(&tgt))
+        };
+    }
+    false
+}
+
+/// Checks whether a regular file or symlink target `<= 128 MiB` embeds `ZGIT_SELF_MARKER`.
 pub(crate) fn is_zgit_shim_binary(p: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(p) else { return false };
-    if !meta.file_type().is_file() || !(16..=16 * 1024 * 1024).contains(&meta.len()) {
+    if has_zgit_symlink_hop(p) {
+        return true;
+    }
+    let Ok(meta) = fs::metadata(p) else { return false };
+    if !meta.is_file() || !(16..=MAX_SHIM_SCAN_BYTES).contains(&meta.len()) {
         return false;
     }
     lookup_or_record_clean_git_bin(p, &meta, 1, || {
-        crate::sys::open_nonblocking_ro(p)
-            .is_ok_and(|mut f| stream_contains_self_marker(&mut f, &[]))
+        let mut f = crate::sys::open_nonblocking_ro(p).ok()?;
+        let fm = f.metadata().ok()?;
+        (fm.is_file() && fm.len() == meta.len()).then_some(())?;
+        stream_contains_self_marker(&mut f, &[]).ok()
     })
 }
 
-fn stream_contains_self_marker(f: &mut fs::File, seed_tail: &[u8]) -> bool {
-    let (mut chunk, mut carry_len, mut total) = ([0u8; 64 * 1024], seed_tail.len().min(16), 0usize);
+fn stream_contains_self_marker(f: &mut fs::File, seed_tail: &[u8]) -> std::io::Result<bool> {
+    let (mut chunk, mut carry_len, mut total) = ([0u8; 64 * 1024], seed_tail.len().min(16), 0u64);
     if carry_len > 0 {
         chunk[..carry_len].copy_from_slice(&seed_tail[seed_tail.len() - carry_len..]);
     }
-    while total <= 16 * 1024 * 1024 {
+    while total <= MAX_SHIM_SCAN_BYTES {
         match f.read(&mut chunk[carry_len..]) {
-            Ok(0) => return false,
+            Ok(0) => return Ok(false),
             Ok(n) => {
-                total += n;
+                total += n as u64;
                 let filled = carry_len + n;
                 if contains_subslice(&chunk[..filled], &ZGIT_SELF_MARKER) {
-                    return true;
+                    return Ok(true);
                 }
                 let next_carry = filled.min(16);
                 chunk.copy_within(filled - next_carry..filled, 0);
                 carry_len = next_carry;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
+            Err(e) => return Err(e),
         }
     }
-    false
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversize git binary"))
 }
 
 pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool {
+    if has_zgit_symlink_hop(p) {
+        return true;
+    }
     let Ok(meta) = fs::metadata(p) else { return false };
     if !meta.is_file() {
         return false;
     }
     lookup_or_record_clean_git_bin(p, &meta, if from_path_search { 3 } else { 2 }, || {
-        let file_len = meta.len();
-        let Ok(mut f) = crate::sys::open_nonblocking_ro(p) else { return false };
+        let mut f = crate::sys::open_nonblocking_ro(p).ok()?;
+        let fm = f.metadata().ok()?;
+        let file_len = fm.len();
+        (fm.is_file() && file_len == meta.len()).then_some(())?;
         let cap = file_len.min(256 * 1024) as usize;
         let (mut buf, mut filled) = (vec![0u8; cap], 0usize);
         while filled < cap {
@@ -488,16 +524,20 @@ pub(crate) fn is_likely_wrapper_binary(p: &Path, from_path_search: bool) -> bool
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
         let slice = &buf[..filled];
-        (from_path_search && slice.starts_with(b"#!"))
+        if (from_path_search && slice.starts_with(b"#!"))
             || contains_subslice(slice, &ZGIT_SELF_MARKER)
-            || ((256 * 1024 + 1..=16 * 1024 * 1024).contains(&file_len)
-                && filled >= 16
-                && stream_contains_self_marker(&mut f, &slice[filled - 16..]))
             || (file_len <= 256 * 1024 && slice.windows(4).any(|w| w.eq_ignore_ascii_case(b"zgit")))
+        {
+            return Some(true);
+        }
+        if (256 * 1024 + 1..=MAX_SHIM_SCAN_BYTES).contains(&file_len) && filled >= 16 {
+            return stream_contains_self_marker(&mut f, &slice[filled - 16..]).ok();
+        }
+        Some(false)
     })
 }
 
@@ -556,16 +596,28 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
             self_exe.as_deref().is_some_and(|me| same_file_identity(c, me))
         }
     };
-    let skipped = |c: &Path, m: &fs::Metadata| -> bool {
-        if is_self_meta(m, c) {
+    let is_any_zgit = |m: &fs::Metadata, c: &Path| -> bool {
+        if is_self_meta(m, c) || has_zgit_symlink_hop(c) {
             return true;
         }
+        (16..=MAX_SHIM_SCAN_BYTES).contains(&m.len())
+            && lookup_or_record_clean_git_bin(c, m, 1, || {
+                let mut f = crate::sys::open_nonblocking_ro(c).ok()?;
+                let fm = f.metadata().ok()?;
+                (fm.is_file() && fm.len() == m.len()).then_some(())?;
+                stream_contains_self_marker(&mut f, &[]).ok()
+            })
+    };
+    let classify = |c: &Path, m: &fs::Metadata| -> (bool, bool) {
+        if is_any_zgit(m, c) {
+            return (true, true);
+        }
         let count = seen_bins.iter().filter(|s| same_file_identity(c, s)).count();
-        count > 0 && count >= if is_likely_wrapper_binary(c, true) { 1 } else { 2 }
+        (count > 0 && count >= if is_likely_wrapper_binary(c, true) { 1 } else { 2 }, false)
     };
 
     if let Some(p) = env::var_os("ZGIT_GIT_BIN").map(PathBuf::from)
-        && fs::metadata(&p).is_ok_and(|m| meta_is_exec(&m) && !skipped(&p, &m))
+        && fs::metadata(&p).is_ok_and(|m| meta_is_exec(&m) && !classify(&p, &m).0)
     {
         return Some((p, false));
     }
@@ -573,14 +625,15 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(bin_name);
             let Ok(m) = fs::metadata(&cand).ok().filter(meta_is_exec).ok_or(()) else { continue };
-            if !skipped(&cand, &m) {
+            let (skip_cand, cand_is_zgit) = classify(&cand, &m);
+            if !skip_cand {
                 return Some((cand, true));
             }
-            if is_self_meta(&m, &cand) {
+            if cand_is_zgit {
                 let bak = dir.join(bak_name);
                 if fs::metadata(&bak).is_ok_and(|rm| {
                     meta_is_exec(&rm)
-                        && !skipped(&bak, &rm)
+                        && !classify(&bak, &rm).0
                         && !is_likely_wrapper_binary(&bak, false)
                 }) {
                     return Some((bak, true));
@@ -591,7 +644,7 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
     #[cfg(unix)]
     for fb in ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"] {
         let p = Path::new(fb);
-        if fs::metadata(p).is_ok_and(|m| meta_is_exec(&m) && !skipped(p, &m)) {
+        if fs::metadata(p).is_ok_and(|m| meta_is_exec(&m) && !classify(p, &m).0) {
             return Some((p.to_path_buf(), false));
         }
     }

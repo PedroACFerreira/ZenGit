@@ -140,6 +140,20 @@ fn read_zgidx_magic_ver(path: &Path) -> Option<u32> {
         .map(|()| le_u32(&hdr, 8))
 }
 
+const MAX_FORWARD_COMPAT_VERSIONS: u32 = 16;
+
+pub(crate) fn is_newer_authentic_zgidx(path: &Path) -> bool {
+    let Some((mut f, idx_meta)) = crate::sys::open_private_ro_meta(path) else { return false };
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..8] != MAGIC {
+        return false;
+    }
+    let v = le_u32(&hdr, 8);
+    v > FORMAT_VERSION
+        && v <= FORMAT_VERSION.saturating_add(MAX_FORWARD_COMPAT_VERSIONS)
+        && check_zgmeta_status(path, &idx_meta) == (false, true)
+}
+
 #[inline]
 fn is_orphan_repo_meta(p: &Path) -> bool {
     read_repo_meta_sidecar(p).is_some_and(|gd| !is_removable_mount_path(&gd) && !gd.exists())
@@ -263,8 +277,9 @@ pub fn enforce_cache_budget(dir: &Path) -> (usize, u64) {
     let mut entries: Vec<(bool, SystemTime, u64, PathBuf)> = raw_files
         .into_iter()
         .map(|(mtime, len, p)| {
-            let alive =
-                read_zgidx_magic_ver(&p) == Some(FORMAT_VERSION) && !is_orphan_repo_meta(&p);
+            let alive = (read_zgidx_magic_ver(&p) == Some(FORMAT_VERSION)
+                || is_newer_authentic_zgidx(&p))
+                && !is_orphan_repo_meta(&p);
             (alive, mtime, len, p)
         })
         .collect();
@@ -326,7 +341,8 @@ pub(super) fn sweep_stale_cache_temps(dir: &Path) {
         };
         let (p, mtime) = (ent.path(), ent.metadata().ok().and_then(|m| m.modified().ok()));
         if is_idx {
-            let bad_ver = read_zgidx_magic_ver(&p).is_some_and(|v| v != FORMAT_VERSION);
+            let bad_ver = !is_newer_authentic_zgidx(&p)
+                && read_zgidx_magic_ver(&p).is_some_and(|v| v != FORMAT_VERSION);
             if (bad_ver || (mtime.is_some_and(|t| t < orphan_cut) && is_orphan_repo_meta(&p)))
                 && remove_unlocked_zgidx(&p)
             {
@@ -379,6 +395,7 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
     {
         let Some(cache_path) = repo.cache_path() else { return };
         if !is_autowarm_eligible(repo, &cache_path)
+            || is_newer_authentic_zgidx(&cache_path)
             || repo.open_warm_index().is_some_and(|m| m.ensure_core_verified())
         {
             return;
@@ -391,6 +408,12 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
             return;
         };
         if lock_file.try_lock().is_err() {
+            return;
+        }
+        if !is_autowarm_eligible(repo, &cache_path)
+            || is_newer_authentic_zgidx(&cache_path)
+            || repo.open_warm_index().is_some_and(|m| m.ensure_core_verified())
+        {
             return;
         }
         if let Ok(mut sf) = open_private_rw(&cache_path.with_extension("zgidx.autowarm"), true) {

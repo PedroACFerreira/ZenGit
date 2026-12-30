@@ -14,15 +14,16 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
         mpsc::sync_channel,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{
     auth::{cache_secret_for_file, keyed_fast_hash64},
     odb::{GitOdb, Oid20, ZERO_OID, compute_shallow_fingerprint, hex_oid, parse_hex_oid},
     sys::{
-        atomic_replace_file, create_private_dir_all, le_u32, le_u64, open_private_ro,
-        open_private_rw, open_private_temp, sync_if_background, write_all_at_file,
+        acquire_swarm_worker_budget, atomic_replace_file, create_private_dir_all, le_u32, le_u64,
+        open_private_ro, open_private_rw, open_private_temp, sync_if_background, try_lock_bounded,
+        write_all_at_file,
     },
 };
 
@@ -91,7 +92,7 @@ fn encode_zgidx_header(
 
 #[inline]
 fn pack_meta_word(w_off: usize, nw: usize, flags: u16) -> u64 {
-    (w_off as u64) | ((nw as u64) << 34) | ((flags as u64) << 53)
+    (w_off as u64) | ((nw as u64) << 32) | ((flags as u64) << 51)
 }
 
 #[inline]
@@ -116,17 +117,6 @@ fn collect_missing_unique(prev: Option<&MappedIndex>, walked: &[Oid20]) -> Vec<O
     let mut out = Vec::new();
     extend_missing_unique(&mut out, prev, walked.iter().copied());
     out
-}
-
-fn try_lock_bounded(file: &File, timeout: Duration) -> bool {
-    let dl = Instant::now() + timeout;
-    while file.try_lock().is_err() {
-        if Instant::now() >= dl {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    true
 }
 
 fn install_staged_index(tmp: &Path, cp: &Path, common: &Path) -> Option<MappedIndex> {
@@ -197,6 +187,11 @@ pub fn load_or_update_index(
     {
         return Some(m);
     }
+    if (!force_rebuild || env::var_os("ZGIT_AUTOWARM_CHILD").is_some())
+        && super::cache::is_newer_authentic_zgidx(&cp)
+    {
+        return None;
+    }
     drop(init_open);
 
     let parent_dir = cp.parent()?;
@@ -204,9 +199,23 @@ pub fn load_or_update_index(
     sweep_stale_cache_temps(parent_dir);
 
     let lock = open_private_rw(&cp.with_extension("zgidx.lock"), false).ok()?;
-    let wait = if force_rebuild { Duration::from_secs(5) } else { Duration::from_millis(200) };
+    let wait = if force_rebuild {
+        Duration::from_secs(5)
+    } else if cp.is_file() {
+        Duration::from_millis(750)
+    } else {
+        Duration::from_millis(200)
+    };
     if !try_lock_bounded(&lock, wait) {
         return MappedIndex::open(&cp).filter(check_valid);
+    }
+    if (!force_rebuild || env::var_os("ZGIT_AUTOWARM_CHILD").is_some())
+        && super::cache::is_newer_authentic_zgidx(&cp)
+    {
+        return None;
+    }
+    if !force_rebuild && let Some(m) = MappedIndex::open(&cp).filter(check_valid) {
+        return Some(m);
     }
     let mut existing = (!force_rebuild)
         .then(|| MappedIndex::open(&cp))
@@ -247,7 +256,7 @@ pub fn load_or_update_index(
         .or_else(|| {
             let hex = hex_oid(&hd);
             let w = git_walk_oids(git_bin, global_args, &repo.work_base, |cmd| {
-                cmd.args(["log", "--no-show-signature", "--no-notes", "--no-color"]);
+                cmd.args(["-c", "log.showSignature=false", "log", "--no-notes", "--no-color"]);
                 cmd.args(["--no-decorate", "--format=%H", &*hex, "--"]);
             })?;
             let m = collect_missing_unique(existing.as_ref(), &w);
@@ -419,12 +428,19 @@ pub fn ensure_oids_indexed(
 ) -> Option<MappedIndex> {
     let (s_probe, s_fl, s_ts) = (
         current.meta_probe.clone(),
-        (current.rename_warn_mask, current.meta_icase, current.exclude_merges, current.only_merges),
+        (
+            current.rename_warn_mask,
+            current.copy_detection,
+            current.meta_icase,
+            current.exclude_merges,
+            current.only_merges,
+        ),
         (current.min_commit_ts, current.max_commit_ts),
     );
     let restore = |m: &mut MappedIndex| {
         m.meta_probe.clone_from(&s_probe);
-        (m.rename_warn_mask, m.meta_icase, m.exclude_merges, m.only_merges) = s_fl;
+        (m.rename_warn_mask, m.copy_detection, m.meta_icase, m.exclude_merges, m.only_merges) =
+            s_fl;
         (m.min_commit_ts, m.max_commit_ts) = s_ts;
     };
     let inline_cap = if (current.repo_flags & REPO_FLAG_HAD_COMMIT_GRAPH) != 0 { 256 } else { 64 };
@@ -608,6 +624,7 @@ fn git_walk_oids(
     apply_git_context(&mut cmd, global_args, work_base);
     cmd.arg("--no-pager");
     setup(&mut cmd);
+    crate::guard::configure_child_pre_exec(&mut cmd, false, false);
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut reader = BufReader::with_capacity(65_536, child.stdout.take()?);
@@ -812,7 +829,7 @@ fn stream_commit_words(
     let mut consume_batch = |batch: Vec<BuiltCommit>| -> bool {
         for bc in batch {
             let (w_off, nw) = (writer.total_words, bc.words.len());
-            if (w_off as u64) >= (1u64 << 34)
+            if (w_off as u64) >= (1u64 << 32)
                 || (nw as u64) >= (1u64 << 19)
                 || writer.push_words(&bc.words, false).is_none()
             {
@@ -827,7 +844,8 @@ fn stream_commit_words(
         true
     };
 
-    let want_workers = scoped_worker_count(missing.len());
+    let (want_workers, swarm_lease) =
+        acquire_swarm_worker_budget(scoped_worker_count(missing.len()));
     let spawned = if want_workers <= 1 {
         0
     } else {
@@ -867,6 +885,7 @@ fn stream_commit_words(
             consume_batch,
         );
     }
+    drop(swarm_lease);
     if missing_obj.load(AtomicOrdering::Relaxed) {
         return Err(true);
     }
@@ -1001,7 +1020,7 @@ fn write_into_temp(
             let p = prev.unwrap();
             let (old_off, nw, fl) = p.meta_at(i);
             let new_off = prev_word_base.checked_add(old_off).ok_or(false)?;
-            if (new_off as u64) >= (1u64 << 34)
+            if (new_off as u64) >= (1u64 << 32)
                 || (nw as u64) >= (1u64 << 19)
                 || old_off.checked_add(nw).is_none_or(|e| e > p.bitset_words_len)
             {

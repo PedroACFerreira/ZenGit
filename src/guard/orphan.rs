@@ -21,6 +21,7 @@ static ORPHAN_GUARD_ONCE: Once = Once::new();
 const DEFAULT_ORPHAN_STALL_SECS: u64 = 30;
 
 #[cfg(unix)]
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParentWatch {
     Watched(libc::c_int),
@@ -383,7 +384,10 @@ pub(super) fn proc_cpu_and_io(_pid: u32) -> u64 {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn proc_pipe_full_progress(_pid: u32) -> (u64, u64) {
+fn proc_pipe_full_progress(pid: u32) -> (u64, u64) {
+    if pid == std::process::id() {
+        return (STDOUT_BYTES_WRITTEN.load(AtomicOrdering::Relaxed), 0);
+    }
     (0, 0)
 }
 
@@ -438,7 +442,12 @@ fn open_parent_watch() -> ParentWatch {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 pub(super) fn open_kqueue_proc_exit(pid: libc::pid_t) -> Result<libc::c_int, bool> {
     unsafe {
         let kq = libc::kqueue();
@@ -449,15 +458,11 @@ pub(super) fn open_kqueue_proc_exit(pid: libc::pid_t) -> Result<libc::c_int, boo
         if fl >= 0 {
             let _ = libc::fcntl(kq, libc::F_SETFD, fl | libc::FD_CLOEXEC);
         }
-        let flags = libc::EV_ADD | libc::EV_ONESHOT;
-        let kev = libc::kevent {
-            ident: pid as usize,
-            filter: libc::EVFILT_PROC,
-            flags,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
+        let mut kev: libc::kevent = std::mem::zeroed();
+        kev.ident = pid as libc::uintptr_t;
+        kev.filter = libc::EVFILT_PROC;
+        kev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        kev.fflags = libc::NOTE_EXIT;
         if libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
             let esrch = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
             libc::close(kq);
@@ -468,7 +473,12 @@ pub(super) fn open_kqueue_proc_exit(pid: libc::pid_t) -> Result<libc::c_int, boo
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 fn open_parent_watch() -> ParentWatch {
     unsafe {
         let ppid = libc::getppid();
@@ -487,7 +497,16 @@ fn open_parent_watch() -> ParentWatch {
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
 fn open_parent_watch() -> ParentWatch {
     let ppid = unsafe { libc::getppid() };
     if ppid <= 1 { ParentWatch::AlreadyDead } else { ParentWatch::PollPpid(ppid) }

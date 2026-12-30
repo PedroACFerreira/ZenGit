@@ -1083,6 +1083,7 @@ fn query_git_config_list(
 ) -> bool {
     let mut cmd = Command::new(git_bin);
     apply_git_context(&mut cmd, global_args, work_base);
+    crate::guard::configure_child_pre_exec(&mut cmd, false, false);
     let Some(out) = cmd
         .args(["config", "--includes", "-z", "--list"])
         .stdin(Stdio::null())

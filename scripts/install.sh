@@ -52,7 +52,11 @@ normalize_abs_path() {
   local tok joined=""; local -a raw_tokens=() parts=()
   IFS='/' read -r -a raw_tokens <<< "$1"
   for tok in "${raw_tokens[@]+"${raw_tokens[@]}"}"; do
-    case "$tok" in ""|".") ;; "..") [[ ${#parts[@]} -eq 0 ]] || unset 'parts[${#parts[@]}-1]' ;; *) parts+=("$tok") ;; esac
+    case "$tok" in
+      ""|".") ;;
+      "..") [[ ${#parts[@]} -eq 0 ]] || unset 'parts[${#parts[@]}-1]' ;;
+      *) if [[ ${#parts[@]} -eq 0 ]]; then parts=("$tok"); else parts=("${parts[@]}" "$tok"); fi ;;
+    esac
   done
   if [[ ${#parts[@]} -eq 0 ]]; then printf '/'; else for tok in "${parts[@]}"; do joined="${joined}/${tok}"; done; printf '%s' "$joined"; fi
 }
@@ -211,41 +215,79 @@ trap cleanup_installer_temps EXIT
 trap 'cleanup_installer_temps; exit 130' INT
 trap 'cleanup_installer_temps; exit 143' TERM
 
+http_download() {
+  local url="$1" dest="$2" max_s="${3:-180}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 15 --max-time "$max_s" "$url" -o "$dest" 2>/dev/null
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 15 -O "$dest" "$url" 2>/dev/null || wget -q -O "$dest" "$url" 2>/dev/null
+  elif command -v fetch >/dev/null 2>&1; then
+    fetch -q -T 15 -o "$dest" "$url" 2>/dev/null
+  elif [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; then
+    ftp -V -w 15 -o "$dest" "$url" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+can_http_download() {
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || command -v fetch >/dev/null 2>&1 || { [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; }
+}
+
+compute_sha256_hex() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{ print tolower($1); exit }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{ print tolower($1); exit }'
+  elif command -v sha256 >/dev/null 2>&1; then
+    sha256 -q "$f" 2>/dev/null | awk '{ print tolower($1); exit }'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$f" | awk '{ print tolower($NF); exit }'
+  else
+    die1 "SHA-256 tool required (sha256sum, shasum, sha256, or openssl)"
+  fi
+}
+
 ZGIT_SRC_BIN=""
 if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
   _REL_TARGETS=()
-  while IFS= read -r _t; do [[ -z "$_t" ]] || _REL_TARGETS+=("$_t"); done < <(detect_release_target "$HOST_OS" "$HOST_ARCH")
+  while IFS= read -r _t; do
+    if [[ -n "$_t" ]]; then
+      if [[ ${#_REL_TARGETS[@]} -eq 0 ]]; then _REL_TARGETS=("$_t"); else _REL_TARGETS=("${_REL_TARGETS[@]}" "$_t"); fi
+    fi
+  done < <(detect_release_target "$HOST_OS" "$HOST_ARCH")
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] bootstrap ZenGit ($REPO_SLUG) for ${_REL_TARGETS[0]:-source} via $SCRATCH_DIR -> $PREFIX"
+    _DRY_TGT="source"; [[ ${#_REL_TARGETS[@]} -eq 0 ]] || _DRY_TGT="${_REL_TARGETS[0]}"
+    echo "[dry-run] bootstrap ZenGit ($REPO_SLUG) for $_DRY_TGT via $SCRATCH_DIR -> $PREFIX"
     ZGIT_SRC_BIN="$SCRATCH_DIR/zgit${EXE_EXT}"
   else
     mkdir -p -m 0700 "$SCRATCH_DIR"
     BOOTSTRAP_CLEANUP_DIR="$(mktemp -d "$SCRATCH_DIR/zgit-bootstrap.XXXXXX")"
     _FETCHED=0
-    if [[ ${#_REL_TARGETS[@]} -gt 0 && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]] && command -v curl >/dev/null 2>&1; then
+    if [[ ${#_REL_TARGETS[@]} -gt 0 && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]] && can_http_download; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
-      if curl -fsSL --connect-timeout 15 --max-time 60 "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
+      if http_download "${_REL_URL}/SHA256SUMS" "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 60; then
         for _tgt in "${_REL_TARGETS[@]}"; do
-          _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); if (n ~ ("^zengit-.+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
+          _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n ~ ("^zengit-.+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
           [[ -n "$_ARCH_NAME" ]] || continue
-          if curl -fsSL --connect-timeout 15 --max-time 180 "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
-            if command -v sha256sum >/dev/null 2>&1; then _SHA_CMD=(sha256sum -c -); elif command -v shasum >/dev/null 2>&1; then _SHA_CMD=(shasum -a 256 -c -); else die1 "sha256sum or shasum required"; fi
-            _SHA_LINE="$(awk -v f="$_ARCH_NAME" '{ n=$2; sub(/\r$/,"",n); if (n == f) { sub(/\r$/,""); print; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS")"
-            [[ -n "$_SHA_LINE" ]] || die1 "SHA256SUMS missing entry for ${_ARCH_NAME}"
-            printf '%s\n' "$_SHA_LINE" | (cd "$BOOTSTRAP_CLEANUP_DIR" && "${_SHA_CMD[@]}" >/dev/null) || die1 "SHA-256 verification failed for ${_ARCH_NAME}"
+          if http_download "${_REL_URL}/${_ARCH_NAME}" "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 180; then
+            _EXP_SHA="$(awk -v f="$_ARCH_NAME" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n == f) { print tolower($1); exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS")"
+            [[ -n "$_EXP_SHA" ]] || die1 "SHA256SUMS missing entry for ${_ARCH_NAME}"
+            _ACT_SHA="$(compute_sha256_hex "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")"
+            [[ "$_ACT_SHA" == "$_EXP_SHA" ]] || die1 "SHA-256 verification failed for ${_ARCH_NAME}"
             _EXT_DIR="$BOOTSTRAP_CLEANUP_DIR/ext-${_tgt}"
             mkdir -p "$_EXT_DIR"
             if [[ "$_ARCH_NAME" == *.zip ]]; then
               _ENTRIES="$(unzip -Z -1 "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
               "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
               unzip -q "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -d "$_EXT_DIR"
-              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 -type l 2>/dev/null)" ]] || die1 "unsafe symlink in ${_ARCH_NAME}"
+              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
             else
               _ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
               "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
-              _LONG_ENTRIES="$(tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
-              "$SYS_GREP" -Eq '^[lhbcspD]' <<<"$_LONG_ENTRIES" && die1 "unsafe link or special entry in ${_ARCH_NAME}"
               tar -xzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -C "$_EXT_DIR"
+              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe link or special entry in ${_ARCH_NAME}"
             fi
             _HIT="$(find "$_EXT_DIR" -maxdepth 2 -type f \( -name zgit -o -name 'zgit.exe' \) | head -n 1 || true)"
             if [[ -n "$_HIT" ]]; then

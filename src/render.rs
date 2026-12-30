@@ -357,43 +357,46 @@ pub(crate) fn stream_render(
     plan: &LogPlan,
     candidates: &[Oid20],
     (sep, has_patch): (Option<u8>, bool),
-    desired_workers: usize,
-    omit_max_count: bool,
-    progressive_fifo: bool,
+    (desired_workers, [omit_max_count, progressive_fifo]): (usize, [bool; 2]),
+    extra_warn: Option<&[u8]>,
 ) -> Option<i32> {
     const STREAM_CHUNK_BYTES: usize = 64 * 1024;
     const LEAD_CHUNK_BYTES: usize = 4 * 1024;
 
     let per_worker_min = if has_patch { 48 } else { 96 };
-    let n_workers = candidates.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
-    if !progressive_fifo && n_workers <= 1 {
+    let raw_want = candidates.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
+    if !progressive_fifo && raw_want <= 1 {
         return None;
     }
-
+    let mut swarm_lease: Vec<std::fs::File> = Vec::new();
     let mut chunks: Vec<(&[Oid20], usize)> = Vec::new();
+    let mut rem_fifo_tail: &[Oid20] = &[];
     if progressive_fifo {
         let c0_end = 20.min(candidates.len());
         chunks.push((&candidates[..c0_end], LEAD_CHUNK_BYTES));
         if c0_end < candidates.len() {
             let c1_end = 128.min(candidates.len());
             chunks.push((&candidates[c0_end..c1_end], LEAD_CHUNK_BYTES));
-            let rem = &candidates[c1_end..];
-            if !rem.is_empty() {
-                let tail_w = rem.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
-                chunks.extend(
-                    rem.chunks(rem.len().div_ceil(tail_w)).map(|s| (s, STREAM_CHUNK_BYTES)),
-                );
-            }
+            rem_fifo_tail = &candidates[c1_end..];
+        }
+        if chunks.len() + usize::from(!rem_fifo_tail.is_empty()) <= 1 {
+            return None;
         }
     } else {
+        let (eff_workers, lease) = crate::sys::acquire_swarm_worker_budget(raw_want);
+        swarm_lease = lease;
+        let n_workers = candidates.len().div_ceil(per_worker_min).clamp(1, eff_workers);
+        if n_workers <= 1 {
+            return None;
+        }
         chunks.extend(
             candidates
                 .chunks(candidates.len().div_ceil(n_workers))
                 .map(|s| (s, STREAM_CHUNK_BYTES)),
         );
-    }
-    if chunks.len() <= 1 {
-        return None;
+        if chunks.len() <= 1 {
+            return None;
+        }
     }
 
     let argv = build_render_argv(plan, omit_max_count, 0);
@@ -417,20 +420,12 @@ pub(crate) fn stream_render(
 
         let stdout = std::io::stdout();
         let mut bw = BufWriter::with_capacity(65_536, PatientStdout(stdout.lock()));
-        let (mut wrote_prev, mut collected_stderr, mut done_oids) =
-            (false, Vec::with_capacity(chunks.len()), 0usize);
+        let (mut wrote_prev, mut collected_stderr, mut done_oids, mut idx) =
+            (false, Vec::with_capacity(chunks.len() + 8), 0usize, 0usize);
 
-        for idx in 0..chunks.len() {
+        while idx < chunks.len() {
             if slots[idx].is_none() {
-                if progressive_fifo && idx == 2 && !stdout_fifo_broken() {
-                    for j in 2..chunks.len() {
-                        let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[j]) else { break };
-                        slots[j] = Some(a);
-                    }
-                }
-                if slots[idx].is_none() {
-                    slots[idx] = spawn_worker(s, git_bin, argv_ref, chunks[idx]);
-                }
+                slots[idx] = spawn_worker(s, git_bin, argv_ref, chunks[idx]);
             }
 
             let Some(mut active) = slots[idx].take() else {
@@ -439,6 +434,9 @@ pub(crate) fn stream_render(
                     return None;
                 }
                 let rem = &candidates[done_oids..];
+                if let Some(wb) = extra_warn {
+                    collected_stderr.push(wb.to_vec());
+                }
                 return Some(finish_nothread(
                     (git_bin, argv_ref, rem),
                     &mut bw,
@@ -475,13 +473,111 @@ pub(crate) fn stream_render(
             wrote_prev |= worker_wrote;
             done_oids += chunks[idx].0.len();
             collected_stderr.push(err_b);
+            idx += 1;
+            if progressive_fifo && idx == 2 && !rem_fifo_tail.is_empty() {
+                let tail_want =
+                    rem_fifo_tail.len().div_ceil(per_worker_min).clamp(1, desired_workers.max(1));
+                let (eff_w, lease) = if stdout_fifo_broken() {
+                    (1, Vec::new())
+                } else {
+                    crate::sys::acquire_swarm_worker_budget(tail_want)
+                };
+                swarm_lease = lease;
+                let start_j = chunks.len();
+                chunks.extend(
+                    rem_fifo_tail
+                        .chunks(rem_fifo_tail.len().div_ceil(eff_w))
+                        .map(|sl| (sl, STREAM_CHUNK_BYTES)),
+                );
+                slots.resize_with(chunks.len(), || None);
+                if !stdout_fifo_broken() {
+                    for j in start_j..chunks.len() {
+                        let Some(a) = spawn_worker(s, git_bin, argv_ref, chunks[j]) else { break };
+                        slots[j] = Some(a);
+                    }
+                }
+                rem_fifo_tail = &[];
+            }
         }
+        drop(swarm_lease);
 
         if let Err(e) = bw.flush() {
             return Some(handle_stdout_write_error(e));
         }
+        if let Some(wb) = extra_warn {
+            collected_stderr.push(wb.to_vec());
+        }
         emit_deduped_worker_warnings(&collected_stderr);
         Some(0)
+    })
+}
+
+pub(crate) fn render_with_merged_warn(
+    git_bin: &Path,
+    argv: &[OsString],
+    cands: &[Oid20],
+    warn: &[u8],
+    fallback_raw: &[OsString],
+) -> i32 {
+    let Ok(mut child) = spawn_piped_git(git_bin, true, argv) else {
+        return guard::run_git_supervised(git_bin, fallback_raw, None);
+    };
+    let stdin_bytes = serialize_oids_hex_lines(cands);
+    std::thread::scope(|s| {
+        if let Some(mut sin) = child.stdin.take()
+            && std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let _ = sin.write_all(&stdin_bytes);
+                })
+                .is_err()
+        {
+            kill_reap(&mut child);
+            return guard::run_git_supervised(git_bin, fallback_raw, None);
+        }
+        let mut err_h = None;
+        if let Some(se) = child.stderr.take() {
+            let Ok(h) =
+                std::thread::Builder::new().spawn_scoped(s, move || drain_stderr_bounded(se))
+            else {
+                kill_reap(&mut child);
+                return guard::run_git_supervised(git_bin, fallback_raw, None);
+            };
+            err_h = Some(h);
+        }
+        let stdout = std::io::stdout();
+        let mut bw = BufWriter::with_capacity(65_536, PatientStdout(stdout.lock()));
+        if let Some(mut so) = child.stdout.take() {
+            let mut buf = [0u8; 32_768];
+            loop {
+                match so.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = bw.write_all(&buf[..n]) {
+                            kill_reap(&mut child);
+                            return handle_stdout_write_error(e);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        let _ = bw.flush();
+                        kill_reap(&mut child);
+                        return 128;
+                    }
+                }
+            }
+        }
+        let err_b = err_h.and_then(|j| j.join().ok()).unwrap_or_default();
+        let st_opt = child.wait().ok();
+        if !st_opt.is_some_and(|st| st.success()) {
+            let _ = bw.flush();
+            emit_stderr_warn(&err_b);
+            return st_opt.and_then(|st| st.code()).filter(|&c| c != 0).unwrap_or(128);
+        }
+        if let Err(e) = bw.flush() {
+            return handle_stdout_write_error(e);
+        }
+        emit_deduped_worker_warnings(&[err_b, warn.to_vec()]);
+        0
     })
 }
 
@@ -687,7 +783,7 @@ pub(crate) fn run_stage1_walk(git_bin: &Path, plan: &LogPlan) -> Option<Vec<Oid2
             let b = a.as_encoded_bytes();
             matches!(b, b"--oneline" | b"--pretty") || has_any_prefix(b, "--format= --pretty=")
         });
-        cmd.args(["log", "--no-show-signature"]);
+        cmd.args(["-c", "log.showSignature=false", "log"]);
         if !plan.has_grep && !plan.format_requests_notes {
             cmd.arg("--no-notes");
         } else if plan.format_requests_notes || !explicit_fmt {
@@ -751,7 +847,9 @@ pub(crate) fn parallel_verify_candidates(
     limit: Option<usize>,
     fail: &AtomicBool,
 ) -> Vec<Oid20> {
-    let max_w = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(2, 8);
+    let raw_max = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(2, 8);
+    let want_w = (cands.len() / 128).clamp(1, raw_max);
+    let (max_w, _swarm_lease) = crate::sys::acquire_swarm_worker_budget(want_w);
     let Some(target) = limit else {
         let mut exact = Vec::new();
         verify_slice(bin, plan, cands, max_w, fail, &mut exact);
@@ -782,14 +880,16 @@ pub(crate) fn verify_chunk_with_git(
             .collect();
     }
     let mut argv = Vec::with_capacity(
-        plan.global_args.len() + plan.verify_diff_args.len() + plan.pathspecs.len() + 14,
+        plan.global_args.len() + plan.verify_diff_args.len() + plan.pathspecs.len() + 16,
     );
     argv.extend(plan.global_args.iter().cloned());
-    argv.extend(["--no-pager", "log", "--no-show-signature"].map(OsString::from));
+    argv.extend(["--no-pager", "-c", "log.showSignature=false"].map(OsString::from));
     if !plan.is_log() {
-        argv.extend(["--no-use-mailmap", "--no-notes"].map(OsString::from));
+        argv.extend(["-c", "log.mailmap=false", "log", "--no-notes"].map(OsString::from));
     } else if !plan.has_grep {
-        argv.push(OsString::from("--no-notes"));
+        argv.extend(["log", "--no-notes"].map(OsString::from));
+    } else {
+        argv.push(OsString::from("log"));
     }
     argv.extend(["--no-color", "--no-decorate", "--format=%H"].map(OsString::from));
     argv.extend(plan.verify_diff_args.iter().cloned());

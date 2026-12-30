@@ -380,8 +380,7 @@ pub(super) fn try_accel_commit_show_or_log1(
     sp: &ReadonlySplit<'_>,
     is_log: bool,
 ) -> Option<i32> {
-    const DIFF_EN: &str =
-        "-p -u --patch --stat --numstat --raw --shortstat --name-only --name-status --summary";
+    const OTHER_DIFF_EN: &str = "-p -u --patch --stat --numstat --raw --shortstat --summary";
     const BENIGN: &str = "--no-color --color=never --color=auto --no-decorate --no-notes \
         --no-abbrev-commit --no-ext-diff --no-textconv";
     if sp.saw_nonbenign_dash_c
@@ -392,6 +391,14 @@ pub(super) fn try_accel_commit_show_or_log1(
     }
 
     let (mut suppress_diff, mut saw_one, mut had_dashdash) = (is_log, !is_log, false);
+    let (
+        mut saw_s_flag,
+        mut want_no,
+        mut want_ns,
+        mut other_diff,
+        mut cli_no_renames,
+        mut saw_root,
+    ) = (false, false, false, false, false, false);
     let (mut cli_show_sig, mut cli_mailmap, mut fmt_raw, mut rev_arg) = (None, None, None, None);
     let mut i = 0usize;
     while i < sp.rest.len() {
@@ -402,8 +409,16 @@ pub(super) fn try_accel_commit_show_or_log1(
             break;
         }
         match b {
-            b"-s" | b"--no-patch" => suppress_diff = true,
-            _ if !is_log && flag_in(b, DIFF_EN) => suppress_diff = false,
+            b"-s" | b"--no-patch" => {
+                (suppress_diff, saw_s_flag, other_diff) = (true, true, false);
+            }
+            b"--name-only" if !is_log => (suppress_diff, want_no) = (false, true),
+            b"--name-status" if !is_log => (suppress_diff, want_ns) = (false, true),
+            b"--no-renames" if !is_log => cli_no_renames = true,
+            b"--root" if !is_log => saw_root = true,
+            _ if !is_log && flag_in(b, OTHER_DIFF_EN) => {
+                (suppress_diff, other_diff) = (false, true);
+            }
             b"--no-show-signature" => cli_show_sig = Some(false),
             b"--no-mailmap" | b"--no-use-mailmap" => cli_mailmap = Some(false),
             b"--mailmap" | b"--use-mailmap" => cli_mailmap = Some(true),
@@ -423,7 +438,17 @@ pub(super) fn try_accel_commit_show_or_log1(
         }
         i += 1;
     }
-    if !suppress_diff || !saw_one {
+    if saw_s_flag && (want_no || want_ns) {
+        return None;
+    }
+    let want_names_diff = !suppress_diff && !is_log && !other_diff && (want_no != want_ns);
+    if (!suppress_diff && !want_names_diff)
+        || !saw_one
+        || (want_names_diff
+            && (explicit_paginate_on_tty(&sp.global_args)
+                || env::var_os("GIT_EXTERNAL_DIFF").is_some()
+                || env::var_os("GIT_PAGER_IN_USE").is_some()))
+    {
         return None;
     }
     let raw_spec = fmt_raw?;
@@ -483,7 +508,7 @@ pub(super) fn try_accel_commit_show_or_log1(
             && repo.worktree_root.as_ref().is_some_and(|wt| {
                 matches!(wt.join(".mailmap").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             }));
-    let rendered = odb::format_raw_commit_pretty(
+    let mut rendered = odb::format_raw_commit_pretty(
         &commit_oid,
         &raw_bytes,
         pattern,
@@ -491,6 +516,31 @@ pub(super) fn try_accel_commit_show_or_log1(
         allow_parents,
         allow_ident,
     )?;
+    if want_names_diff {
+        if repo.cfg.color_always() || repo.cfg.submodule_recurse {
+            return None;
+        }
+        let (meta, parent_tree) = odb.read_commit_full(&commit_oid)?;
+        if meta.p1.is_some() || meta.extra_parents {
+            return None;
+        }
+        if !(parent_tree.is_none() && repo.cfg.log_show_root_false && !saw_root) {
+            let diff_bytes = render_tree_diff_names(
+                &odb,
+                &repo,
+                parent_tree.as_ref(),
+                Some(&meta.tree),
+                None,
+                (want_ns, false, cli_no_renames),
+            )?;
+            if !diff_bytes.is_empty() {
+                if !pattern.is_empty() {
+                    rendered.push(b'\n');
+                }
+                rendered.extend_from_slice(&diff_bytes);
+            }
+        }
+    }
     finish_with_odb(odb, emit_accel_raw_or_fallback(&rendered))
 }
 
@@ -719,6 +769,169 @@ pub(super) fn try_accel_blob_show(
     finish_with_odb(odb, res)
 }
 
+fn render_tree_diff_names(
+    odb: &odb::GitOdb,
+    repo: &index::RepoContext,
+    t1: Option<&odb::Oid20>,
+    t2: Option<&odb::Oid20>,
+    exact_paths: Option<&[(Vec<u8>, bool)]>,
+    (name_status, nul_term, ignore_renames): (bool, bool, bool),
+) -> Option<Vec<u8>> {
+    if t1 == t2 {
+        return Some(Vec::new());
+    }
+    let mut changes = Vec::new();
+    (odb.diff_trees_with_paths_filtered(t1, t2, 8192, exact_paths, &mut changes)
+        == odb::TreeDiffOutcome::Ok)
+        .then_some(())?;
+    if let Some(eps) = exact_paths {
+        let is_gl = |ch: &odb::FileChange| match *ch {
+            odb::FileChange::Added { mode, .. } | odb::FileChange::Deleted { mode, .. } => {
+                odb::is_gitlink_mode(mode)
+            }
+            odb::FileChange::Modified { old_mode, new_mode, .. } => {
+                odb::is_gitlink_mode(old_mode) || odb::is_gitlink_mode(new_mode)
+            }
+        };
+        changes.retain(|pc| {
+            eps.iter().any(|(ep, is_dir)| {
+                (pc.path.starts_with(ep) && pc.path.get(ep.len()) == Some(&b'/'))
+                    || (pc.path == *ep && (!*is_dir || is_gl(&pc.change)))
+            })
+        });
+    }
+    if changes.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let (mut adds, mut dels) = (0usize, 0usize);
+    for pc in &changes {
+        if !nul_term
+            && pc.path.iter().any(|&c| !(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\')
+        {
+            return None;
+        }
+        match pc.change {
+            odb::FileChange::Added { mode, .. } if !odb::is_gitlink_mode(mode) => adds += 1,
+            odb::FileChange::Deleted { mode, .. } if !odb::is_gitlink_mode(mode) => dels += 1,
+            odb::FileChange::Modified { old_mode, new_mode, .. }
+                if !odb::is_gitlink_mode(old_mode)
+                    && !odb::is_gitlink_mode(new_mode)
+                    && (old_mode & 0o170000) == (new_mode & 0o170000) => {}
+            _ => return None,
+        }
+    }
+
+    let copy_limit_may_warn = repo.cfg.renames_copies && adds > 0 && {
+        let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(1000);
+        lim <= 0 || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
+    };
+    let rename_may_change = (adds > 0 && dels > 0)
+        || if !name_status { copy_limit_may_warn } else { repo.cfg.renames_copies && adds > 0 };
+    if !ignore_renames && rename_may_change {
+        return None;
+    }
+
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let term = if nul_term { b'\0' } else { b'\n' };
+    let mut out = Vec::with_capacity(changes.len() * 32);
+    for pc in &changes {
+        if name_status {
+            out.push(match pc.change {
+                odb::FileChange::Added { .. } => b'A',
+                odb::FileChange::Deleted { .. } => b'D',
+                odb::FileChange::Modified { .. } => b'M',
+            });
+            out.push(if nul_term { b'\0' } else { b'\t' });
+        }
+        out.extend_from_slice(&pc.path);
+        out.push(term);
+    }
+    Some(out)
+}
+
+pub(super) fn try_accel_diff_tree_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    if sp.saw_nonbenign_dash_c
+        || !global_args_safe_for_odb_fast(&sp.global_args)
+        || explicit_paginate_on_tty(&sp.global_args)
+        || env::var_os("GIT_EXTERNAL_DIFF").is_some()
+        || env::var_os("GIT_PAGER_IN_USE").is_some()
+    {
+        return None;
+    }
+    let (pre_dd, post_dd, dd_pos) = split_at_dashdash(sp.rest);
+    let (mut no_cid, mut saw_r, mut saw_root, mut no, mut ns, mut nul, mut rev) =
+        (false, false, false, false, false, false, None::<&OsString>);
+    for arg in pre_dd {
+        let b = arg.as_encoded_bytes();
+        if !b.starts_with(b"-") {
+            if b.is_empty()
+                || b.starts_with(b":")
+                || b.windows(2)
+                    .any(|w| w == b".." || w == b"^!" || w == b"^-" || w == b"@{" || w == b"^{")
+                || rev.replace(arg).is_some()
+            {
+                return None;
+            }
+            continue;
+        }
+        match b {
+            b"--no-commit-id" => no_cid = true,
+            b"--root" => saw_root = true,
+            b"--name-only" => no = true,
+            b"--name-status" => ns = true,
+            b"--no-renames" | b"--no-ext-diff" | b"--no-textconv" | b"--no-color" => {}
+            b"-r" => saw_r = true,
+            b"-z" => nul = true,
+            _ => return None,
+        }
+    }
+    let rev_os = rev.filter(|_| no_cid && saw_r && (no != ns))?;
+    let repo = sp.resolve_trusted_repo(git_bin)?;
+    if repo.cfg.passthrough_only
+        || repo.cfg.index_off
+        || repo.cfg.color_always()
+        || repo.cfg.submodule_recurse
+        || repo.has_ambiguous_head_ref()
+        || (dd_pos.is_none() && rev_may_name_a_file(&repo.work_base, rev_os))
+    {
+        return None;
+    }
+    let exact_paths = if post_dd.is_empty() {
+        None
+    } else {
+        if repo.cfg.effective_precompose_unicode()
+            && post_dd.iter().any(|p| !p.as_encoded_bytes().is_ascii())
+        {
+            return None;
+        }
+        Some(
+            index::PathSet::compile_raw(&sp.global_args, post_dd, &repo)?
+                .exact_repo_paths()?
+                .to_vec(),
+        )
+    };
+    let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
+    let oid =
+        repo.resolve_rev_to_oid(&odb, std::str::from_utf8(rev_os.as_encoded_bytes()).ok()?)?;
+    let (meta, parent_tree) = odb.read_commit_full(&oid)?;
+    if meta.p1.is_some() || meta.extra_parents {
+        return None;
+    }
+    if parent_tree.is_none() && !saw_root {
+        return finish_with_odb(odb, emit_accel_raw_or_fallback(b""));
+    }
+    let out = render_tree_diff_names(
+        &odb,
+        &repo,
+        parent_tree.as_ref(),
+        Some(&meta.tree),
+        exact_paths.as_deref(),
+        (ns, nul, true),
+    )?;
+    finish_with_odb(odb, emit_accel_raw_or_fallback(&out))
+}
+
 /// Pure-Rust in-process `git diff [--no-renames] (--name-only | --name-status) [-z] <A> <B>|<A>..<B>|<A>...<B> [-- <paths...>]`.
 pub(super) fn try_accel_diff_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     if sp.saw_nonbenign_dash_c
@@ -806,75 +1019,13 @@ pub(super) fn try_accel_diff_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
     };
 
     let (t1, t2) = (odb.peel_to_tree_oid(&oid_a)?, odb.peel_to_tree_oid(&oid_b)?);
-    if t1 == t2 {
-        return emit_accel_raw_or_fallback(b"");
-    }
-    let mut changes = Vec::new();
-    (odb.diff_trees_with_paths_checked(Some(&t1), Some(&t2), 8192, &mut changes)
-        == odb::TreeDiffOutcome::Ok)
-        .then_some(())?;
-    if let Some(ref eps) = exact_paths {
-        let is_gl = |ch: &odb::FileChange| match *ch {
-            odb::FileChange::Added { mode, .. } | odb::FileChange::Deleted { mode, .. } => {
-                odb::is_gitlink_mode(mode)
-            }
-            odb::FileChange::Modified { old_mode, new_mode, .. } => {
-                odb::is_gitlink_mode(old_mode) || odb::is_gitlink_mode(new_mode)
-            }
-        };
-        changes.retain(|pc| {
-            eps.iter().any(|(ep, is_dir)| {
-                (pc.path.starts_with(ep) && pc.path.get(ep.len()) == Some(&b'/'))
-                    || (pc.path == *ep && (!*is_dir || is_gl(&pc.change)))
-            })
-        });
-    }
-    if changes.is_empty() {
-        return emit_accel_raw_or_fallback(b"");
-    }
-
-    let (mut adds, mut dels) = (0usize, 0usize);
-    for pc in &changes {
-        if !nul_term
-            && pc.path.iter().any(|&c| !(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\')
-        {
-            return None;
-        }
-        match pc.change {
-            odb::FileChange::Added { mode, .. } if !odb::is_gitlink_mode(mode) => adds += 1,
-            odb::FileChange::Deleted { mode, .. } if !odb::is_gitlink_mode(mode) => dels += 1,
-            odb::FileChange::Modified { old_mode, new_mode, .. }
-                if !odb::is_gitlink_mode(old_mode)
-                    && !odb::is_gitlink_mode(new_mode)
-                    && (old_mode & 0o170000) == (new_mode & 0o170000) => {}
-            _ => return None,
-        }
-    }
-
-    let copy_limit_may_warn = repo.cfg.renames_copies && adds > 0 && {
-        let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(1000);
-        lim <= 0 || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
-    };
-    let rename_may_change = (adds > 0 && dels > 0)
-        || if name_only { copy_limit_may_warn } else { repo.cfg.renames_copies && adds > 0 };
-    if !cli_no_renames && rename_may_change {
-        return None;
-    }
-
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
-    let term = if nul_term { b'\0' } else { b'\n' };
-    let mut out = Vec::with_capacity(changes.len() * 32);
-    for pc in &changes {
-        if name_status {
-            out.push(match pc.change {
-                odb::FileChange::Added { .. } => b'A',
-                odb::FileChange::Deleted { .. } => b'D',
-                odb::FileChange::Modified { .. } => b'M',
-            });
-            out.push(if nul_term { b'\0' } else { b'\t' });
-        }
-        out.extend_from_slice(&pc.path);
-        out.push(term);
-    }
+    let out = render_tree_diff_names(
+        &odb,
+        &repo,
+        Some(&t1),
+        Some(&t2),
+        exact_paths.as_deref(),
+        (name_status, nul_term, cli_no_renames),
+    )?;
     finish_with_odb(odb, emit_accel_raw_or_fallback(&out))
 }

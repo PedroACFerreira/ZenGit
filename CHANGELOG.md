@@ -2,6 +2,21 @@
 
 All notable changes to ZenGit (`zgit`) are documented in this file.
 
+## v0.1.5 (2026-12-30)
+
+9-domain `ZGITIDX1 v40` Bloom architecture (`0` saturated commits on `biome`), `1,008×` faster rename-heavy 0-hit probes, 256-agent swarm worker budgeting (`88×` less CPU), zero-spawn `diff-tree` / `show` plumbing, and older-Debian / BSD / ancient-Git portability.
+
+### Engine, Memory, & Speed (`ZGITIDX1 v40`)
+
+- **9-domain Bloom architecture & zero content saturation (`ZGITIDX1 v40`):** Splits exact net-changed 4-grams (`DOM_DIFF_LINE_G4`) and copy-candidate source blobs (`DOM_COPY_G4`) from diff junction grams (`DOM_JUNCTION_G4`), indexes printable ASCII runs inside binary blobs (`COMMIT_FLAG_BIN_ASCII`), expands exact thread-local gram deduplication (`131,072` slots), and orders query probes by English 4-gram rarity — eliminating `100%` of saturated commits on `biomejs/biome` (`4.79 s -> 1.46 s`, **`19.6×` faster** than stock `git` on `-G 'BiomeDiagnostic.*severity'`).
+- **Needle-invariant `rename-warns` memoization (`1,008×` faster on `biome`):** Pre-filters `RENAME_HEAVY` / `COPY_HEAVY` commits (`<= 4,096` OIDs) and caches locale-aware, `zgit.key`-authenticated `diff.renameLimit` stderr warnings across 16 singleflight lock stripes, dropping 0-hit `-S` on `biomejs/biome` from `15.39 s` (`0.46 s` in `v0.1.4`) to **`15.0 ms` (`1,008×` faster, `6.8×` less RAM)**.
+- **Zero-spawn `diff-tree` & `show` plumbing:** Answers `git diff-tree --no-commit-id -r [--root] (--name-only|--name-status) [-z] <commit> [-- <paths...>]` (with $O(\text{depth})$ subtree pathspec pruning) and `git show [--no-renames] [--root] (--name-only|--name-status) --format=<fmt> <commit>` directly from memory-mapped trees (`1.0 ms`, `5.9 MiB` RSS vs `10.2 MiB` stock `git`).
+
+### Massive-Swarm Concurrency & Cross-OS Portability
+
+- **Self-regulating swarm worker budget & rolling-upgrade guard:** Leases cross-process `flock` / `LockFileEx` worker tokens (`singleflight/wtoken_<NN>.lock`) so 256+ concurrent agents never oversubscribe host cores (`0.98 s` wall / `19.6 s` total CPU vs `76.28 s` wall / `1,721 s` CPU on stock `git`, `0/256` mismatches), skips full-file `.zgidx` verification on lock convoys, and preserves authenticated newer-version `.zgidx` files during rolling multi-agent upgrades.
+- **Universal OS, BSD, & older-Debian/Git compatibility:** Extends zero-CPU `kqueue` (`EVFILT_PROC | NOTE_EXIT`) supervision across macOS, FreeBSD, OpenBSD, and DragonFlyBSD (plus NetBSD/Solaris/illumos portability), replaces Git 2.10+ `--no-show-signature` / `--no-use-mailmap` CLI flags with Git 1.8+-compatible `-c log.showSignature=false` / `-c log.mailmap=false`, hardens `stock-git-bins` against transient `EMFILE` errors and `<= 128 MiB` unstripped shims, and adds Bash 3.2 `set -u` + BusyBox `wget`/`tar` + `fetch`/`ftp` support in `scripts/install.sh`.
+
 ## v0.1.4 (2026-12-29)
 
 Prebuilt Homebrew packaging, modular architecture split, `-32.5%` codebase compaction, and public OSS benchmark refresh.
