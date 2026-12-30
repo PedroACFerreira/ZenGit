@@ -434,21 +434,9 @@ impl RepoContext {
     pub fn has_custom_diff_drivers_or_external(&self) -> bool {
         self.cfg.passthrough_only
             || self.cfg.has_textconv_driver
-            || self.cfg.has_astextplain_textconv
+            || self.has_live_astextplain_attr()
             || self.extra_cfg.has_diff_external
             || env::var_os("GIT_EXTERNAL_DIFF").is_some()
-    }
-
-    #[inline]
-    pub fn has_non_trivial_worktree_transforms(&self) -> bool {
-        self.cfg.passthrough_only
-            || self.cfg.is_bare
-            || self.cfg.has_custom_worktree
-            || self.cfg.has_textconv_driver
-            || self.cfg.has_astextplain_textconv
-            || self.extra_cfg.has_filter_driver
-            || env::var_os("GIT_ATTR_SOURCE").is_some()
-            || self.has_warn_worktree_gitattributes()
     }
 
     #[inline]

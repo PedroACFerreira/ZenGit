@@ -1300,6 +1300,8 @@ fn v017_telemetry_fastpaths_and_round2_parity() {
     r.rebuild();
 
     // 1. Clean `git diff --cached` & identical-tree `git diff HEAD HEAD` + conflicting output flags (`rc=128`).
+    r.git_ok(&["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+    r.git_ok(&["config", "diff.astextplain.textconv", "astextplain"]);
     for accel_diff in [
         &["diff", "--cached"][..],
         &["diff", "--cached", "--stat"],
@@ -1309,6 +1311,8 @@ fn v017_telemetry_fastpaths_and_round2_parity() {
         r.assert_route(accel_diff, "accelerated-log");
         r.par(accel_diff);
     }
+    r.git_ok(&["config", "--unset", "filter.lfs.clean"]);
+    r.git_ok(&["config", "--unset", "diff.astextplain.textconv"]);
     for bad_diff in [
         &["diff", "--cached", "--name-only", "--name-status"][..],
         &["diff", "--name-only", "--name-status", "HEAD", "HEAD"],
@@ -1398,9 +1402,13 @@ fn v017_telemetry_fastpaths_and_round2_parity() {
     let empty_abbrev = r.zgit_stdout(&["-c", "core.abbrev=", "rev-parse", "--short", "HEAD"]);
     assert_eq!(empty_abbrev.trim().len(), 40, "empty core.abbrev= must yield full 40-hex OID");
 
-    // 4. `show :path`, `show ':!bang'` ambiguity fallback, and relative `GIT_INDEX_FILE` with `-C`.
+    // 4. `show :path` (including with LFS/astextplain configured), `show ':!bang'`, and relative `GIT_INDEX_FILE`.
+    r.git_ok(&["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+    r.git_ok(&["config", "diff.astextplain.textconv", "astextplain"]);
     r.assert_route(&["show", ":src/m_0.rs"], "accelerated-log");
     r.par(&["show", ":src/m_0.rs"]);
+    r.git_ok(&["config", "--unset", "filter.lfs.clean"]);
+    r.git_ok(&["config", "--unset", "diff.astextplain.textconv"]);
     r.assert_env_parity(&["-C", "src", "show", ":src/m_0.rs"], &[("GIT_INDEX_FILE", ".git/index")]);
 
     // Prove relative `GIT_INDEX_FILE` resolves against pre-`-C` `orig_cwd`, not post-`-C` `src/`.

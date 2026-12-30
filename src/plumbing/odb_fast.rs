@@ -996,7 +996,9 @@ pub(super) fn try_accel_blob_show(
 
     let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
     let target_oid = if let Some(idx_p) = index_path {
-        if repo.has_non_trivial_worktree_transforms()
+        if repo.cfg.passthrough_only
+            || repo.cfg.is_bare
+            || repo.cfg.has_custom_worktree
             || (repo.cfg.effective_precompose_unicode() && !idx_p.is_ascii())
         {
             return None;
