@@ -5,14 +5,14 @@ use std::{
     cell::Cell,
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap},
-    fs::{self, File},
+    fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use crate::{
     auth::fnv1a_32,
-    sys::{be_u32, read_bounded_regular_file},
+    sys::{be_u32, open_nonblocking_ro, read_bounded_regular_file},
 };
 use memmap2::Mmap;
 
@@ -132,7 +132,7 @@ pub(super) fn open_validated_pack_mmap(
     idx: Option<&[u8]>,
     verify_pack_sha1: bool,
 ) -> Option<Mmap> {
-    let mm = unsafe { Mmap::map(&File::open(pack_path).ok()?) }.ok()?;
+    let mm = unsafe { Mmap::map(&open_nonblocking_ro(pack_path).ok()?) }.ok()?;
     if mm.len() < 32 || &mm[0..4] != b"PACK" || be_u32(&mm, 4) != 2 {
         return None;
     }
@@ -140,7 +140,7 @@ pub(super) fn open_validated_pack_mmap(
     let idx_matches = if let Some(idx) = idx {
         idx.len() >= 40 && &idx[idx.len() - 40..idx.len() - 20] == pack_trailer
     } else {
-        match File::open(pack_path.with_extension("idx")) {
+        match open_nonblocking_ro(&pack_path.with_extension("idx")) {
             Ok(mut idx_f) => {
                 let mut idx_tail = [0u8; 20];
                 idx_f.seek(SeekFrom::End(-40)).is_ok()
@@ -230,7 +230,7 @@ pub fn compute_shallow_fingerprint(common_git_dir: &Path) -> Option<u32> {
     if !m.file_type().is_file() || m.len() > 64 * 1024 * 1024 {
         return None;
     }
-    Some(fnv1a_32(&fs::read(&p).ok()?) | 1)
+    Some(fnv1a_32(&read_bounded_regular_file(&p, 64 * 1024 * 1024).ok()?) | 1)
 }
 
 pub(super) fn load_shallow_oids(common_git_dir: &Path) -> Option<Vec<Oid20>> {
@@ -248,6 +248,11 @@ pub(super) fn load_shallow_oids(common_git_dir: &Path) -> Option<Vec<Oid20>> {
     Some(out)
 }
 
+/// Reads a `commit-graph-chain` without ever blocking on a FIFO or accepting an absurd size.
+fn read_graph_chain(path: &Path) -> Option<String> {
+    String::from_utf8(read_bounded_regular_file(path, 1024 * 1024).ok()?).ok()
+}
+
 pub fn inspect_commit_graph_file(path: &Path) -> Option<bool> {
     let cg = CommitGraph::open_single(path, true)?;
     let layer = cg.layers.first()?;
@@ -257,15 +262,14 @@ pub fn inspect_commit_graph_file(path: &Path) -> Option<bool> {
 
 pub fn inspect_commit_graph_chain(common_git_dir: &Path) -> Option<(bool, usize)> {
     let obj_dir = common_git_dir.join("objects");
-    let chain_txt =
-        fs::read_to_string(obj_dir.join("info/commit-graphs/commit-graph-chain")).ok()?;
+    let chain_txt = read_graph_chain(&obj_dir.join("info/commit-graphs/commit-graph-chain"))?;
     let mut base_hashes: Vec<Oid20> = Vec::new();
     let mut all_bloom = true;
     for (layer_idx, hash) in chain_txt.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate()
     {
         let layer_oid = parse_hex_oid(hash.as_bytes())?;
         let path = obj_dir.join(format!("info/commit-graphs/graph-{hash}.graph"));
-        let mmap = unsafe { Mmap::map(&File::open(&path).ok()?) }.ok()?;
+        let mmap = unsafe { Mmap::map(&open_nonblocking_ro(&path).ok()?) }.ok()?;
         let (_, _, _, _, _, bloom) = validate_cgph_layer(&mmap, layer_idx, &base_hashes, true)?;
         all_bloom &= bloom;
         base_hashes.push(layer_oid);
@@ -274,7 +278,7 @@ pub fn inspect_commit_graph_chain(common_git_dir: &Path) -> Option<(bool, usize)
 }
 
 fn cgph_header_has_bdat(graph_path: &Path) -> bool {
-    let Ok(mut f) = File::open(graph_path) else { return false };
+    let Ok(mut f) = open_nonblocking_ro(graph_path) else { return false };
     let mut hdr = [0u8; 256];
     let Ok(n) = f.read(&mut hdr) else { return false };
     if n < 20 || &hdr[0..4] != b"CGPH" || hdr[4] != 1 {
@@ -294,7 +298,7 @@ pub fn has_commit_graph_changed_paths(common_git_dir: &Path) -> bool {
     if single.is_file() {
         return cgph_header_has_bdat(&single);
     }
-    let Ok(chain) = fs::read_to_string(info.join("commit-graphs/commit-graph-chain")) else {
+    let Some(chain) = read_graph_chain(&info.join("commit-graphs/commit-graph-chain")) else {
         return false;
     };
     let mut count = 0usize;
@@ -417,7 +421,7 @@ pub fn inspect_pack_store(common_git_dir: &Path) -> (usize, Option<(bool, bool)>
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("idx"))
         {
             let pp = p.with_extension("pack");
-            if let (Ok(ifd), Ok(pfd)) = (File::open(&p), File::open(&pp))
+            if let (Ok(ifd), Ok(pfd)) = (open_nonblocking_ro(&p), open_nonblocking_ro(&pp))
                 && let (Ok(im), Ok(pm)) = (unsafe { Mmap::map(&ifd) }, unsafe { Mmap::map(&pfd) })
                 && validate_pack_idx(&im).is_some()
                 && pm.len() >= 32
@@ -431,7 +435,7 @@ pub fn inspect_pack_store(common_git_dir: &Path) -> (usize, Option<(bool, bool)>
     let midx_p = pack_dir.join("multi-pack-index");
     let has_midx_d = pack_dir.join("multi-pack-index.d").is_dir();
     let midx_ok = midx_p.is_file().then(|| {
-        match File::open(&midx_p).and_then(|f| unsafe { Mmap::map(&f) }) {
+        match open_nonblocking_ro(&midx_p).and_then(|f| unsafe { Mmap::map(&f) }) {
             Ok(m) if validate_midx_bytes(&m, true, has_midx_d).is_some() => (true, m[7] == 0),
             _ => (false, false),
         }
@@ -445,7 +449,7 @@ fn probe_header_and_tail(
     allow_v2: bool,
     allow_base: bool,
 ) -> Option<u32> {
-    let mut f = File::open(path).ok()?;
+    let mut f = open_nonblocking_ro(path).ok()?;
     let mut hdr = [0u8; 8];
     f.read_exact(&mut hdr).ok()?;
     let ver_ok = hdr[4] == 1 || (allow_v2 && hdr[4] == 2);
@@ -505,7 +509,7 @@ fn compute_odb_meta_fingerprint_inner(
                 ^ 0x9e37_79b9;
             saw_any = true;
         } else if chain_p.is_file() {
-            let txt = fs::read_to_string(&chain_p).ok()?;
+            let txt = read_graph_chain(&chain_p)?;
             let mut n = 0usize;
             for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if line.len() != 40 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -559,7 +563,7 @@ fn compute_odb_meta_fingerprint_inner(
 
 impl CommitGraph {
     pub(super) fn open_single(path: &Path, verify_sha1: bool) -> Option<Self> {
-        let mmap = unsafe { Mmap::map(&File::open(path).ok()?).ok()? };
+        let mmap = unsafe { Mmap::map(&open_nonblocking_ro(path).ok()?).ok()? };
         let (oidf_off, oidl_off, cdat_off, edge_range, num_commits, _) =
             validate_cgph_layer(&mmap, 0, &[], verify_sha1)?;
         Some(Self {
@@ -576,15 +580,14 @@ impl CommitGraph {
     }
 
     pub(super) fn open_chain(obj_dir: &Path, verify_sha1: bool) -> Option<Self> {
-        let chain_txt =
-            fs::read_to_string(obj_dir.join("info/commit-graphs/commit-graph-chain")).ok()?;
+        let chain_txt = read_graph_chain(&obj_dir.join("info/commit-graphs/commit-graph-chain"))?;
         let (mut layers, mut base_hashes, mut base_count) = (Vec::new(), Vec::new(), 0usize);
         for (layer_idx, hash) in
             chain_txt.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate()
         {
             let layer_oid = parse_hex_oid(hash.as_bytes())?;
             let path = obj_dir.join(format!("info/commit-graphs/graph-{hash}.graph"));
-            let mmap = unsafe { Mmap::map(&File::open(&path).ok()?) }.ok()?;
+            let mmap = unsafe { Mmap::map(&open_nonblocking_ro(&path).ok()?) }.ok()?;
             let (oidf_off, oidl_off, cdat_off, edge_range, num_commits, _) =
                 validate_cgph_layer(&mmap, layer_idx, &base_hashes, verify_sha1)?;
             let next_base = base_count.checked_add(num_commits)?;
@@ -1242,9 +1245,10 @@ impl MultiPackIdx {
         covered: &mut Vec<bool>,
         verify_sha1: bool,
     ) -> Result<Option<Self>, ()> {
-        let mmap =
-            unsafe { Mmap::map(&File::open(pack_dir.join("multi-pack-index")).map_err(|_| ())?) }
-                .map_err(|_| ())?;
+        let mmap = unsafe {
+            Mmap::map(&open_nonblocking_ro(&pack_dir.join("multi-pack-index")).map_err(|_| ())?)
+        }
+        .map_err(|_| ())?;
         if mmap.len() >= 64
             && &mmap[0..4] == b"MIDX"
             && (mmap[4] == 1 || mmap[4] == 2)
@@ -1328,7 +1332,7 @@ pub(super) fn sha1_compress_hw(h: &mut [u32; 5], blocks: &[[u8; 64]]) -> bool {
         unsafe { sha1_compress_shani(h, blocks) };
         return true;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         // SAFETY: the `sha2` target feature was just detected.
         unsafe { sha1_compress_armv8(h, blocks) };
@@ -1386,7 +1390,7 @@ fn sha1_compress_shani(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
     .map(|v| v as u32);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "sha2")]
 fn sha1_compress_armv8(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
     use std::arch::aarch64::*;

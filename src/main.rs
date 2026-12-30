@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    cli::{CommandRoute, classify_invocation},
+    cli::{CacheAction, CommandRoute, LogPlan, MetaCmd, classify_invocation},
     guard::{
         direct_exec_git, run_empty_tree_diff_singleflight, run_git_supervised,
         set_unconfirmed_launcher_seen,
@@ -59,26 +59,7 @@ fn main() {
             Some(env::split_paths(&os_rest).collect())
         })
         .unwrap_or_default();
-    let pre_resolved = if seen_bins.is_empty() {
-        resolve_real_git_binary(&seen_bins).filter(|(p, _)| is_confirmed_stock_git(p))
-    } else {
-        None
-    };
-    let fast_stock_git = pre_resolved.is_some();
-    if !fast_stock_git {
-        collect_ancestor_wrapper_bins(&mut seen_bins);
-    }
     let bypass = env::var_os("ZGIT_BYPASS").is_some();
-    if !seen_bins.is_empty() || env::var_os("ZGIT_SEEN_BINS").is_some() {
-        unsafe {
-            env::remove_var("ZGIT_SEEN_BINS");
-        }
-    }
-
-    if seen_bins.len() >= 8 {
-        let _ = writeln!(std::io::stderr(), "zgit: wrapper recursion limit exceeded");
-        std::process::exit(127);
-    }
     // Background children re-exec `current_exe()`, which is named `git` for copied/hardlinked shims.
     let invoked_as_zgit = env::var_os("ZGIT_REPORT_ROUTE_FILE").is_none()
         && (["ZGIT_AUTOWARM_CHILD", "ZGIT_AUTOUPDATE_CHILD"]
@@ -89,6 +70,33 @@ fn main() {
                 b == b"zgit" || b.eq_ignore_ascii_case(b"zgit.exe")
             }));
     let route = classify_invocation(args, invoked_as_zgit);
+    if seen_bins.is_empty()
+        && !bypass
+        && let CommandRoute::ZgitMeta(meta) = &route
+        && meta_never_runs_git(meta)
+    {
+        std::process::exit(tools::run_meta(meta.clone(), Path::new("git")));
+    }
+
+    let pre_resolved = if seen_bins.is_empty() {
+        resolve_real_git_binary(&seen_bins).filter(|(p, _)| is_confirmed_stock_git(p))
+    } else {
+        None
+    };
+    let fast_stock_git = pre_resolved.is_some();
+    if !fast_stock_git {
+        collect_ancestor_wrapper_bins(&mut seen_bins);
+    }
+    if !seen_bins.is_empty() || env::var_os("ZGIT_SEEN_BINS").is_some() {
+        unsafe {
+            env::remove_var("ZGIT_SEEN_BINS");
+        }
+    }
+
+    if seen_bins.len() >= 8 {
+        let _ = writeln!(std::io::stderr(), "zgit: wrapper recursion limit exceeded");
+        std::process::exit(127);
+    }
 
     let (mut git_bin, mut from_path_search) = match pre_resolved
         .or_else(|| resolve_real_git_binary(&seen_bins))
@@ -172,9 +180,7 @@ fn main() {
             } else {
                 report_executed_route("guarded-passthrough");
                 let c = run_git_supervised(&git_bin, args, None);
-                let is_log =
-                    args.iter().any(|a| matches!(a.as_encoded_bytes(), b"log" | b"shortlog"));
-                let (cnt, rk) = if is_log {
+                let (cnt, rk) = if stats::is_log_subcommand(args) {
                     (stats::CNT_GUARDED_FALLBACK, stats::ROUTE_GUARDED_FALLBACK)
                 } else {
                     (stats::CNT_GUARDED_RO, stats::ROUTE_GUARDED_RO)
@@ -184,7 +190,10 @@ fn main() {
             }
         }
         CommandRoute::AcceleratedLog(plan) => {
-            let c = execute_accelerated_log(&git_bin, args, *plan);
+            let c = is_short_single_path_log(&plan)
+                .then(|| try_accelerated_readonly_subcmd(&git_bin, args))
+                .flatten()
+                .unwrap_or_else(|| execute_accelerated_log(&git_bin, args, *plan));
             let (cnt, rk) =
                 recorded_route_pair(stats::CNT_GUARDED_FALLBACK, stats::ROUTE_GUARDED_FALLBACK);
             stats::record_completed(args, cnt, rk, t0.elapsed().as_micros() as u64, c);
@@ -192,6 +201,26 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// Meta commands that answer from `zgit`'s own files, so locating stock `git` would be wasted work.
+fn meta_never_runs_git(meta: &MetaCmd) -> bool {
+    matches!(
+        meta,
+        MetaCmd::Help
+            | MetaCmd::Invalid(_)
+            | MetaCmd::Stats(_)
+            | MetaCmd::Cache(CacheAction::Status { .. } | CacheAction::Gc)
+    )
+}
+
+/// `log -n <1..=8> -- <path>`: worth a bounded in-process tree walk before the index planner.
+fn is_short_single_path_log(plan: &LogPlan) -> bool {
+    plan.is_log()
+        && !plan.has_pickaxe
+        && !plan.has_grep
+        && plan.pathspecs.len() == 1
+        && plan.max_count.is_some_and(|n| (1..=8).contains(&n))
 }
 
 #[inline]

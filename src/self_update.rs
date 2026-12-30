@@ -17,8 +17,9 @@ use std::{
 
 use crate::{
     sys::{
-        atomic_write_private, cache_root_dir, create_private_dir_all, env_path, is_safe_cache_path,
-        modified_within, read_bounded_regular_file, sha256_file_hex, user_home_dir,
+        LockTry, atomic_write_private, cache_root_dir, create_private_dir_all, env_path,
+        is_safe_cache_path, modified_within, open_private_rw, read_bounded_regular_file,
+        sha256_file_hex, strip_win_verbatim, try_lock_exclusive_status, user_home_dir,
     },
     tools::VERSION,
 };
@@ -96,7 +97,7 @@ pub(crate) fn is_package_managed_binary(exe: &Path) -> bool {
     const PREFIXES: &str = "/nix/store/ /opt/homebrew/ /usr/bin/ /bin/ /sbin/ /usr/sbin/";
     const PARTS: &str = "/cellar/ /.cargo/bin/ /cargo/bin/ /scoop/apps/ /scoop/shims/ /chocolatey/ \
         /microsoft/winget/";
-    let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let canon = strip_win_verbatim(fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf()));
     let s = lower_slash_path(&canon);
     if PREFIXES.split_ascii_whitespace().any(|p| s.starts_with(p))
         || PARTS.split_ascii_whitespace().any(|p| s.contains(p))
@@ -153,7 +154,7 @@ pub(crate) fn run_autoupdate_cli(args: &[OsString]) -> Result<String, (i32, Stri
         "off" => false,
         "status" => {
             let exe = env::current_exe().unwrap_or_default();
-            let exe = fs::canonicalize(&exe).unwrap_or(exe);
+            let exe = strip_win_verbatim(fs::canonicalize(&exe).unwrap_or(exe));
             let state = doctor_autoupdate_summary(&exe);
             return Ok(format!("zgit auto-update: {state}\n  config file: {shown}"));
         }
@@ -181,29 +182,27 @@ fn touch_stamp(root: &Path) -> io::Result<()> {
 }
 
 /// Lets exactly one process per 24h through, even when many `git` calls start together.
-fn claim_daily_slot(root: &Path) -> bool {
-    let lock = root.join("autoupdate.lock");
-    if modified_within(&lock, STALE_AFTER) == Some(false) {
-        let _ = fs::remove_file(&lock);
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    if create_private_dir_all(root).is_err() || opts.open(&lock).is_err() {
-        return false;
+/// Returns the held lock file so concurrent callers observe `Contended` with zero unlinks.
+fn claim_daily_slot(root: &Path) -> Option<fs::File> {
+    create_private_dir_all(root).ok()?;
+    let lock = open_private_rw(&root.join("autoupdate.lock"), false).ok()?;
+    match try_lock_exclusive_status(&lock) {
+        LockTry::Acquired => {}
+        LockTry::Contended | LockTry::Unsupported => return None,
     }
     // Recheck under the lock: another process may have claimed the slot since the caller looked.
-    let won = modified_within(&root.join(STAMP), CHECK_INTERVAL) != Some(true)
-        && touch_stamp(root).is_ok();
-    let _ = fs::remove_file(&lock);
-    won
+    if modified_within(&root.join(STAMP), CHECK_INTERVAL) == Some(true)
+        || touch_stamp(root).is_err()
+    {
+        return None;
+    }
+    Some(lock)
 }
 
 /// The running executable, when a background update may replace it.
 fn background_updatable_exe() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = strip_win_verbatim(fs::canonicalize(&exe).unwrap_or(exe));
     if is_build_artifact(&exe) {
         return None;
     }
@@ -248,9 +247,9 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
         }
         return;
     };
-    if !claim_daily_slot(&root) {
+    let Some(_slot_lock) = claim_daily_slot(&root) else {
         return;
-    }
+    };
     let mut cmd = Command::new(exe);
     crate::guard::scrub_internal_zgit_env(&mut cmd);
     cmd.current_dir(&root);
@@ -261,11 +260,12 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
     {
         unsafe {
             use std::os::unix::process::CommandExt;
-            cmd.process_group(0).pre_exec(|| {
+            cmd.pre_exec(|| {
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 crate::guard::restore_file_size_signal();
-                crate::sys::mark_inherited_fds_cloexec();
+                crate::sys::close_extra_fds_from(3);
+                let _ = libc::setsid();
                 Ok(())
             });
         }
@@ -398,9 +398,21 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
         (cfg!(any(target_os = "freebsd", target_os = "dragonfly")), "fetch", "-q -T 30 -o"),
         (cfg!(target_os = "openbsd"), "ftp", "-V -o"),
     ];
-    if let Some(local) = url.strip_prefix("file://") {
-        let local = if cfg!(windows) { local.trim_start_matches('/') } else { local };
-        return fs::copy(local, dest).map(drop).map_err(|e| format!("cannot read {local}: {e}"));
+    if let Some(after_scheme) = url.strip_prefix("file://") {
+        let local: String = if cfg!(windows) {
+            if let Some(rest) = after_scheme.strip_prefix('/') {
+                if rest.starts_with('/') {
+                    format!("//{}", rest.trim_start_matches('/'))
+                } else {
+                    rest.to_owned()
+                }
+            } else {
+                format!("//{after_scheme}")
+            }
+        } else {
+            after_scheme.strip_prefix("localhost").unwrap_or(after_scheme).to_owned()
+        };
+        return fs::copy(&local, dest).map(drop).map_err(|e| format!("cannot read {local}: {e}"));
     }
     if !url.starts_with("https://") {
         return Err(format!("refusing non-HTTPS update URL: {url}"));
@@ -545,6 +557,23 @@ fn replace_binary(src: &Path, dir: &Path, name: &str) -> Result<(), String> {
     let (dst, pid) = (dir.join(name), std::process::id());
     let tmp = dir.join(format!(".{name}.new.{pid}"));
     let _ = fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let rename_retry = |from: &Path, to: &Path| -> io::Result<()> {
+        let is_busy = |e: &io::Error| {
+            e.kind() == ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32))
+        };
+        for delay_ms in [0u64, 5, 15, 40] {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_busy(&e) && delay_ms < 40 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    };
     let swap = || -> io::Result<()> {
         fs::copy(src, &tmp)?;
         #[cfg(unix)]
@@ -555,14 +584,19 @@ fn replace_binary(src: &Path, dir: &Path, name: &str) -> Result<(), String> {
         if dst.exists() {
             let old = dir.join(format!("{name}.old.{pid}"));
             let _ = fs::remove_file(&old);
-            fs::rename(&dst, &old)?;
-            if let Err(e) = fs::rename(&tmp, &dst) {
-                let _ = fs::rename(&old, &dst);
+            rename_retry(&dst, &old)?;
+            if let Err(e) = rename_retry(&tmp, &dst) {
+                if !dst.exists() {
+                    let _ = rename_retry(&old, &dst);
+                }
                 return Err(e);
             }
             let _ = fs::remove_file(&old);
             return Ok(());
         }
+        #[cfg(windows)]
+        return rename_retry(&tmp, &dst);
+        #[cfg(not(windows))]
         fs::rename(&tmp, &dst)
     };
     swap().map_err(|e| {
@@ -575,7 +609,10 @@ fn install_dir(force: bool) -> Result<PathBuf, String> {
     if let Some(dir) = env_path("ZGIT_UPDATE_INSTALL_DIR") {
         return if dir.is_absolute() { Ok(dir) } else { Err(format!("not absolute: {dir:?}")) };
     }
-    let exe = env::current_exe().and_then(fs::canonicalize).map_err(|e| e.to_string())?;
+    let exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map(strip_win_verbatim)
+        .map_err(|e| e.to_string())?;
     if !force && is_package_managed_binary(&exe) {
         let hint = "was installed by a package manager; update through it, or pass --force";
         return Err(format!("{} {hint}", exe.display()));
@@ -586,7 +623,8 @@ fn install_dir(force: bool) -> Result<PathBuf, String> {
 fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
     let root = cache_root_dir().ok_or("cannot resolve a private cache directory")?;
     let _ = crate::tools::sweep_stale_update_dirs(&root);
-    let staging = Staging(root.join(format!("update-tmp.{}", std::process::id())));
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let staging = Staging(root.join(format!("update-tmp.{}.{nonce:x}", std::process::id())));
     let _ = fs::remove_dir_all(&staging.0);
     create_private_dir_all(&staging.0)
         .map_err(|e| format!("cannot stage in {}: {e}", root.display()))?;

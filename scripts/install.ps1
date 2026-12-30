@@ -369,8 +369,12 @@ param(
         Write-Step "download ZenGit for $target from $url"
         if ($DryRun) { return $Scratch }
 
-        [Net.ServicePointManager]::SecurityProtocol =
-            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        # Add TLS 1.3 only when the runtime knows it, instead of OR-ing onto legacy Ssl3/Tls defaults.
+        try {
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
+        } catch {}
         $null = [IO.Directory]::CreateDirectory($Scratch)
         $sums = Join-Path $Scratch 'SHA256SUMS'
         Get-File "$url/SHA256SUMS" $sums
@@ -387,17 +391,22 @@ param(
         Write-Host "  -> SHA-256 of $name verified"
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $out = Join-Path $Scratch 'out'
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
+            $fullOutPrefix = [IO.Path]::GetFullPath($out).TrimEnd('\') + '\'
             foreach ($entry in $archive.Entries) {
                 if ($entry.FullName -match '^[\\/]|:|(^|[\\/])\.\.([\\/]|$)') {
                     throw "refusing to extract ${name}, which has the unsafe path '$($entry.FullName)'"
+                }
+                $entryPath = [IO.Path]::GetFullPath((Join-Path $out $entry.FullName))
+                if (-not $entryPath.StartsWith($fullOutPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "refusing to extract ${name}, whose entry '$($entry.FullName)' escapes the extraction folder"
                 }
             }
         } finally {
             $archive.Dispose()
         }
-        $out = Join-Path $Scratch 'out'
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out)
         Join-Path $out ([IO.Path]::GetFileNameWithoutExtension($name))
     }

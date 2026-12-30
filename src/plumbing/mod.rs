@@ -20,7 +20,7 @@ use crate::{
     cli,
     guard::{self, direct_exec_git, reset_sigpipe_default, run_empty_tree_diff_singleflight},
     index::{self, MappedIndex, RepoContext},
-    odb::{self, Oid20, hex_oid},
+    odb::{self, ObjKind, Oid20, hex_oid},
     stats,
     tools::{self, report_executed_route},
 };
@@ -439,7 +439,18 @@ pub(super) fn resolve_fp_jump_revs(
     }
 }
 
-/// Verifies `exact_path` exists as a regular file or symlink in `start_cid`'s tree before rewriting `<rev>`.
+/// Whether stock `git` will be able to load `oid` as a blob. A missing or corrupt one makes it
+/// print the revision it was given, so callers must not have swapped that revision beforehand.
+fn blob_is_loadable(odb: &odb::GitOdb, oid: &Oid20) -> bool {
+    match odb.read_object_header_info(oid) {
+        Some((ObjKind::Blob, len)) if len <= 8 * 1024 * 1024 => odb.read_object(oid).is_some(),
+        Some((ObjKind::Blob, _)) => true,
+        _ => false,
+    }
+}
+
+/// Verifies `exact_path` exists as a loadable regular file or symlink in `start_cid`'s tree before
+/// rewriting `<rev>`.
 pub(super) fn verify_start_regular_file(
     repo: &RepoContext,
     m: &MappedIndex,
@@ -451,7 +462,7 @@ pub(super) fn verify_start_regular_file(
     let Some(start_tree) = odb.read_tree_oid_fast(&start_oid) else { return false };
     let comps: Vec<&[u8]> = exact_path.split(|&c| c == b'/').filter(|s| !s.is_empty()).collect();
     !m.has_corrupt_block()
-        && matches!(odb.lookup_tree_path_entry(&start_tree, &comps, false), Some(Some((mode, _))) if matches!(mode & 0o170000, 0o100000 | 0o120000))
+        && matches!(odb.lookup_tree_path_entry(&start_tree, &comps, false), Some(Some((mode, oid))) if matches!(mode & 0o170000, 0o100000 | 0o120000) && blob_is_loadable(&odb, &oid))
 }
 
 pub(super) fn attr_file_mentions_clean_conversion(p: &Path) -> bool {
@@ -508,6 +519,7 @@ pub(super) fn verify_clean_wt_file(
         let (mode, head_blob_oid) = odb.lookup_tree_path_entry(&start_tree, &comps, false)??;
         if (mode & 0o170000) != 0o100000
             || repo.dircache_stage0_oid_for_path(path) != Some(head_blob_oid)
+            || !blob_is_loadable(&odb, &head_blob_oid)
         {
             return Some(false);
         }

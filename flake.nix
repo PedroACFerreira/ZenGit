@@ -19,7 +19,10 @@
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            doCheck = false; # the parity suite needs /usr/bin/git, python3 and setsid
+            doCheck = true;
+            # Unit tests only: the differential parity suites need a system `git`, `python3` and
+            # `setsid` fixtures, so restrict `nix flake check` to `--lib`.
+            cargoTestFlags = [ "--lib" ];
             meta = with pkgs.lib; {
               description = "A drop-in git that remembers your repo's history. Millisecond git log -S and -G, with output identical to stock git.";
               homepage = "https://github.com/PedroACFerreira/ZenGit";

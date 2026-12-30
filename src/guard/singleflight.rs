@@ -390,7 +390,7 @@ fn boot_session_nonce() -> u64 {
     *BOOT.get_or_init(|| {
         #[cfg(target_os = "linux")]
         if let Ok(b) = fs::read("/proc/sys/kernel/random/boot_id") {
-            return fnv1a_128(&b) as u64;
+            return (fnv1a_128(&b) as u64) | 1;
         }
         #[cfg(target_os = "macos")]
         unsafe {
@@ -399,7 +399,7 @@ fn boot_session_nonce() -> u64 {
             };
             let (mut buf, mut len) = ([0u8; 64], 64usize);
             if sysctl(c"kern.bootsessionuuid", buf.as_mut_ptr().cast(), &mut len) && len > 0 {
-                return fnv1a_128(&buf[..len.min(64)]) as u64;
+                return (fnv1a_128(&buf[..len.min(64)]) as u64) | 1;
             }
             let (mut tv, mut tv_len) =
                 (std::mem::zeroed::<libc::timeval>(), size_of::<libc::timeval>());
@@ -407,7 +407,7 @@ fn boot_session_nonce() -> u64 {
                 let mut raw = [0u8; 16];
                 raw[..8].copy_from_slice(&tv.tv_sec.to_le_bytes());
                 raw[8..].copy_from_slice(&i64::from(tv.tv_usec).to_le_bytes());
-                return fnv1a_128(&raw) as u64;
+                return (fnv1a_128(&raw) as u64) | 1;
             }
         }
         #[cfg(any(
@@ -423,11 +423,41 @@ fn boot_session_nonce() -> u64 {
             let out = std::ptr::from_mut(&mut tv).cast();
             if libc::sysctl(mib.as_ptr(), 2, out, &mut len, std::ptr::null_mut(), 0) == 0 {
                 // The field widths differ between the BSDs, so hash their decimal form.
-                return fnv1a_128(format!("{}.{}", tv.tv_sec, tv.tv_usec).as_bytes()) as u64;
+                return (fnv1a_128(format!("{}.{}", tv.tv_sec, tv.tv_usec).as_bytes()) as u64) | 1;
+            }
+        }
+        // Fallback for `/proc`-less containers and Unixes without a boot-time sysctl (e.g.
+        // illumos/Solaris): 4-second bucket of `(realtime - monotonic)`. A reboot resets
+        // `CLOCK_MONOTONIC` near 0, shifting the bucket forward by the entire prior uptime.
+        #[cfg(unix)]
+        if let Ok(rt) = std::time::UNIX_EPOCH.elapsed() {
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0
+            {
+                let bucket = rt.as_secs().saturating_sub(ts.tv_sec as u64) >> 2;
+                if bucket > 0 {
+                    return bucket | 1;
+                }
             }
         }
         0
     })
+}
+
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(ma), Ok(mb)) if ma.dev() == mb.dev())
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_: &Path, _: &Path) -> bool {
+    true
+}
+
+#[inline]
+fn is_rule_file_name(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b".gitignore") || name.eq_ignore_ascii_case(b".gitattributes")
 }
 
 #[cfg(not(unix))]
@@ -440,6 +470,7 @@ fn mtime_nanos(m: &fs::Metadata) -> Option<u128> {
 struct StampBuf {
     buf: Vec<u8>,
     newest_secs: u64,
+    ignore_case: bool,
 }
 
 impl StampBuf {
@@ -538,6 +569,53 @@ struct StampSpec {
     is_diff: bool,
     probe_paths: Vec<PathBuf>,
     extra_trees: Vec<Vec<u8>>,
+    scoped_diff_paths: Vec<Vec<u8>>,
+}
+
+fn is_clean_literal_rel_path(raw: &[u8]) -> bool {
+    !raw.is_empty()
+        && !matches!(raw[0], b':' | b'-' | b'/')
+        && !raw.iter().any(|&b| matches!(b, 0 | b'\\' | b'*' | b'?' | b'['))
+}
+
+fn resolve_scoped_diff_paths(post_dd: &[&[u8]], wt: &Path, start_dir: &Path) -> Vec<Vec<u8>> {
+    if !(1..=16).contains(&post_dd.len())
+        || env::var_os("GIT_ICASE_PATHSPECS").is_some()
+        || !post_dd.iter().all(|&p| is_clean_literal_rel_path(p))
+    {
+        return Vec::new();
+    }
+    let Ok(prefix) = start_dir.strip_prefix(wt) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(post_dd.len());
+    for &raw in post_dd {
+        let Some(p) = crate::sys::path_from_os_bytes(raw) else {
+            return Vec::new();
+        };
+        let mut norm = prefix.to_path_buf();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => norm.push(seg),
+                _ => return Vec::new(),
+            }
+        }
+        let rel_b: Vec<u8> = norm
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .map(|&b| if cfg!(windows) && b == b'\\' { b'/' } else { b })
+            .collect();
+        if rel_b.is_empty() {
+            return Vec::new();
+        }
+        if !out.contains(&rel_b) {
+            out.push(rel_b);
+        }
+    }
+    out.sort();
+    out
 }
 
 fn is_safe_diff_endpoint(ep: &[u8]) -> bool {
@@ -615,6 +693,7 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                 is_diff: false,
                 probe_paths: Vec::new(),
                 extra_trees: Vec::new(),
+                scoped_diff_paths: Vec::new(),
             })
         }
         b"ls-files" => {
@@ -634,14 +713,16 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                 is_diff: false,
                 probe_paths: Vec::new(),
                 extra_trees: Vec::new(),
+                scoped_diff_paths: Vec::new(),
             })
         }
         // Only unambiguous revisions (`HEAD`, `refs/...`, or exact 40-hex OIDs) are stamped; pathspecs
         // after `--` only narrow the output.
         b"diff" => {
             let has_gitmodules = wt.join(".gitmodules").exists();
-            let (mut staged, mut has_dashdash, mut revs) = (false, false, Vec::new());
-            for b in flags {
+            let (mut staged, mut has_dashdash, mut has_find_copies, mut revs) =
+                (false, false, false, Vec::new());
+            for b in &mut flags {
                 if b == b"--" {
                     has_dashdash = true;
                     break;
@@ -649,6 +730,10 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                 if b.starts_with(b"-") {
                     let is_staged = flag_in(b, "--cached --staged");
                     staged |= is_staged;
+                    has_find_copies |= b == b"--find-copies"
+                        || b.starts_with(b"--find-copies=")
+                        || b == b"-C"
+                        || b.starts_with(b"-C");
                     let is_ignore_sub = b == b"--ignore-submodules=all"
                         || ((b == b"--ignore-submodules"
                             || b.starts_with(b"--ignore-submodules="))
@@ -671,6 +756,7 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                     revs.push(b);
                 }
             }
+            let post_dd: Vec<&[u8]> = if has_dashdash { flags.collect() } else { Vec::new() };
             let build_probes = |raw_revs: &[&[u8]]| -> Option<Vec<PathBuf>> {
                 if has_dashdash {
                     return Some(Vec::new());
@@ -727,7 +813,14 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                 }
                 _ => return None,
             };
-            Some(StampSpec { scope, is_diff: true, probe_paths, extra_trees })
+            let scoped_diff_paths = if !has_find_copies
+                && matches!(scope, TrackedWorktreeOnly | TrackedWorktreePlusAttrs)
+            {
+                resolve_scoped_diff_paths(&post_dd, wt, start_dir)
+            } else {
+                Vec::new()
+            };
+            Some(StampSpec { scope, is_diff: true, probe_paths, extra_trees, scoped_diff_paths })
         }
         _ => None,
     }
@@ -903,6 +996,16 @@ fn stamp_config_entry(
             let v = val?.to_ascii_lowercase();
             (v.is_empty() || flag_in(&v, "false 0 no off")).then_some(())
         }
+        (b"core", false, b"ignorecase") => {
+            let truthy = val.is_none_or(|v| {
+                let lc = v.to_ascii_lowercase();
+                !lc.is_empty() && !flag_in(&lc, "false 0 no off")
+            });
+            if truthy {
+                acc.ignore_case = true;
+            }
+            Some(())
+        }
         (b"core", false, b"excludesfile" | b"attributesfile") if !val?.is_empty() => {
             let named = resolve_config_path(&inp.wt, home, val?)?;
             push_framed_bytes(&mut acc.buf, &read_or_empty(&named, MAX_CONFIG)?);
@@ -1008,8 +1111,12 @@ fn hash_loose_refs_bounded(acc: &mut StampBuf, refs_root: &Path, rem: &mut usize
 }
 
 /// Root directories (`target`, `node_modules`, ...) that the root `.gitignore` names literally, so
-/// `git` never reports untracked files below them. Any `!` rule turns this off.
-fn root_ignored_names(wt_root: &Path) -> HashSet<Vec<u8>> {
+/// `git` never reports untracked files below them. Any `!` rule or case-insensitive filesystem/config
+/// turns this off.
+fn root_ignored_names(wt_root: &Path, ignore_case: bool) -> HashSet<Vec<u8>> {
+    if cfg!(any(target_os = "macos", windows)) || ignore_case {
+        return HashSet::new();
+    }
     let p = wt_root.join(".gitignore");
     // `git` does not follow a symlinked `.gitignore`.
     let is_file = fs::symlink_metadata(&p).is_ok_and(|m| m.is_file());
@@ -1123,7 +1230,11 @@ fn index_matches_head_tree(inp: &RepoStampInputs, idx_bytes: &[u8], deadline: In
     let Some(head_oid) = repo.head_oid else { return false };
     let Some(odb) = GitOdb::open_fast(&inp.canon_common) else { return false };
     let Some(head_tree) = odb.peel_to_tree_oid(&head_oid) else { return false };
-    RepoContext::dircache_bytes_match_clean_tree(idx_bytes, &head_tree)
+    if inp.scoped_diff_paths.is_empty() {
+        RepoContext::dircache_bytes_match_clean_tree(idx_bytes, &head_tree)
+    } else {
+        RepoContext::dircache_entries_match_clean_tree(idx_bytes, &head_tree)
+    }
 }
 
 fn dir_already_stamped_attrs(dir: &Path, wt_root: &Path, seen_dirs: &HashSet<Vec<u8>>) -> bool {
@@ -1155,7 +1266,8 @@ fn stamp_worktree_dirs(
 ) -> Option<()> {
     let in_budget = || (Instant::now() < deadline).then_some(());
     let wt_root = inp.wt.as_path();
-    let mut ignored = root_ignored_names(wt_root);
+    let ignore_case = cfg!(any(target_os = "macos", windows)) || acc.ignore_case;
+    let mut ignored = root_ignored_names(wt_root, ignore_case);
     if attrs_only {
         ignored = keep_untracked_in_head(inp, ignored, deadline)?;
     }
@@ -1168,7 +1280,8 @@ fn stamp_worktree_dirs(
         }
         for ent in fs::read_dir(&dir).ok()?.flatten() {
             let name = ent.file_name();
-            if name.as_encoded_bytes() == b".git" {
+            let nb = name.as_encoded_bytes();
+            if nb == b".git" || (ignore_case && nb.eq_ignore_ascii_case(b".git")) {
                 continue;
             }
             entries += 1;
@@ -1178,13 +1291,13 @@ fn stamp_worktree_dirs(
             }
             let kind = ent.file_type().ok()?;
             if kind.is_dir() {
-                if dir != wt_root || !ignored.contains(name.as_encoded_bytes()) {
+                if dir != wt_root || !ignored.contains(nb) {
                     q.push_back(ent.path());
                 }
             } else if attrs_only {
                 // `git` would read attributes through a link that replaced a directory `HEAD` tracks.
                 (!kind.is_symlink() || !ent.path().is_dir()).then_some(())?;
-            } else if flag_in(name.as_encoded_bytes(), ".gitignore .gitattributes") {
+            } else if is_rule_file_name(nb) {
                 rule_files.push(ent.path());
             }
         }
@@ -1256,7 +1369,7 @@ fn stamp_index_paths(
                 let Some(rel_p) = crate::sys::path_from_os_bytes(rel_b) else { return true };
                 let joined = wt.join(rel_p);
                 let name = rel_b.rsplit(|&b| b == b'/').next().unwrap_or(rel_b);
-                if flag_in(name, ".gitignore .gitattributes") {
+                if is_rule_file_name(name) {
                     hash_small_file_contents_into(acc, &joined, MAX_ATTRS);
                 } else {
                     hash_meta_full_into(acc, &joined);
@@ -1290,6 +1403,169 @@ fn stamp_index_paths(
     (!aborted).then_some(seen_dirs)
 }
 
+fn path_matches_scoped(entry: &[u8], rel: &[u8], ignore_case: bool) -> bool {
+    if entry.len() == rel.len() {
+        if ignore_case { entry.eq_ignore_ascii_case(rel) } else { entry == rel }
+    } else if entry.len() > rel.len() && entry[rel.len()] == b'/' {
+        if ignore_case {
+            entry[..rel.len()].eq_ignore_ascii_case(rel)
+        } else {
+            &entry[..rel.len()] == rel
+        }
+    } else {
+        false
+    }
+}
+
+/// Stamps only the target paths, their ancestors, any targeted subtrees, and matching index entries
+/// for `git diff [HEAD] -- <paths...>`, avoiding full-index `lstat` walks on huge monorepos.
+fn stamp_scoped_diff_paths(
+    acc: &mut StampBuf,
+    idx_bytes: &[u8],
+    wt: &Path,
+    scoped_paths: &[Vec<u8>],
+    (budget, deadline): (StampBudget, Instant),
+) -> Option<()> {
+    fn stamp_dir_with_attrs(acc: &mut StampBuf, dir: &Path) {
+        hash_meta_full_into(acc, dir);
+        hash_small_file_contents_into(acc, &dir.join(".gitattributes"), MAX_ATTRS);
+    }
+
+    let in_budget = || (Instant::now() < deadline).then_some(());
+    let ignore_case = cfg!(any(target_os = "macos", windows)) || acc.ignore_case;
+    if ignore_case && scoped_paths.iter().any(|p| !p.is_ascii()) {
+        return None;
+    }
+    stamp_dir_with_attrs(acc, wt);
+
+    let mut seen_dirs = HashSet::<Vec<u8>>::with_capacity(32);
+    let mut stamp_ancestors = |acc: &mut StampBuf, rel_b: &[u8]| -> Option<()> {
+        let mut slash_scan = rel_b;
+        while let Some(slash) = slash_scan.iter().rposition(|&c| c == b'/') {
+            let parent_b = &slash_scan[..slash];
+            slash_scan = parent_b;
+            if parent_b.is_empty() || seen_dirs.contains(parent_b) {
+                break;
+            }
+            (seen_dirs.len() < budget.max_parent_dirs).then_some(())?;
+            if (seen_dirs.len() & 63) == 0 {
+                in_budget()?;
+            }
+            let dir_p = wt.join(crate::sys::path_from_os_bytes(parent_b)?);
+            if fs::symlink_metadata(&dir_p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return None;
+            }
+            seen_dirs.insert(parent_b.to_vec());
+            stamp_dir_with_attrs(acc, &dir_p);
+        }
+        Some(())
+    };
+
+    let (mut total_dirs, mut total_entries) = (0usize, 0usize);
+    for rel_b in scoped_paths {
+        in_budget()?;
+        stamp_ancestors(acc, rel_b)?;
+        let target = wt.join(crate::sys::path_from_os_bytes(rel_b)?);
+        push_framed_bytes(&mut acc.buf, rel_b);
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_dir() => {
+                let (mut q, mut dirs, mut files, mut rule_files) =
+                    (VecDeque::from([target]), Vec::new(), Vec::new(), Vec::new());
+                while let Some(dir) = q.pop_front() {
+                    (total_dirs < budget.max_wt_dirs).then_some(())?;
+                    total_dirs += 1;
+                    if (total_dirs & 63) == 0 {
+                        in_budget()?;
+                    }
+                    for ent in fs::read_dir(&dir).ok()?.flatten() {
+                        let name = ent.file_name();
+                        let nb = name.as_encoded_bytes();
+                        if nb == b".git" || (ignore_case && nb.eq_ignore_ascii_case(b".git")) {
+                            continue;
+                        }
+                        total_entries += 1;
+                        (total_entries <= budget.max_wt_entries).then_some(())?;
+                        if (total_entries & 63) == 0 {
+                            in_budget()?;
+                        }
+                        let kind = ent.file_type().ok()?;
+                        if kind.is_dir() {
+                            q.push_back(ent.path());
+                        } else if kind.is_symlink() && ent.path().is_dir() {
+                            return None;
+                        } else if is_rule_file_name(nb) {
+                            rule_files.push(ent.path());
+                        } else {
+                            files.push(ent.path());
+                        }
+                    }
+                    dirs.push(dir);
+                }
+                dirs.sort();
+                files.sort();
+                rule_files.sort();
+                for (i, d) in dirs.into_iter().enumerate() {
+                    if (i & 63) == 0 {
+                        in_budget()?;
+                    }
+                    push_framed_bytes(&mut acc.buf, d.as_os_str().as_encoded_bytes());
+                    stamp_dir_with_attrs(acc, &d);
+                }
+                for (i, f) in files.into_iter().enumerate() {
+                    if (i & 63) == 0 {
+                        in_budget()?;
+                    }
+                    push_framed_bytes(&mut acc.buf, f.as_os_str().as_encoded_bytes());
+                    hash_meta_full_into(acc, &f);
+                }
+                for (i, rf) in rule_files.into_iter().enumerate() {
+                    if (i & 63) == 0 {
+                        in_budget()?;
+                    }
+                    push_framed_bytes(&mut acc.buf, rf.as_os_str().as_encoded_bytes());
+                    hash_small_file_contents_into(acc, &rf, MAX_ATTRS);
+                }
+            }
+            _ => {
+                let name = rel_b.rsplit(|&b| b == b'/').next().unwrap_or(rel_b);
+                if is_rule_file_name(name) {
+                    hash_small_file_contents_into(acc, &target, MAX_ATTRS);
+                } else {
+                    hash_meta_full_into(acc, &target);
+                }
+            }
+        }
+    }
+
+    let (mut matched_n, mut scanned_n) = (0usize, 0usize);
+    let aborted = crate::index::scan_dircache_bytes(idx_bytes, 262_144, |rel_b, mode, _, _, _| {
+        scanned_n += 1;
+        if (scanned_n & 4095) == 0 && Instant::now() >= deadline {
+            return true;
+        }
+        if !scoped_paths.iter().any(|sp| path_matches_scoped(rel_b, sp, ignore_case)) {
+            return false;
+        }
+        if (mode & 0o170000) == 0o160000
+            || matched_n >= budget.max_index_entries
+            || ((matched_n & 63) == 0 && Instant::now() >= deadline)
+        {
+            return true;
+        }
+        matched_n += 1;
+        let Some(rel_p) = crate::sys::path_from_os_bytes(rel_b) else { return true };
+        let joined = wt.join(rel_p);
+        let name = rel_b.rsplit(|&b| b == b'/').next().unwrap_or(rel_b);
+        if is_rule_file_name(name) {
+            hash_small_file_contents_into(acc, &joined, MAX_ATTRS);
+        } else {
+            hash_meta_full_into(acc, &joined);
+        }
+        stamp_ancestors(acc, rel_b).is_none()
+    })?;
+    (!aborted).then_some(())
+}
+
 struct RepoStampInputs {
     git_bin: PathBuf,
     canon_gd: PathBuf,
@@ -1302,11 +1578,23 @@ struct RepoStampInputs {
     is_diff: bool,
     probe_paths: Vec<PathBuf>,
     extra_trees: Vec<Vec<u8>>,
+    scoped_diff_paths: Vec<Vec<u8>>,
 }
 
 /// Cheap repo identity (no index read, no worktree scan) plus the full stamp's inputs.
 fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampInputs)> {
-    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|k| env::var_os(k).is_some()) {
+    let boot_nonce = boot_session_nonce();
+    if boot_nonce == 0
+        || [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ]
+        .iter()
+        .any(|k| env::var_os(k).is_some())
+    {
         return None;
     }
     let orig_cwd = env::current_dir().ok()?;
@@ -1327,19 +1615,20 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
                 break if Path::new(s).is_absolute() { PathBuf::from(s) } else { cur.join(s) };
             }
         }
-        if !cur.pop() {
+        let prev = cur.clone();
+        if !cur.pop() || !same_filesystem(&prev, &cur) {
             return None;
         }
     };
 
-    let canon_gd = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    let canon_gd = crate::sys::strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or(git_dir));
     let canon_common = read_bounded_regular_file(&canon_gd.join("commondir"), 4096)
         .ok()
         .and_then(|raw| {
             let s = std::str::from_utf8(raw.trim_ascii_end()).ok().filter(|s| !s.is_empty())?;
             let joined =
                 if Path::new(s).is_absolute() { PathBuf::from(s) } else { canon_gd.join(s) };
-            Some(fs::canonicalize(&joined).unwrap_or(joined))
+            Some(crate::sys::strip_win_verbatim(fs::canonicalize(&joined).unwrap_or(joined)))
         })
         .unwrap_or_else(|| canon_gd.clone());
 
@@ -1351,7 +1640,7 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
     }
 
     let mut id = Vec::with_capacity(512);
-    id.extend_from_slice(&boot_session_nonce().to_le_bytes());
+    id.extend_from_slice(&boot_nonce.to_le_bytes());
     for p in [&canon_gd, &canon_common, &cur, &start_dir] {
         push_framed_bytes(&mut id, p.as_os_str().as_encoded_bytes());
     }
@@ -1366,9 +1655,9 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
         .map(|os| if Path::new(&os).is_absolute() { PathBuf::from(os) } else { orig_cwd.join(os) })
         .unwrap_or_else(|| canon_gd.join("index"));
     let spec = stamp_scope(args, &cur, &start_dir);
-    let (stamp_scope, is_diff, probe_paths, extra_trees) = match spec {
-        Some(s) => (Some(s.scope), s.is_diff, s.probe_paths, s.extra_trees),
-        None => (None, false, Vec::new(), Vec::new()),
+    let (stamp_scope, is_diff, probe_paths, extra_trees, scoped_diff_paths) = match spec {
+        Some(s) => (Some(s.scope), s.is_diff, s.probe_paths, s.extra_trees, s.scoped_diff_paths),
+        None => (None, false, Vec::new(), Vec::new(), Vec::new()),
     };
     let git_bin = git_bin.to_path_buf();
     let inputs = RepoStampInputs {
@@ -1382,6 +1671,7 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
         is_diff,
         probe_paths,
         extra_trees,
+        scoped_diff_paths,
     };
     Some((fnv1a_128(&id) as u64, inputs))
 }
@@ -1422,12 +1712,14 @@ fn compute_full_state_stamp_inner(
     const COMMON_FILES: &str = "packed-refs reftable/tables.list info/attributes info/grafts \
         shallow logs/refs/stash objects/pack";
     let scope = inp.stamp_scope?;
+    let scoped = !inp.scoped_diff_paths.is_empty();
     let budget = StampBudget::for_run(scope, last_run_ns);
     // The 12-byte header rules out large repos in microseconds, before any other file is read.
     let mut idx_hdr = [0u8; 12];
     open_nonblocking_ro(&inp.idx_path).ok()?.read_exact(&mut idx_hdr).ok()?;
     let entries = u32::from_be_bytes(idx_hdr[8..].try_into().ok()?) as usize;
-    (idx_hdr.starts_with(b"DIRC") && entries <= budget.max_index_entries).then_some(())?;
+    let max_dirc_entries = if scoped { 262_144 } else { budget.max_index_entries };
+    (idx_hdr.starts_with(b"DIRC") && entries <= max_dirc_entries).then_some(())?;
     let now_secs = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
     let (gd, common) = (&inp.canon_gd, &inp.canon_common);
     if MID_OPERATION.split_ascii_whitespace().any(|f| fs::symlink_metadata(gd.join(f)).is_ok()) {
@@ -1445,6 +1737,7 @@ fn compute_full_state_stamp_inner(
     // `git` built with its own prefix (Nix, pkgsrc, Git for Windows) reads that prefix's `etc`.
     push_system_config_paths(&inp.git_bin, &mut system);
     if let Ok(real_bin) = fs::canonicalize(&inp.git_bin) {
+        let real_bin = crate::sys::strip_win_verbatim(real_bin);
         push_system_config_paths(&real_bin, &mut system);
     }
     system.sort_unstable();
@@ -1493,7 +1786,16 @@ fn compute_full_state_stamp_inner(
     };
     check_settled(&acc, unsettled)?;
     let deadline = Instant::now() + budget.deadline;
-    let seen_dirs = if scope != StampScope::IndexOnly {
+    let seen_dirs = if scoped {
+        stamp_scoped_diff_paths(
+            &mut acc,
+            &idx_bytes,
+            &inp.wt,
+            &inp.scoped_diff_paths,
+            (budget, deadline),
+        )?;
+        HashSet::new()
+    } else if scope != StampScope::IndexOnly {
         stamp_index_paths(&mut acc, &idx_bytes, &inp.wt, (scope, budget, deadline))?
     } else {
         HashSet::new()
@@ -1860,22 +2162,45 @@ fn execute_leader(
         }
         let (err_b, err_exceeded) = h_err.join().unwrap_or_default();
         #[cfg(unix)]
-        if let sig @ 1.. = take_forwarded_signal() {
-            let _ = term_grace(&mut child, (child_pid, own_pgrp), sig, 128 + sig);
+        let abort_for_sig = |ch: &mut std::process::Child, sig: i32| {
+            // Wake `f_out`/`f_err` before `std::thread::scope` joins them; keep `FORWARDED_SIGNAL`
+            // non-zero until after the scope exits so any blocked `wait_fd_writable` sees it too.
+            for q in [oq_ref, eq_ref] {
+                q.mark_reader_closed();
+                q.finish_producer();
+            }
+            let _ = term_grace(ch, (child_pid, own_pgrp), sig, 128 + sig);
             ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
             drop(slot_ref.lock().map(|mut g| g.take()));
-            return Some((Err(io::Error::other("signaled")), sig));
+            Some((Err(io::Error::other("signaled")), sig))
+        };
+        #[cfg(unix)]
+        if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
+            return abort_for_sig(&mut child, sig);
         }
-        let status = child.wait();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    #[cfg(unix)]
+                    if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
+                        return abort_for_sig(&mut child, sig);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => break Err(e),
+            }
+        };
         #[cfg(unix)]
         ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
         #[cfg(unix)]
-        let post_sig = take_forwarded_signal();
-        #[cfg(not(unix))]
-        let post_sig = 0i32;
-        if post_sig != 0 {
+        if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
+            for q in [oq_ref, eq_ref] {
+                q.mark_reader_closed();
+                q.finish_producer();
+            }
             drop(slot_ref.lock().map(|mut g| g.take()));
-            return Some((status, post_sig));
+            return Some((status, sig));
         }
         let completed_mono = monotonic_nanos();
         if let Ok(ref st) = status
@@ -1925,6 +2250,7 @@ fn execute_leader(
     #[cfg(unix)]
     {
         if let Some((_, sig @ 1..)) = outcome {
+            let _ = take_forwarded_signal();
             reraise_fatal_signal(sig);
         }
         if stdout_epipe.load(AtomicOrdering::Acquire) {
@@ -2064,9 +2390,9 @@ fn monotonic_nanos() -> u64 {
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 {
-            return (ts.tv_sec as u64)
+            return (ts.tv_sec.max(0) as u64)
                 .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec as u64);
+                .saturating_add(ts.tv_nsec.max(0) as u64);
         }
     }
     let ep = std::time::UNIX_EPOCH;

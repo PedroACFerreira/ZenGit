@@ -446,6 +446,7 @@ fn open_parent_watch() -> ParentWatch {
     target_os = "macos",
     target_os = "freebsd",
     target_os = "openbsd",
+    target_os = "netbsd",
     target_os = "dragonfly"
 ))]
 pub(super) fn open_kqueue_proc_exit(pid: libc::pid_t) -> Result<libc::c_int, bool> {
@@ -477,6 +478,7 @@ pub(super) fn open_kqueue_proc_exit(pid: libc::pid_t) -> Result<libc::c_int, boo
     target_os = "macos",
     target_os = "freebsd",
     target_os = "openbsd",
+    target_os = "netbsd",
     target_os = "dragonfly"
 ))]
 fn open_parent_watch() -> ParentWatch {
@@ -504,6 +506,7 @@ fn open_parent_watch() -> ParentWatch {
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
+        target_os = "netbsd",
         target_os = "dragonfly"
     ))
 ))]

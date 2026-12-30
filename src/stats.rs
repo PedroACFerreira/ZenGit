@@ -106,6 +106,9 @@ pub const ROUTE_GUARDED_RO: u16 = 7;
 pub const ROUTE_GUARDED_FALLBACK: u16 = 8;
 pub const ROUTE_ORPHAN_REAPED: u16 = 9;
 pub const ROUTE_INPROC_PLUMBING: u16 = 10;
+/// Set on a ring event's route when `zgit` `execvp`ed stock `git`, so no duration or exit code was
+/// ever observed. Older builds label such events `other`; the file layout is unchanged.
+const ROUTE_EXEC_HANDOFF_BIT: u16 = 0x8000;
 
 macro_rules! outln { ($($t:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($t)*); }}; }
 macro_rules! errln { ($($t:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($t)*); }}; }
@@ -293,8 +296,37 @@ fn push_tok(buf: &mut [u8; 128], len: &mut usize, tok: &[u8]) {
     *len += n;
 }
 
-pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
+/// Skips Git's global options, returning the `-C` directory (if any) and the subcommand's index.
+fn skip_global_options(args: &[OsString]) -> (Option<&[u8]>, usize) {
     const GLOBAL_2TOK: &str = "-C -c --git-dir --work-tree --namespace --config-env";
+    let (mut cwd_hint, mut i) = (None, 0usize);
+    while i < args.len() {
+        let b = args[i].as_encoded_bytes();
+        if !b.starts_with(b"-") || b == b"-" {
+            break;
+        }
+        if in_words(b, GLOBAL_2TOK) {
+            if b == b"-C" {
+                cwd_hint = args.get(i + 1).map(|s| s.as_encoded_bytes());
+            }
+            i += 2;
+        } else {
+            if let Some(rest) = b.strip_prefix(b"-C").filter(|r| !r.is_empty()) {
+                cwd_hint = Some(rest);
+            }
+            i += 1;
+        }
+    }
+    (cwd_hint, i)
+}
+
+/// Whether the subcommand itself (not a ref, path, or pattern argument) is `log` or `shortlog`.
+pub fn is_log_subcommand(args: &[OsString]) -> bool {
+    args.get(skip_global_options(args).1)
+        .is_some_and(|a| matches!(a.as_encoded_bytes(), b"log" | b"shortlog"))
+}
+
+pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
     const META_FLAGS: &str = "--grep --author --committer --grep-reflog";
     const WRITE_SUBCMDS: &str = "commit add rm mv reset checkout switch restore merge rebase cherry-pick stash clean gc repack";
     const VALUE_TAKING_FLAGS: &str = "
@@ -338,24 +370,7 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         changed-paths version help
     ";
 
-    let (mut cwd_hint, mut i) = (None, 0usize);
-    while i < args.len() {
-        let b = args[i].as_encoded_bytes();
-        if !b.starts_with(b"-") || b == b"-" {
-            break;
-        }
-        if in_words(b, GLOBAL_2TOK) {
-            if b == b"-C" {
-                cwd_hint = args.get(i + 1).map(|s| s.as_encoded_bytes());
-            }
-            i += 2;
-        } else {
-            if let Some(rest) = b.strip_prefix(b"-C").filter(|r| !r.is_empty()) {
-                cwd_hint = Some(rest);
-            }
-            i += 1;
-        }
-    }
+    let (cwd_hint, i) = skip_global_options(args);
 
     let hint_name = cwd_hint
         .map(|b| unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
@@ -533,7 +548,7 @@ pub fn record_exec_handoff(args: &[OsString], route_counter: usize, route_kind: 
         _ => sh.sub_counter == CNT_SUB_LOG,
     };
     if notable {
-        st.push_shape(&sh, route_kind, 0, 0);
+        st.push_shape(&sh, route_kind | ROUTE_EXEC_HANDOFF_BIT, 0, 0);
     }
 }
 
@@ -634,6 +649,15 @@ fn init_fresh_stats_file(path: &Path) -> std::io::Result<()> {
     }
     drop(f);
     atomic_replace_file(&tmp, path).inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+/// Splits a ring event's stored route into its base kind and whether it was an `execvp` handoff.
+/// Events written before the bit existed are recognised by their route and zero duration.
+#[inline]
+fn split_exec_handoff(stored: u16, dur_us: u64) -> (u16, bool) {
+    let base = stored & !ROUTE_EXEC_HANDOFF_BIT;
+    let legacy = dur_us == 0 && matches!(base, ROUTE_DIRECT_EXEC | ROUTE_FAST_PLUMBING);
+    (base, base != stored || legacy)
 }
 
 #[inline]
@@ -757,14 +781,15 @@ fn show_stats(path: &Path, json: bool) -> i32 {
             if idx > 0 {
                 ev_json.push(',');
             }
+            let (base_kind, handed_off) = split_exec_handoff(*rkind, *dur_us);
             let (rl, rp_s, sm_s) = (
-                json_escape_str(route_label(*rkind)),
+                json_escape_str(route_label(base_kind)),
                 json_escape_str(repo),
                 json_escape_str(summ),
             );
             let _ = write!(
                 ev_json,
-                "{{\"ts\":{ts},\"dur_us\":{dur_us},\"exit_code\":{code},\"route\":\"{rl}\",\"repo\":\"{rp_s}\",\"summary\":\"{sm_s}\"}}"
+                "{{\"ts\":{ts},\"dur_us\":{dur_us},\"exit_code\":{code},\"exec_handoff\":{handed_off},\"route\":\"{rl}\",\"repo\":\"{rp_s}\",\"summary\":\"{sm_s}\"}}"
             );
         }
         ev_json.push(']');
@@ -792,15 +817,15 @@ fn show_stats(path: &Path, json: bool) -> i32 {
     if !events.is_empty() {
         let _ = writeln!(out, "  recent notable calls (last {}):", events.len().min(16));
         for (_, _, dur_us, code, rkind, repo, summ) in events.iter().rev().take(16) {
+            let (base_kind, handed_off) = split_exec_handoff(*rkind, *dur_us);
             let (rdisp, rl) =
-                (if repo.is_empty() { "-" } else { repo.as_str() }, route_label(*rkind));
-            let handed_off = matches!(*rkind, ROUTE_DIRECT_EXEC | ROUTE_FAST_PLUMBING);
-            let col = if *dur_us == 0 && handed_off {
-                "    execvp".to_string()
+                (if repo.is_empty() { "-" } else { repo.as_str() }, route_label(base_kind));
+            let (col, rc) = if handed_off {
+                ("    execvp".to_string(), "-".to_string())
             } else {
-                format!("{:>7.2} ms", *dur_us as f64 / 1000.0)
+                (format!("{:>7.2} ms", *dur_us as f64 / 1000.0), code.to_string())
             };
-            let _ = writeln!(out, "    [{rl:<22}] {col}  rc={code:<3}  {rdisp:<18}  {summ}");
+            let _ = writeln!(out, "    [{rl:<22}] {col}  rc={rc:<3}  {rdisp:<18}  {summ}");
         }
     }
     0

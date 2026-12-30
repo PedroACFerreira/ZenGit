@@ -667,7 +667,8 @@ pub(super) fn shrink_builder_tls() {
 
 #[inline]
 pub(super) fn is_gitattributes_path(path: &[u8]) -> bool {
-    path == b".gitattributes" || path.ends_with(b"/.gitattributes")
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case(b".gitattributes")
 }
 
 #[inline]
@@ -875,7 +876,10 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
         if is_gitattributes_path(path) {
             *rbits |= match read_change_bytes(odb, mode, blob_oid) {
                 ChangeBytes::Bytes(b) => {
-                    let w = gitattributes_has_warn_syntax(&b, path != b".gitattributes");
+                    let w = gitattributes_has_warn_syntax(
+                        &b,
+                        !path.eq_ignore_ascii_case(b".gitattributes"),
+                    );
                     let a = gitattributes_mentions_astextplain_or_macro(&b);
                     (if w { REPO_FLAG_WARN_GITATTR } else { 0 })
                         | (if a { REPO_FLAG_MAY_NEED_ASTEXTPLAIN } else { 0 })

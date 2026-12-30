@@ -4,8 +4,8 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
-    fs::{self, File},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
 };
@@ -150,6 +150,15 @@ pub struct PackedRefsCache {
     pub valid: bool,
     pub ambiguous_head: bool,
     pub fully_peeled: bool,
+    reftable_ctx: Option<Arc<ReftableCtx>>,
+}
+
+/// How to ask stock `git` about a `reftable` repository's refs again after the initial load.
+#[derive(Debug)]
+struct ReftableCtx {
+    git_bin: PathBuf,
+    global_args: Vec<OsString>,
+    work_base: PathBuf,
 }
 
 pub(super) const AMBIG_HEAD_REFS: [&str; 5] = [
@@ -178,7 +187,7 @@ impl PackedRefsCache {
             if !check_reg(&sm) {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
             }
-            File::open(&p)
+            crate::sys::open_nonblocking_ro(&p)
         });
         let file = match open_res {
             Ok(f) => f,
@@ -280,7 +289,7 @@ impl PackedRefsCache {
                 return Self::default();
             }
         }
-        Self { mmap: None, body_off: 0, entries, stamp, valid: true, ambiguous_head, fully_peeled }
+        Self { entries, stamp, valid: true, ambiguous_head, fully_peeled, ..Self::default() }
     }
 
     fn scan_from(
@@ -411,9 +420,31 @@ impl PackedRefsCache {
             valid: true,
             ambiguous_head: ambig,
             fully_peeled: true,
+            reftable_ctx: Some(Arc::new(ReftableCtx {
+                git_bin: git_bin.to_path_buf(),
+                global_args: global_args.to_vec(),
+                work_base: work_base.to_path_buf(),
+            })),
             ..Self::default()
         };
         (cache, head_oid, has_replace)
+    }
+
+    /// `Ok(())` only when stock `git` confirms the `reftable` holds no root-level ref called
+    /// `name`. `show-ref --head` never lists such refs, yet `git update-ref <name>` can create
+    /// them under any spelling, and DWIM rule 0 prefers them over a same-named branch or tag.
+    fn confirm_no_reftable_root_ref(&self, name: &str) -> Result<(), ()> {
+        let ctx = self.reftable_ctx.as_deref().ok_or(())?;
+        let mut cmd = Command::new(&ctx.git_bin);
+        apply_git_context(&mut cmd, &ctx.global_args, &ctx.work_base);
+        let status = cmd
+            .args(["show-ref", "--exists", "--", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| ())?;
+        (status.code() == Some(2)).then_some(()).ok_or(())
     }
 }
 
@@ -601,7 +632,10 @@ fn resolve_dwim_candidate(
             return Ok(None);
         }
         if repo.cfg.is_reftable {
-            return if is_valid_git_ref_name(cand) { Err(()) } else { Ok(None) };
+            if is_valid_git_ref_name(cand) {
+                return Err(());
+            }
+            return repo.packed_refs.confirm_no_reftable_root_ref(cand).map(|()| None);
         }
         let hit = |d: &Path| fs::symlink_metadata(d.join(cand)).is_ok_and(|m| !m.is_dir());
         let found = hit(&repo.git_dir)

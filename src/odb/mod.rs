@@ -20,7 +20,7 @@ use std::{
     },
 };
 
-use crate::sys::{be_u32, read_bounded_regular_file};
+use crate::sys::{be_u32, open_nonblocking_ro, read_bounded_regular_file};
 use flate2::{Decompress, FlushDecompress, Status};
 use memmap2::Mmap;
 
@@ -420,7 +420,7 @@ impl GitOdb {
                     .sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
                 for idx_path in idx_paths {
                     let pack_path = idx_path.with_extension("pack");
-                    let idx_f = match File::open(&idx_path) {
+                    let idx_f = match open_nonblocking_ro(&idx_path) {
                         Ok(f) => f,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(_) => return None,
@@ -517,7 +517,7 @@ impl GitOdb {
 
     fn read_loose_header_info(&self, oid: &Oid20) -> Option<(ObjKind, u64)> {
         for obj_dir in &self.object_dirs {
-            let Ok(mut f) = File::open(loose_obj_path(obj_dir, oid)) else { continue };
+            let Ok(mut f) = open_nonblocking_ro(&loose_obj_path(obj_dir, oid)) else { continue };
             let mut raw = [0u8; 1024];
             let Some(n_in) = read_up_to(&mut f, &mut raw).filter(|&n| n > 0) else { continue };
             let mut hdr_buf = [0u8; 33];
@@ -849,7 +849,7 @@ impl GitOdb {
         let blob_cap = max_blob_bytes.min(MAX_OBJECT_BYTES);
         let mut saw_oversize = false;
         for obj_dir in &self.object_dirs {
-            let Ok(mut f) = File::open(loose_obj_path(obj_dir, oid)) else { continue };
+            let Ok(mut f) = open_nonblocking_ro(&loose_obj_path(obj_dir, oid)) else { continue };
             let outcome = TLS_CACHE.with(|c| -> Option<Result<(ObjKind, Vec<u8>), ()>> {
                 let mut tc = c.borrow_mut();
                 tc.decomp.reset(true);

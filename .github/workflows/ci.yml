@@ -136,11 +136,14 @@ jobs:
           chmod 0755 "$prefix/git"
           /bin/bash "$stage/pkg/install.sh" --dry-run --auto --prefix "$prefix"
           test ! -e "$prefix/zgit"
-          /bin/bash "$stage/pkg/install.sh" --auto --prefix "$prefix"
+          # Single-argument `--prefix=<dir>` form: exercises the Bash 3.2 `set -u` `"${@:2}"` guard.
+          /bin/bash "$stage/pkg/install.sh" --dry-run --prefix="$prefix"
+          test ! -e "$prefix/zgit"
+          /bin/bash "$stage/pkg/install.sh" --auto --prefix="$prefix"
           "$prefix/zgit" --zgit-version
           test -L "$prefix/git"
           test -f "$prefix/git.bak-pre-zgit"
-          /bin/bash "$stage/pkg/install.sh" --uninstall --prefix "$prefix"
+          /bin/bash "$stage/pkg/install.sh" --uninstall --prefix="$prefix"
           test ! -e "$prefix/zgit"
           test "$("$prefix/git")" = "foreign-git"
           rm -rf "$stage"

@@ -22,7 +22,7 @@ use crate::{
     },
     sys::{
         be_u16, be_u32, cache_root_dir, le_u32, open_private_ro, path_from_os_bytes,
-        read_bounded_regular_file, user_home_dir,
+        read_bounded_regular_file, strip_win_verbatim, user_home_dir,
     },
 };
 
@@ -251,7 +251,7 @@ impl RepoContext {
                 return None;
             }
         }
-        let canon_base = fs::canonicalize(&base).ok()?;
+        let canon_base = strip_win_verbatim(fs::canonicalize(&base).ok()?);
 
         let (git_dir, worktree_root) =
             match git_dir_override.cloned().or_else(|| env::var_os("GIT_DIR")) {
@@ -265,14 +265,15 @@ impl RepoContext {
                     ceilings_allow_discovery(&canon_base, wt.as_deref().unwrap_or(gd))
                 })?,
             };
+        let worktree_root = worktree_root.map(strip_win_verbatim);
 
         let common_raw = resolve_common_dir(&git_dir);
         let same_common = common_raw == git_dir;
-        let git_canon = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+        let git_canon = strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or(git_dir));
         let common_canon = if same_common || common_raw == git_canon {
             git_canon.clone()
         } else {
-            fs::canonicalize(&common_raw).unwrap_or(common_raw)
+            strip_win_verbatim(fs::canonicalize(&common_raw).unwrap_or(common_raw))
         };
 
         cfg.index_off |= hydrate_odb && history_overridden_loose(&common_canon);
@@ -449,6 +450,11 @@ impl RepoContext {
     #[inline]
     pub fn dircache_bytes_match_clean_tree(bytes: &[u8], expected_tree: &Oid20) -> bool {
         dircache_entries_match_tree(bytes, expected_tree) && dircache_checksum_ok(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn dircache_entries_match_clean_tree(bytes: &[u8], expected_tree: &Oid20) -> bool {
+        dircache_entries_match_tree(bytes, expected_tree)
     }
 
     #[inline]
@@ -634,7 +640,7 @@ impl RepoContext {
                 || check(&self.git_dir.join("info/attributes"), false)
                 || wt_root.is_some_and(|wt| check(&wt.join(".gitattributes"), false))
                 || self.any_dircache_gitattributes(|wt_file| {
-                    check(wt_file, wt_root.is_none_or(|r| wt_file != r.join(".gitattributes")))
+                    check(wt_file, wt_root.is_none_or(|r| wt_file.parent() != Some(r)))
                 })
             {
                 return true;
@@ -1419,7 +1425,7 @@ fn ceilings_allow_discovery(cwd: &Path, found: &Path) -> bool {
             if !entry.is_absolute() {
                 return true;
             }
-            match fs::canonicalize(&entry) {
+            match fs::canonicalize(&entry).map(strip_win_verbatim) {
                 Ok(ceil) => {
                     ceil == cwd
                         || !cwd.starts_with(&ceil)
@@ -1793,7 +1799,7 @@ pub(super) fn apply_git_context(cmd: &mut Command, global_args: &[OsString], wor
         let b = a.as_encoded_bytes();
         b == b"-C" || b == b"--git-dir" || b.starts_with(b"--git-dir=")
     }) {
-        cmd.arg("-C").arg(work_base);
+        cmd.arg("-C").arg(strip_win_verbatim(work_base.to_path_buf()));
     }
     cmd.args(global_args);
 }

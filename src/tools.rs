@@ -14,7 +14,7 @@ use crate::{
     sys::{
         atomic_replace_file, atomic_write_private, cache_root_dir, create_private_dir_all,
         heal_cache_permissions, is_removable_mount_path, open_private_ro, open_private_rw,
-        user_home_dir,
+        strip_win_verbatim, user_home_dir,
     },
 };
 use std::{
@@ -164,7 +164,8 @@ fn run_doctor(git_bin: &Path, t: &MetaTarget) -> i32 {
     if let Some(root) = cache_root_dir() {
         println!("  cache directory  : {} (external; never touches .git)", root.display());
     }
-    let exe = env::current_exe().and_then(fs::canonicalize).unwrap_or_default();
+    let exe =
+        env::current_exe().and_then(fs::canonicalize).map(strip_win_verbatim).unwrap_or_default();
     println!("  auto-update      : {}", crate::self_update::doctor_autoupdate_summary(&exe));
     let Some(repo) = resolve_target_repo(git_bin, t) else {
         let m = "not inside a Git repository (or custom GIT_COMMON_DIR/ceiling active)";
@@ -353,7 +354,7 @@ fn run_subproc(bin: &Path, args: &[OsString], gb: Option<&Path>, rf: Option<&Pat
                 break r;
             }
         };
-        std::mem::forget(child);
+        drop(child);
         if rc < 0 {
             return None;
         }
@@ -632,7 +633,7 @@ fn is_any_zgit_shim(p: &Path) -> bool {
 }
 
 fn is_active_zgit_shim(shim: &Path, self_exe: &Path) -> bool {
-    let same_canon = fs::canonicalize(shim).is_ok_and(|t| t == self_exe);
+    let same_canon = fs::canonicalize(shim).map(strip_win_verbatim).is_ok_and(|t| t == self_exe);
     #[cfg(not(windows))]
     return same_canon;
     #[cfg(windows)]
@@ -691,7 +692,9 @@ fn install_agent_shim(bin: &Path, exe: &Path, git_nm: &str, zgit_nm: &str) -> Re
 }
 
 fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
-    let Ok(self_exe) = env::current_exe().and_then(fs::canonicalize) else { return 1 };
+    let Ok(self_exe) = env::current_exe().and_then(fs::canonicalize).map(strip_win_verbatim) else {
+        return 1;
+    };
     let local_bin = if let Some(custom) = env::var_os("ZGIT_INSTALL_DIR").filter(|v| !v.is_empty())
     {
         let p = PathBuf::from(custom);
@@ -708,7 +711,8 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
     };
     let (git_name, zgit_name) =
         if cfg!(windows) { ("git.exe", "zgit.exe") } else { ("git", "zgit") };
-    let canon_or_self = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon_or_self =
+        |p: &Path| strip_win_verbatim(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let (canon_local, canon_stock) =
         (canon_or_self(&local_bin), git_bin.parent().map(canon_or_self));
     let local_bin_ahead = env::var_os("PATH").is_some_and(|p| {
@@ -988,7 +992,7 @@ fn cache_warm(git_bin: &Path, dirs: Vec<OsString>) -> i32 {
     };
     let (mut repos, mut deep_repos, mut used_zenfind) = (Vec::new(), Vec::new(), false);
     for t in targets {
-        let Ok(canon) = fs::canonicalize(&t) else {
+        let Ok(canon) = fs::canonicalize(&t).map(strip_win_verbatim) else {
             eprintln!("zgit: skipping missing path {}", t.display());
             continue;
         };

@@ -112,14 +112,20 @@ jobs:
           if [ "${{ matrix.target }}" != "aarch64-apple-darwin" ] || [ "$(uname -m)" = "arm64" ]; then
             cargo test --locked --release --target ${{ matrix.target }} --test cross_platform_parity
           fi
-      - name: Verify linkage, ad-hoc signature, & package release archive
+      - name: Compute release stage name
+        id: meta
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-dryrun"
           fi
-          STAGE="zengit-${VERSION}-${{ matrix.target }}"
+          echo "stage=zengit-${VERSION}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+      - name: Verify linkage, ad-hoc signature, & package release archive
+        shell: bash
+        env:
+          STAGE: ${{ steps.meta.outputs.stage }}
+        run: |
           mkdir -p "$STAGE/docs" "$STAGE/skills/zengit" "$STAGE/.agents/skills/zengit"
           cp README.md COPYING LICENSE-MIT UNLICENSE CHANGELOG.md SECURITY.md AI_POLICY.md "$STAGE/"
           cp docs/BENCHMARKS.md docs/ARCHITECTURE.md "$STAGE/docs/"
@@ -150,7 +156,7 @@ jobs:
             if command -v 7z >/dev/null 2>&1; then
               7z a "${STAGE}.zip" "$STAGE"
             else
-              powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
+              STAGE="$STAGE" powershell.exe -NoProfile -Command 'Compress-Archive -Path $env:STAGE -DestinationPath ($env:STAGE + ".zip") -Force'
             fi
             (sha256sum "${STAGE}.zip" 2>/dev/null || shasum -a 256 "${STAGE}.zip") | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.zip.sha256"
           else

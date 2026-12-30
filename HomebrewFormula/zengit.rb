@@ -46,14 +46,30 @@ class Zengit < Formula
   test do
     repo = testpath/"sample-repo"
     repo.mkpath
-    system "git", "-C", repo, "init", "-q"
+    system "git", "-C", repo, "init", "-q", "-b", "main"
     system "git", "-C", repo, "config", "user.email", "test@example.com"
     system "git", "-C", repo, "config", "user.name", "ZenGit Test"
+    system "git", "-C", repo, "config", "commit.gpgsign", "false"
     (repo/"lib.rs").write("pub fn needle_alpha_token() -> u32 { 42 }\n")
     system "git", "-C", repo, "add", "lib.rs"
     system "git", "-C", repo, "commit", "-q", "-m", "initial"
+    (repo/"lib.rs").write("pub fn needle_beta_token() -> u32 { 43 }\n")
+    system "git", "-C", repo, "add", "lib.rs"
+    system "git", "-C", repo, "commit", "-q", "-m", "second"
+    # `testpath` on macOS is `/private/tmp/...`, which zgit treats as a RAM disk and therefore
+    # never persists a `.zgidx` index for. Assert only stock-parity behaviour here; the full
+    # indexed `log -S` path is covered by the CI differential suite.
     ENV["ZGIT_CACHE_DIR"] = (testpath/"cache").to_s
-    assert_match "initial", shell_output("#{bin}/zgit -C #{repo} log --oneline -S needle_alpha_token")
     assert_match "zgit", shell_output("#{bin}/zgit --zgit-version")
+    head = shell_output("#{bin}/zgit -C #{repo} rev-parse HEAD").strip
+    assert_match(/\A[0-9a-f]{40}\z/, head)
+    assert_equal "second", shell_output("#{bin}/zgit -C #{repo} show -s --format=%s HEAD").strip
+    assert_equal "initial", shell_output("#{bin}/zgit -C #{repo} log -n 1 --format=%s HEAD~1").strip
+    assert_equal shell_output("git -C #{repo} rev-parse HEAD"),
+                 shell_output("#{bin}/zgit -C #{repo} rev-parse HEAD")
+    assert_equal shell_output("git -C #{repo} show -s HEAD"),
+                 shell_output("#{bin}/zgit -C #{repo} show -s HEAD")
+    assert_equal shell_output("git -C #{repo} log -n 1"),
+                 shell_output("#{bin}/zgit -C #{repo} log -n 1")
   end
 end

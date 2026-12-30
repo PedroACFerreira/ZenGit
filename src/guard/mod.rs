@@ -55,7 +55,7 @@ pub fn set_unconfirmed_launcher_seen(tagged: Option<OsString>) {
 
 #[cfg(unix)]
 extern "C" fn record_signal(sig: libc::c_int) {
-    FORWARDED_SIGNAL.store(sig, AtomicOrdering::Relaxed);
+    FORWARDED_SIGNAL.store(sig, AtomicOrdering::Release);
 }
 
 static CHILD_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -91,6 +91,8 @@ fn cfg_pre_exec_tty(cmd: &mut Command, own_pgrp: bool, r_int: bool, r_quit: bool
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let expected_ppid = libc::getpid();
         cmd.pre_exec(move || {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             libc::signal(libc::SIGCHLD, libc::SIG_DFL);
@@ -105,7 +107,12 @@ fn cfg_pre_exec_tty(cmd: &mut Command, own_pgrp: bool, r_int: bool, r_quit: bool
                 let _ = libc::setpgid(0, 0);
             }
             #[cfg(target_os = "linux")]
-            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != expected_ppid {
+                    libc::_exit(143);
+                }
+            }
             Ok(())
         });
     }
@@ -293,41 +300,61 @@ pub(super) fn should_restore_tty_sigs() -> bool {
 }
 
 #[cfg(unix)]
+unsafe fn set_sigaction(
+    sig: libc::c_int,
+    handler: libc::sighandler_t,
+    old: Option<&mut libc::sigaction>,
+) -> bool {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let old_ptr = old.map_or(std::ptr::null_mut(), |o| o as *mut libc::sigaction);
+        libc::sigaction(sig, &sa, old_ptr) == 0
+    }
+}
+
+#[cfg(unix)]
 pub(super) fn install_supervisor_signal_handlers(own_pgrp: bool) -> (bool, bool) {
     let (parent_ignored_int, parent_ignored_quit) = orig_tty_sigs_ignored();
-    FORWARDED_SIGNAL.store(0, AtomicOrdering::Relaxed);
+    FORWARDED_SIGNAL.store(0, AtomicOrdering::Release);
     let h = record_signal as *const () as libc::sighandler_t;
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         if !signal_is_ignored(sig) {
-            unsafe { libc::signal(sig, h) };
+            unsafe { set_sigaction(sig, h, None) };
         }
     }
     if !parent_ignored_int {
         // Ignore `SIGINT`/`SIGQUIT` in `zgit` when sharing a controlling TTY foreground group (`!own_pgrp`).
-        unsafe { libc::signal(libc::SIGINT, if own_pgrp { h } else { libc::SIG_IGN }) };
+        unsafe { set_sigaction(libc::SIGINT, if own_pgrp { h } else { libc::SIG_IGN }, None) };
     }
     if !own_pgrp && !parent_ignored_quit {
-        unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+        unsafe { set_sigaction(libc::SIGQUIT, libc::SIG_IGN, None) };
     }
     (parent_ignored_int, parent_ignored_quit)
 }
 
 #[cfg(unix)]
 pub(crate) struct CompanionSignalGuard {
-    prev: [(libc::c_int, libc::sighandler_t); 4],
+    prev: [(libc::c_int, Option<libc::sigaction>); 4],
 }
 
 #[cfg(unix)]
 impl CompanionSignalGuard {
     pub(crate) fn arm() -> Self {
-        FORWARDED_SIGNAL.store(0, AtomicOrdering::Relaxed);
+        FORWARDED_SIGNAL.store(0, AtomicOrdering::Release);
         let h = record_signal as *const () as libc::sighandler_t;
         let prev = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT].map(|sig| {
             if signal_is_ignored(sig) {
-                (sig, libc::SIG_IGN)
+                (sig, None)
             } else {
-                let old = unsafe { libc::signal(sig, h) };
-                (sig, if old == libc::SIG_ERR { libc::SIG_DFL } else { old })
+                let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                if unsafe { set_sigaction(sig, h, Some(&mut old)) } {
+                    (sig, Some(old))
+                } else {
+                    (sig, None)
+                }
             }
         });
         Self { prev }
@@ -337,9 +364,9 @@ impl CompanionSignalGuard {
 #[cfg(unix)]
 impl Drop for CompanionSignalGuard {
     fn drop(&mut self) {
-        for &(sig, old) in &self.prev {
-            if old != libc::SIG_IGN {
-                unsafe { libc::signal(sig, old) };
+        for &(sig, ref old_opt) in &self.prev {
+            if let Some(old) = old_opt {
+                unsafe { libc::sigaction(sig, old, std::ptr::null_mut()) };
             }
         }
         let pending = take_forwarded_signal();
@@ -588,6 +615,7 @@ fn supervise(
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
+        target_os = "netbsd",
         target_os = "dragonfly"
     ))]
     let child_pidfd = orphan::open_kqueue_proc_exit(pid).ok();
@@ -596,6 +624,7 @@ fn supervise(
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
+        target_os = "netbsd",
         target_os = "dragonfly"
     )))]
     let child_pidfd: Option<libc::c_int> = None;
@@ -877,7 +906,7 @@ pub(super) fn term_grace(ch: &mut Child, (pid, pg): (libc::pid_t, bool), sig: i3
 #[cfg(unix)]
 pub(super) fn reraise_fatal_signal(sig: libc::c_int) -> ! {
     unsafe {
-        libc::signal(sig, libc::SIG_DFL);
+        set_sigaction(sig, libc::SIG_DFL, None);
         let mut mask: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, sig);
@@ -899,7 +928,7 @@ pub(super) fn propagate_exit_status(status: ExitStatus) -> i32 {
             unsafe {
                 libc::prctl(libc::PR_SET_DUMPABLE, 0);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(all(unix, not(target_os = "linux")))]
             unsafe {
                 let _ =
                     libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 });
@@ -912,14 +941,31 @@ pub(super) fn propagate_exit_status(status: ExitStatus) -> i32 {
 
 #[cfg(unix)]
 pub(crate) fn wait_fd_writable(fd: i32) -> bool {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-    (unsafe { libc::poll(&mut pfd, 1, -1) >= 0 })
-        || io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    loop {
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            return FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) == 0;
+        }
+        return false;
+    }
 }
 
 #[cfg(unix)]
 pub fn write_all_patient<W: Write>(w: &mut W, mut buf: &[u8], fd: i32) -> io::Result<()> {
     while !buf.is_empty() {
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         match w.write(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
             Ok(n) => {
@@ -928,8 +974,19 @@ pub fn write_all_patient<W: Write>(w: &mut W, mut buf: &[u8], fd: i32) -> io::Re
                 }
                 buf = &buf[n..];
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait_fd_writable(fd) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !wait_fd_writable(fd) {
+                    if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
+                    return Err(e);
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -939,10 +996,24 @@ pub fn write_all_patient<W: Write>(w: &mut W, mut buf: &[u8], fd: i32) -> io::Re
 #[cfg(unix)]
 pub fn flush_patient<W: Write>(w: &mut W, fd: i32) -> io::Result<()> {
     loop {
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         match w.flush() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait_fd_writable(fd) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !wait_fd_writable(fd) {
+                    if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
+                    return Err(e);
+                }
+            }
             Err(e) => return Err(e),
         }
     }

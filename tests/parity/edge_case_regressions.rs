@@ -1654,3 +1654,150 @@ fn wave2_telemetry_fastpaths_and_audit_regressions() {
     }
     let _ = fs::remove_dir_all(&rt_dir);
 }
+
+#[test]
+fn round3_whole_repo_audit_regressions() {
+    // 1. Bare `show` / `--no-pager show` parity: populated repo, fresh unborn repo, and non-repo.
+    //    Stock `git` exits 128 in the last two cases; a 134 (SIGABRT) is the P0 index OOB crash.
+    {
+        let r = TempRepo::new("r3_show_populated");
+        r.write_file("f.txt", b"1\n2\n3\n4\n5\n");
+        r.commit_all("root");
+        r.write_file("f.txt", b"1\n2\n3\n4\n5\nsix\n");
+        r.commit_all("second");
+        r.rebuild();
+        r.par_all(&[
+            &["show"],
+            &["--no-pager", "show"],
+            &["show", "HEAD"],
+            &["--no-pager", "show", "-s", "--format=%H|%s", "HEAD"],
+        ]);
+
+        let unborn = scratch_dir("r3_show_unborn");
+        git_in_ok(&unborn, &["init", "-q", "-b", "main"]);
+        let ucache = unborn.join("_cache");
+        fs::create_dir_all(&ucache).unwrap();
+        for q in [&["show"][..], &["--no-pager", "show"]] {
+            assert_eq!(git_in(&unborn, q, &[]).status.code(), Some(128), "stock git {q:?}");
+            assert_dir_parity(&unborn, &ucache, q, &[]);
+        }
+
+        let nonrepo = scratch_dir("r3_show_nonrepo");
+        for q in [&["show"][..], &["--no-pager", "show"]] {
+            assert_eq!(git_in(&nonrepo, q, &[]).status.code(), Some(128), "stock git {q:?}");
+            assert_dir_parity(&nonrepo, &ucache, q, &[]);
+        }
+        let _ = fs::remove_dir_all(&unborn);
+        let _ = fs::remove_dir_all(&nonrepo);
+    }
+
+    // 2. Opus P1-1: `log -L` topological order across criss-crossing merges.
+    {
+        let r = TempRepo::new("r3_log_l_crisscross");
+        r.write_file("f.txt", b"1\n2\n3\n4\n5\n");
+        r.git_ok(&["add", "-A"]);
+        r.commit_dated("T", "1700000000 +0000", &[], &[]);
+
+        r.git_ok(&["checkout", "-q", "-b", "br_a"]);
+        r.write_file("f.txt", b"1\n2\n3\n4\na1\n");
+        r.git_ok(&["add", "-A"]);
+        r.commit_dated("a1", "1700000010 +0000", &[], &[]);
+
+        r.git_ok(&["checkout", "-q", "main"]);
+        r.write_file("f.txt", b"m1\n2\n3\n4\n5\n");
+        r.git_ok(&["add", "-A"]);
+        r.commit_dated("m1", "1700000020 +0000", &[], &[]);
+        let m1 = git_in(
+            &r.root,
+            &["merge", "-q", "--no-ff", "br_a", "-m", "M1"],
+            &[("GIT_AUTHOR_DATE", "1700000030 +0000"), ("GIT_COMMITTER_DATE", "1700000030 +0000")],
+        );
+        assert!(m1.status.success(), "M1 merge failed: {}", String::from_utf8_lossy(&m1.stderr));
+
+        r.git_ok(&["checkout", "-q", "-b", "br_b", "br_a"]);
+        r.write_file("other.txt", b"b1\n");
+        r.git_ok(&["add", "-A"]);
+        r.commit_dated("b1", "1700000040 +0000", &[], &[]);
+        let mb = git_in(
+            &r.root,
+            &["merge", "-q", "--no-ff", "main", "-m", "M_b"],
+            &[("GIT_AUTHOR_DATE", "1700000050 +0000"), ("GIT_COMMITTER_DATE", "1700000050 +0000")],
+        );
+        assert!(mb.status.success(), "M_b merge failed: {}", String::from_utf8_lossy(&mb.stderr));
+
+        r.git_ok(&["checkout", "-q", "main"]);
+        let m2 = git_in(
+            &r.root,
+            &["merge", "-q", "--no-ff", "br_b", "-m", "M2"],
+            &[("GIT_AUTHOR_DATE", "1700000060 +0000"), ("GIT_COMMITTER_DATE", "1700000060 +0000")],
+        );
+        assert!(m2.status.success(), "M2 merge failed: {}", String::from_utf8_lossy(&m2.stderr));
+
+        r.rebuild();
+        // Limit the walk to the first-parent line so `-2` is a meaningful truncation.
+        let full = r.git_stdout(&["log", "-L1,5:f.txt", "-s", "--format=%s"]);
+        assert!(!full.trim().is_empty(), "log -L should report history");
+        r.par(&["log", "-L1,5:f.txt", "-s", "--format=%s", "-2"]);
+        r.par(&["log", "-L1,5:f.txt", "-s", "--format=%s"]);
+        r.par(&["log", "-L1,5:f.txt", "--format=%H|%s", "-1"]);
+    }
+
+    // 3. Opus P1-2: `reftable` root ref `FOO_HEAD` vs branch `FOO_HEAD` (ambiguous refname).
+    {
+        let rt = scratch_dir("r3_reftable_foo_head");
+        let repo = rt.join("repo");
+        let cache = rt.join("cache");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let init = git_in(&repo, &["init", "-q", "--ref-format=reftable", "-b", "main"], &[]);
+        if init.status.success() {
+            git_in_ok(&repo, &["config", "user.name", "ZenGit Test"]);
+            git_in_ok(&repo, &["config", "user.email", "test@zengit.dev"]);
+            git_in_ok(&repo, &["config", "commit.gpgsign", "false"]);
+            for k in 0..3 {
+                fs::write(repo.join("f.txt"), format!("v{k}\n")).unwrap();
+                git_in_ok(&repo, &["add", "f.txt"]);
+                git_in_ok(&repo, &["commit", "-q", "-m", &format!("c{k}")]);
+            }
+            git_in_ok(&repo, &["update-ref", "FOO_HEAD", "HEAD~1"]);
+            git_in_ok(&repo, &["branch", "FOO_HEAD", "HEAD~2"]);
+            assert!(zgit_in(&repo, &cache, &["--rebuild-index"], &[]).status.success());
+            for q in [
+                &["rev-list", "--count", "FOO_HEAD"][..],
+                &["show", "-s", "--format=%H", "FOO_HEAD"],
+                &["rev-parse", "FOO_HEAD"],
+                &["rev-parse", "HEAD"],
+            ] {
+                assert_dir_parity(&repo, &cache, q, &[]);
+            }
+        }
+        let _ = fs::remove_dir_all(&rt);
+    }
+
+    // 4. Linear exact-file `log` and directory-path fallback.
+    {
+        let r = TempRepo::new("r3_linear_path_log");
+        for i in 1..=40 {
+            r.write_file("sub/lin.txt", format!("l{i}\n").as_bytes());
+            r.write_file(&format!("other_{i}.txt"), format!("o{i}\n").as_bytes());
+            r.commit_all(&format!("lin{i}"));
+        }
+        r.rebuild();
+        r.assert_route(&["log", "--oneline", "--", "sub/lin.txt"], "accelerated-log");
+        r.par(&["log", "--oneline", "--", "sub/lin.txt"]);
+        r.par(&["log", "-3", "--format=%h|%ad|%s", "--", "sub/lin.txt"]);
+        r.par(&["log", "-2", "--oneline", "--", "sub"]);
+        r.par(&["log", "--oneline", "-S", "l39", "--", "sub/lin.txt"]);
+
+        // 5. Path-scoped `diff` parity plus invalidation after an edit.
+        r.write_file("sub/lin.txt", b"l1\nEDITED_LINE\n");
+        r.par(&["diff", "--", "sub/lin.txt"]);
+        r.par(&["diff", "HEAD", "--", "sub/lin.txt"]);
+        r.write_file("sub/lin.txt", b"l1\nSECOND_EDIT\n");
+        r.par(&["diff", "--", "sub/lin.txt"]);
+        r.par(&["diff", "HEAD", "--", "sub/lin.txt"]);
+        r.git_ok(&["checkout", "-q", "--", "sub/lin.txt"]);
+        r.par(&["diff", "--", "sub/lin.txt"]);
+        r.par(&["diff", "HEAD", "--", "sub/lin.txt"]);
+    }
+}

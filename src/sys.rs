@@ -104,11 +104,59 @@ pub(crate) fn path_from_os_bytes(raw: &[u8]) -> Option<PathBuf> {
     std::str::from_utf8(raw).ok().map(PathBuf::from)
 }
 
+/// Strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes returned by `fs::canonicalize` whenever
+/// the resulting UTF-16 path fits under `MAX_PATH - 12` (`248` code units).
+#[cfg(windows)]
+pub(crate) fn strip_win_verbatim(p: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_LO: [u16; 4] = [b'u' as u16, b'n' as u16, b'c' as u16, b'\\' as u16];
+    const UNC_HI: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+    let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+    if !wide.starts_with(&VERBATIM) {
+        return p;
+    }
+    let rest = &wide[4..];
+    if rest.len() >= 4
+        && rest[..4].iter().zip(&UNC_LO).zip(&UNC_HI).all(|((&w, &lo), &hi)| w == lo || w == hi)
+    {
+        let tail = &rest[4..];
+        if 2 + tail.len() < 248 {
+            let mut out = Vec::with_capacity(2 + tail.len());
+            out.push(b'\\' as u16);
+            out.push(b'\\' as u16);
+            out.extend_from_slice(tail);
+            return PathBuf::from(std::ffi::OsString::from_wide(&out));
+        }
+        return p;
+    }
+    if rest.len() >= 3
+        && ((rest[0] >= b'A' as u16 && rest[0] <= b'Z' as u16)
+            || (rest[0] >= b'a' as u16 && rest[0] <= b'z' as u16))
+        && rest[1] == b':' as u16
+        && rest[2] == b'\\' as u16
+        && rest.len() < 248
+    {
+        return PathBuf::from(std::ffi::OsString::from_wide(rest));
+    }
+    p
+}
+
+#[cfg(not(windows))]
+#[inline]
+pub(crate) fn strip_win_verbatim(p: PathBuf) -> PathBuf {
+    p
+}
+
 pub(crate) fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = open_nonblocking_ro(p).and_then(|f| f.metadata()) else { return false };
     #[cfg(unix)]
     {
-        meta.is_file() && (meta.mode() & 0o111) != 0
+        use std::os::unix::ffi::OsStrExt;
+        meta.is_file()
+            && (meta.mode() & 0o111) != 0
+            && std::ffi::CString::new(p.as_os_str().as_bytes())
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 })
     }
     #[cfg(not(unix))]
     meta.is_file()
@@ -207,26 +255,47 @@ pub(crate) fn open_private_temp(target: &Path, tag: &str) -> io::Result<(File, P
 
 /// Atomically replaces `target` with `staged`, falling back on Windows to a `.retire.` rename-aside.
 pub(crate) fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(staged, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && target.exists() => {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let retired = target.with_extension(format!("retire.{}.{seq}", std::process::id()));
-            let _ = fs::remove_file(&retired);
-            fs::rename(target, &retired)?;
+    #[cfg(not(windows))]
+    {
+        fs::rename(staged, target)
+    }
+    #[cfg(windows)]
+    {
+        let is_win_busy = |e: &io::Error| {
+            e.kind() == ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32))
+        };
+        let mut last_err = match fs::rename(staged, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_win_busy(&e) => e,
+            Err(e) => return Err(e),
+        };
+        for delay_ms in [1u64, 3, 7] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
             match fs::rename(staged, target) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&retired);
-                    Ok(())
-                }
-                Err(re) => {
-                    let _ = fs::rename(&retired, target);
-                    Err(re)
-                }
+                Ok(()) => return Ok(()),
+                Err(e) if is_win_busy(&e) => last_err = e,
+                Err(e) => return Err(e),
             }
         }
-        Err(e) => Err(e),
+        if !target.exists() {
+            return Err(last_err);
+        }
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let retired = target.with_extension(format!("retire.{}.{seq}", std::process::id()));
+        let _ = fs::remove_file(&retired);
+        fs::rename(target, &retired)?;
+        match fs::rename(staged, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(&retired);
+                Ok(())
+            }
+            Err(re) => {
+                if !target.exists() {
+                    let _ = fs::rename(&retired, target);
+                }
+                Err(re)
+            }
+        }
     }
 }
 
@@ -303,20 +372,35 @@ pub(crate) fn write_all_at_file(file: &File, buf: &[u8], offset: u64) -> io::Res
     }
 }
 
-/// Marks descriptors `>= 3` close-on-exec, so the updater never holds a caller's pipe open. Closing
-/// them outright would break Rust's exec-error pipe. Async-signal-safe.
+/// Marks descriptors `>= first_fd` close-on-exec, so detached background children never hold a
+/// caller's pipes open while preserving Rust's internal exec-error pipe across `pre_exec`.
+/// Async-signal-safe.
 #[cfg(unix)]
-pub(crate) unsafe fn mark_inherited_fds_cloexec() {
+pub(crate) unsafe fn close_extra_fds_from(first_fd: libc::c_int) {
     unsafe {
         #[cfg(target_os = "linux")]
-        if libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, u32::MAX, 4 as libc::c_uint) == 0
+        if libc::syscall(
+            libc::SYS_close_range,
+            first_fd.max(0) as libc::c_uint,
+            u32::MAX as libc::c_uint,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) == 0
+        {
+            return;
+        }
+        #[cfg(target_os = "freebsd")]
+        if libc::close_range(
+            first_fd.max(0) as libc::c_uint,
+            u32::MAX as libc::c_uint,
+            libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+        ) == 0
         {
             return;
         }
         let mut rl = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
         let known = libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0;
-        let upper = if known { rl.rlim_cur.min(4096) as libc::c_int } else { 1024 };
-        for fd in 3..upper {
+        let upper = if known { rl.rlim_cur.min(65_536) as libc::c_int } else { 1024 };
+        for fd in first_fd.max(0)..upper {
             let fl = libc::fcntl(fd, libc::F_GETFD);
             if fl >= 0 && (fl & libc::FD_CLOEXEC) == 0 {
                 let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
@@ -351,6 +435,7 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
         b"rename-warns",
         b"stock-git-bins",
         b"stats.bin",
+        b"autoupdate",
         b"autoupdate.stamp",
         b"autoupdate.lock",
     ];
@@ -398,6 +483,10 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let m = fs::symlink_metadata(dir)?;
+        if !m.is_dir() || m.file_type().is_symlink() || m.uid() != euid() {
+            return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted private directory"));
+        }
         heal_dir_0700(dir, 0o777, 0o700);
         Ok(())
     }

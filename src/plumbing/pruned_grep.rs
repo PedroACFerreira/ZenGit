@@ -270,7 +270,7 @@ pub(super) fn try_accel_log_line_range(
     let out = (|| -> Option<i32> {
         let (stop_cid, start_cid, base_prefix) = resolve_fp_jump_revs(&mapped, &repo, rev_str)?;
         let (jumped_cid, hit_stop_anc) =
-            mapped.jump_untouched_p0_chain_with_stop(start_cid, stop_cid, &ps)?;
+            mapped.jump_untouched_p0_chain_no_merges(start_cid, stop_cid, &ps)?;
         if hit_stop_anc {
             (!std::io::stdout().is_terminal()).then_some(())?;
             let start_oid = mapped.checked_oid_at(start_cid)?;
@@ -400,7 +400,8 @@ pub(super) fn try_accel_git_grep(
     } else {
         &pos_rel_indices[..]
     };
-    (rev_rel_indices.len() >= 2).then_some(())?;
+    (rev_rel_indices.len() >= 2 || (rev_rel_indices.len() == 1 && post_dd.is_empty()))
+        .then_some(())?;
 
     let repo = sp.resolve_trusted_repo(bin)?;
     if repo.cfg.passthrough_only
@@ -415,6 +416,9 @@ pub(super) fn try_accel_git_grep(
         return None;
     }
     let mapped = open_index_or_autowarm(bin, &repo)?;
+    if rev_rel_indices.len() == 1 && mapped.num_commits() < 1024 {
+        return None;
+    }
 
     let eff_mode = cli_mode
         .or_else(|| repo.cfg.grep_pattern_type.filter(|&m| m != 0))

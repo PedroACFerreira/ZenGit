@@ -465,18 +465,18 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
         }
         drop(lock_file);
 
-        let Ok(exe) = env::current_exe() else { return };
+        let Ok(exe) = env::current_exe().map(crate::sys::strip_win_verbatim) else { return };
         let mut cmd = Command::new(exe);
         crate::guard::scrub_internal_zgit_env(&mut cmd);
-        cmd.env("ZGIT_GIT_BIN", git_bin)
+        cmd.env("ZGIT_GIT_BIN", crate::sys::strip_win_verbatim(git_bin.to_path_buf()))
             .env("ZGIT_AUTOWARM_CHILD", "1")
             .env("ZGIT_NO_AUTOWARM", "1")
             .env("ZGIT_NO_STATS", "1")
             .env_remove("ZGIT_FORCE_AUTOWARM");
         if repo.worktree_root.is_some() {
-            cmd.arg("-C").arg(&repo.work_base);
+            cmd.arg("-C").arg(crate::sys::strip_win_verbatim(repo.work_base.clone()));
         } else {
-            cmd.arg("--git-dir").arg(&repo.git_dir);
+            cmd.arg("--git-dir").arg(crate::sys::strip_win_verbatim(repo.git_dir.clone()));
         }
         cmd.arg("--rebuild-index").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]
@@ -486,31 +486,7 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 crate::guard::restore_file_size_signal();
-                // Mark every inherited descriptor `>= 3` `FD_CLOEXEC` without closing Rust's
-                // internal exec-error pipe before `execve`.
-                #[cfg(target_os = "linux")]
-                let cloexec_done = libc::syscall(
-                    libc::SYS_close_range,
-                    3 as libc::c_uint,
-                    u32::MAX,
-                    4 as libc::c_uint,
-                ) == 0;
-                #[cfg(not(target_os = "linux"))]
-                let cloexec_done = false;
-                if !cloexec_done {
-                    let mut rl = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
-                    let upper = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                        rl.rlim_cur.min(4096) as libc::c_int
-                    } else {
-                        1024
-                    };
-                    for fd in 3..upper {
-                        let fl = libc::fcntl(fd, libc::F_GETFD);
-                        if fl >= 0 && (fl & libc::FD_CLOEXEC) == 0 {
-                            let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-                        }
-                    }
-                }
+                crate::sys::close_extra_fds_from(3);
                 let _ = libc::setsid();
                 let _ = libc::nice(10);
                 #[cfg(target_os = "linux")]

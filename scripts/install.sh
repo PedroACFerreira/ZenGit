@@ -38,7 +38,11 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
-  case "$1" in --prefix=*|--auto-update=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
+  # Bash 3.2 (macOS) crashes on `"${@:2}"` under `set -u` when `$#` is 1, so branch explicitly.
+  case "$1" in
+    --prefix=*|--auto-update=*)
+      if [ "$#" -gt 1 ]; then set -- "${1%%=*}" "${1#*=}" "${@:2}"; else set -- "${1%%=*}" "${1#*=}"; fi ;;
+  esac
   case "$1" in
     --auto)            AUTO_WIRE=1; shift ;;
     --auto-update)     require_opt_val "$@"; AUTO_UPDATE="$2"; AUTO_UPDATE_EXPLICIT=1; shift 2 ;;
@@ -128,7 +132,7 @@ resolve_safe_abs_dir() {
   for _chk in "$norm_dir" "$resolved_dir"; do
     case "$_chk" in
       /) [[ "$strict_mode" == "soft" ]] && return 1; die2 "refusing $label '$raw_dir' (resolves to '/')" ;;
-      /tmp|/tmp/*|/private/tmp|/private/tmp/*|/dev/shm|/dev/shm/*|/run/shm|/run/shm/*)
+      /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/run/shm|/run/shm/*)
         [[ "$strict_mode" == "soft" ]] && return 1
         die2 "refusing $label '$raw_dir' (resolves to '$_chk' under volatile RAM tmpfs)" ;;
     esac
@@ -228,7 +232,12 @@ detect_release_target() {
         aarch64|arm64) printf '%s\n' "aarch64-unknown-linux-musl" "aarch64-unknown-linux-gnu" ;;
       esac ;;
     Darwin)
-      case "$2" in arm64|aarch64) printf '%s\n' "aarch64-apple-darwin" ;; x86_64) printf '%s\n' "x86_64-apple-darwin" ;; esac ;;
+      # Under Rosetta 2 `uname -m` reports x86_64 on Apple Silicon; probe the CPU capability.
+      if [ "$2" = "x86_64" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+        printf '%s\n' "aarch64-apple-darwin"
+      else
+        case "$2" in arm64|aarch64) printf '%s\n' "aarch64-apple-darwin" ;; x86_64) printf '%s\n' "x86_64-apple-darwin" ;; esac
+      fi ;;
   esac
 }
 
@@ -243,11 +252,13 @@ trap 'cleanup_installer_temps; exit 130' INT
 trap 'cleanup_installer_temps; exit 143' TERM
 
 http_download() {
-  local url="$1" dest="$2" max_s="${3:-180}"
+  local url="$1" dest="$2" max_s="${3:-180}" tls=()
+  # Force HTTPS + TLS 1.2+ for network fetches; leave `file://` (and other local schemes) usable.
+  case "$url" in https://*) tls=(--proto '=https' --tlsv1.2) ;; esac
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 15 --max-time "$max_s" "$url" -o "$dest" 2>/dev/null
+    curl -fsSL ${tls[@]+"${tls[@]}"} --connect-timeout 15 --max-time "$max_s" "$url" -o "$dest" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 15 -O "$dest" "$url" 2>/dev/null || wget -q -O "$dest" "$url" 2>/dev/null
+    wget -q --timeout=15 --tries=2 -O "$dest" "$url" 2>/dev/null
   elif command -v fetch >/dev/null 2>&1; then
     fetch -q -T 15 -o "$dest" "$url" 2>/dev/null
   elif [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; then
@@ -259,6 +270,35 @@ http_download() {
 
 can_http_download() {
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || command -v fetch >/dev/null 2>&1 || { [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; }
+}
+
+# Every `tar -tvzf` line must start with a regular-file (`-`) or directory (`d`) mode character,
+# so `l` symlinks, `h` hardlinks, and `b`/`c`/`p` device/FIFO entries are rejected BEFORE extraction.
+tar_listing_is_plain() {
+  local listing="$1" line
+  while IFS= read -r line; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    case "$line" in
+      [-d]*) ;;
+      *) return 1 ;;
+    esac
+  done <<<"$listing"
+  return 0
+}
+
+# `unzip -Z` (zipinfo) prints the Unix mode as its first column: reject `l...` (symlink) entries.
+# Only lines that look like a 10-character mode column are inspected, so the `Archive:`/`N files,`
+# header and footer lines are ignored.
+zipinfo_listing_is_plain() {
+  local listing="$1" line
+  while IFS= read -r line; do
+    [[ "${#line}" -ge 11 && "${line:10:1}" == " " ]] || continue
+    case "${line:0:10}" in
+      [-d]*) ;;
+      [-dlbcps]*) return 1 ;;
+    esac
+  done <<<"$listing"
+  return 0
 }
 
 compute_sha256_hex() {
@@ -296,8 +336,12 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
       if http_download "${_REL_URL}/SHA256SUMS" "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 60; then
         for _tgt in "${_REL_TARGETS[@]}"; do
-          _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n ~ ("^zengit-.+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
+          _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n ~ ("^zengit-[0-9A-Za-z._+-]+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
           [[ -n "$_ARCH_NAME" ]] || continue
+          # Defence in depth: never let an archive name escape the scratch directory.
+          case "$_ARCH_NAME" in
+            */*|*..*) die1 "unsafe archive name '${_ARCH_NAME}' in SHA256SUMS" ;;
+          esac
           if http_download "${_REL_URL}/${_ARCH_NAME}" "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 180; then
             _EXP_SHA="$(awk -v f="$_ARCH_NAME" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n == f) { print tolower($1); exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS")"
             [[ -n "$_EXP_SHA" ]] || die1 "SHA256SUMS missing entry for ${_ARCH_NAME}"
@@ -310,6 +354,9 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
               _ZIP_DONE=0
               if command -v unzip >/dev/null 2>&1 && _ENTRIES="$(unzip -Z -1 "$_ZIP_SRC" 2>/dev/null)"; then
                 "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+                if _MODES="$(unzip -Z "$_ZIP_SRC" 2>/dev/null)" && ! zipinfo_listing_is_plain "$_MODES"; then
+                  die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
+                fi
                 if unzip -q "$_ZIP_SRC" -d "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
               fi
               if [[ "$_ZIP_DONE" -eq 0 ]] && command -v python3 >/dev/null 2>&1; then
@@ -368,12 +415,15 @@ PYZIP
                 if tar -xf "$_ZIP_SRC" -C "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
               fi
               [[ "$_ZIP_DONE" -eq 1 ]] || die1 "corrupt archive or no zip extractor available (unzip, python3, powershell.exe, or bsdtar)"
-              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
+              [[ -z "$(find "$_EXT_DIR" ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
             else
               _ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
-              "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+              "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
+              if _MODES="$(tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null)"; then
+                tar_listing_is_plain "$_MODES" || die1 "unsafe symlink, hardlink, or special entry in ${_ARCH_NAME}"
+              fi
               tar -xzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -C "$_EXT_DIR"
-              [[ -z "$(find "$_EXT_DIR" -maxdepth 3 ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe link or special entry in ${_ARCH_NAME}"
+              [[ -z "$(find "$_EXT_DIR" ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe link or special entry in ${_ARCH_NAME}"
             fi
             _HIT="$(find "$_EXT_DIR" -maxdepth 2 -type f \( -name zgit -o -name 'zgit.exe' \) | head -n 1 || true)"
             if [[ -n "$_HIT" ]]; then

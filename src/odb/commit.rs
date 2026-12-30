@@ -1,7 +1,7 @@
 //! Raw commit header/ident/timestamp parser, `HexOid`, `format_raw_commit_pretty` renderer,
 //! and 64-hop cycle-checked annotated tag peeling.
 
-use std::{fs::File, io::Write as _, path::Path};
+use std::{io::Write as _, path::Path};
 
 use flate2::FlushDecompress;
 
@@ -109,9 +109,20 @@ pub enum CommitMetaText {
 }
 
 #[inline]
-fn parse_tag_target_oid(body: &[u8]) -> Option<Oid20> {
+/// Tag target plus the kind its `type` header promises. Stock `git` dies when the two disagree,
+/// so callers must not peel through such a tag.
+fn parse_tag_target(body: &[u8]) -> Option<(Oid20, ObjKind)> {
     let rest = body.strip_prefix(b"object ")?;
-    (rest.get(40) == Some(&b'\n')).then(|| parse_hex_oid(&rest[..40]))?
+    let oid = parse_hex_oid(rest.get(..40)?)?;
+    let ty = rest[40..].strip_prefix(b"\ntype ")?;
+    let kind = match &ty[..ty.iter().position(|&b| b == b'\n')?] {
+        b"commit" => ObjKind::Commit,
+        b"tree" => ObjKind::Tree,
+        b"blob" => ObjKind::Blob,
+        b"tag" => ObjKind::Tag,
+        _ => return None,
+    };
+    Some((oid, kind))
 }
 
 type StrictIdent<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]);
@@ -508,20 +519,24 @@ impl GitOdb {
 
     /// Peels annotated tag objects (packed or loose) up to 64 hops and extracts the root `tree` OID.
     pub fn peel_to_tree_oid(&self, start_oid: &Oid20) -> Option<Oid20> {
-        let (mut cur, mut tag_hops) = (*start_oid, 0usize);
+        let (mut cur, mut tag_hops, mut declared) = (*start_oid, 0usize, None);
         loop {
             for cg in &self.commit_graphs {
                 if let Some((meta, _)) = cg.lookup_full(&cur) {
-                    return Some(meta.tree);
+                    return declared.is_none_or(|k| k == ObjKind::Commit).then_some(meta.tree);
                 }
             }
             let (kind, buf) = self.read_object(&cur)?;
+            if declared.is_some_and(|k| k != kind) {
+                return None;
+            }
             match kind {
                 ObjKind::Commit => return Some(parse_commit_full(&buf)?.tree),
                 ObjKind::Tree => return Some(cur),
                 ObjKind::Tag if tag_hops < 64 => {
                     tag_hops += 1;
-                    cur = parse_tag_target_oid(&buf)?;
+                    let (next, next_kind) = parse_tag_target(&buf)?;
+                    (cur, declared) = (next, Some(next_kind));
                 }
                 _ => return None,
             }
@@ -530,15 +545,18 @@ impl GitOdb {
 
     /// Peels annotated tag objects (packed or loose) with a 64-hop exact cycle guard.
     pub fn peel_any_tag(&self, start_oid: &Oid20) -> Option<Oid20> {
-        let mut cur = *start_oid;
+        let (mut cur, mut declared) = (*start_oid, None);
         let mut seen: Vec<Oid20> = Vec::with_capacity(8);
         for _ in 0..64usize {
             for cg in &self.commit_graphs {
                 if cg.lookup_full(&cur).is_some() {
-                    return Some(cur);
+                    return declared.is_none_or(|k| k == ObjKind::Commit).then_some(cur);
                 }
             }
             let (kind, buf) = self.read_object(&cur)?;
+            if declared.is_some_and(|k| k != kind) {
+                return None;
+            }
             if kind != ObjKind::Tag {
                 return Some(cur);
             }
@@ -546,7 +564,8 @@ impl GitOdb {
                 return None;
             }
             seen.push(cur);
-            cur = parse_tag_target_oid(&buf)?;
+            let (next, next_kind) = parse_tag_target(&buf)?;
+            (cur, declared) = (next, Some(next_kind));
         }
         None
     }
@@ -667,20 +686,27 @@ pub fn peel_loose_tag_oid(common_git_dir: &Path, start_oid: &Oid20) -> Oid20 {
     peel_tag_oid_with_odb(common_git_dir, start_oid, &mut None)
 }
 
+/// Best-effort tag peeling. A tag whose `type` header contradicts its target is returned unpeeled,
+/// so callers' own commit lookups fail and defer to stock `git`'s error.
 pub fn peel_tag_oid_with_odb(
     common_git_dir: &Path,
     start_oid: &Oid20,
     odb_slot: &mut Option<Option<GitOdb>>,
 ) -> Oid20 {
-    let mut cur = *start_oid;
+    let (mut cur, mut declared) = (*start_oid, None);
     let obj_root = common_git_dir.join("objects");
     for _ in 0..8 {
-        let Ok(mut f) = File::open(loose_obj_path(&obj_root, &cur)) else {
+        let Ok(mut f) = crate::sys::open_nonblocking_ro(&loose_obj_path(&obj_root, &cur)) else {
             let odb_opt = odb_slot.get_or_insert_with(|| GitOdb::open_fast(common_git_dir));
-            if let Some(odb) = odb_opt.as_ref()
-                && let Some(peeled) = odb.peel_any_tag(&cur)
-            {
-                return peeled;
+            if let Some(odb) = odb_opt.as_ref() {
+                if let Some(want) = declared
+                    && odb.read_object_header_info(&cur).is_some_and(|(k, _)| k != want)
+                {
+                    return *start_oid;
+                }
+                if let Some(peeled) = odb.peel_any_tag(&cur) {
+                    return peeled;
+                }
             }
             break;
         };
@@ -694,11 +720,15 @@ pub fn peel_tag_oid_with_odb(
             (tc.decomp.total_out() as usize).min(buf.len())
         });
         let Some(nul) = buf[..got].iter().position(|&b| b == 0) else { break };
-        if !buf[..nul].starts_with(b"tag ") {
+        let kind = super::parse_loose_header_nul(&buf[..nul]).map(|(k, _)| k);
+        if declared.is_some() && kind.is_some() && kind != declared {
+            return *start_oid;
+        }
+        if kind != Some(ObjKind::Tag) {
             break;
         }
-        let Some(next_oid) = parse_tag_target_oid(&buf[nul + 1..got]) else { break };
-        cur = next_oid;
+        let Some((next_oid, next_kind)) = parse_tag_target(&buf[nul + 1..got]) else { break };
+        (cur, declared) = (next_oid, Some(next_kind));
     }
     cur
 }

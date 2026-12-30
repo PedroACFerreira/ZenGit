@@ -74,16 +74,20 @@ impl MappedIndex {
         stop_at_cid: Option<usize>,
         path_set: &PathSet,
     ) -> Option<usize> {
-        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, false).map(|(c, _)| c)
+        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, false, false)
+            .map(|(c, _)| c)
     }
 
-    pub fn jump_untouched_p0_chain_with_stop(
+    /// Same walk, but never steps past a merge commit. `log` output must interleave the side
+    /// branch's commits in order, so the first-parent shortcut is only exact on linear history.
+    /// The returned commit may itself be that merge.
+    pub fn jump_untouched_p0_chain_no_merges(
         &self,
         start_cid: usize,
         stop_at_cid: Option<usize>,
         path_set: &PathSet,
     ) -> Option<(usize, bool)> {
-        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, false)
+        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, false, true)
     }
 
     pub fn jump_untouched_p0_chain_before_stop(
@@ -92,7 +96,8 @@ impl MappedIndex {
         stop_at_cid: Option<usize>,
         path_set: &PathSet,
     ) -> Option<usize> {
-        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, true).map(|(c, _)| c)
+        self.jump_untouched_p0_chain_inner(start_cid, stop_at_cid, path_set, true, false)
+            .map(|(c, _)| c)
     }
 
     fn jump_untouched_p0_chain_inner(
@@ -101,6 +106,7 @@ impl MappedIndex {
         stop_at_cid: Option<usize>,
         path_set: &PathSet,
         stop_before: bool,
+        stop_at_merge: bool,
     ) -> Option<(usize, bool)> {
         if start_cid >= self.num_commits {
             return None;
@@ -120,7 +126,7 @@ impl MappedIndex {
             let (_, _, fl) = self.meta_at(cur);
             let (p0, _, _) = self.graph_at(cur);
             if (fl & COMMIT_FLAG_SATURATED) != 0
-                || (stop_anc.is_some() && (fl & COMMIT_FLAG_MERGE) != 0)
+                || ((stop_at_merge || stop_anc.is_some()) && (fl & COMMIT_FLAG_MERGE) != 0)
                 || (p0 & PARENT_UNINDEXED_BIT) != 0
                 || p0 == NONE_CID
                 || self.commit_matches_path_set(cur, words, path_set)
@@ -680,7 +686,9 @@ impl MappedIndex {
         };
 
         let mut precomputed_hits: Option<Vec<u64>> = None;
-        if self.num_commits >= 512 {
+        // A full index scan only pays for itself when several revs share it; a single rev is better
+        // off with the lazy walk below, which stops at its first hit.
+        if rev_cids.len() > 1 && self.num_commits >= 512 {
             let mut bits = vec![0u64; self.num_commits.div_ceil(64)];
             let mut any_hit = false;
             for cid in 0..self.num_commits {

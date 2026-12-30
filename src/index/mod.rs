@@ -191,8 +191,18 @@ pub(super) fn push_system_config_paths(
             out.push(prefix.join("etc/gitconfig"));
         }
         #[cfg(target_os = "macos")]
-        for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
-            out.push(std::path::PathBuf::from(p));
+        {
+            for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
+                out.push(std::path::PathBuf::from(p));
+            }
+            if git_bin == std::path::Path::new("/usr/bin/git") {
+                for p in [
+                    "/Library/Developer/CommandLineTools/usr/etc/gitconfig",
+                    "/Applications/Xcode.app/Contents/Developer/usr/etc/gitconfig",
+                ] {
+                    out.push(std::path::PathBuf::from(p));
+                }
+            }
         }
         true
     }
@@ -205,8 +215,12 @@ pub(super) fn push_system_config_paths(
             }
         }
         let mut found_etc = false;
-        let canon = std::fs::canonicalize(git_bin).ok().filter(|c| c != git_bin);
-        for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+        let git_bin_clean = crate::sys::strip_win_verbatim(git_bin.to_path_buf());
+        let canon = std::fs::canonicalize(&git_bin_clean)
+            .ok()
+            .map(crate::sys::strip_win_verbatim)
+            .filter(|c| c != &git_bin_clean);
+        for bin in [Some(git_bin_clean.as_path()), canon.as_deref()].into_iter().flatten() {
             if let Some(p1) = bin.parent().and_then(std::path::Path::parent) {
                 for p in [
                     Some(p1.join("etc").join("gitconfig")),
@@ -225,7 +239,7 @@ pub(super) fn push_system_config_paths(
             }
         }
         if !found_etc {
-            for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+            for bin in [Some(git_bin_clean.as_path()), canon.as_deref()].into_iter().flatten() {
                 if let Some(shims) = bin.parent()
                     && shims
                         .file_name()
@@ -338,7 +352,8 @@ pub(super) fn win_all_dirs_owned_by_user(dirs: &[Option<&std::path::Path>]) -> b
     };
     !user_sid.is_null()
         && dirs.iter().copied().flatten().all(|p| {
-            let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            let clean = crate::sys::strip_win_verbatim(p.to_path_buf());
+            let mut w: Vec<u16> = clean.as_os_str().encode_wide().collect();
             if w.is_empty() || w.contains(&0) {
                 return false;
             }

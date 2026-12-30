@@ -594,6 +594,90 @@ fn top_k_commits_by_date(
     Some(out)
 }
 
+/// First `k` commits of a merge-free history that changed the single file or symlink `path`.
+///
+/// Defers (`None`) on any merge it reaches, on directories and submodules (whose TREESAME rules
+/// are richer than an OID comparison), on unreadable objects, and past 12 unindexed steps (or 32
+/// `.zgidx` Bloom jumps).
+fn linear_path_log_commits(
+    git_bin: &Path,
+    repo: &index::RepoContext,
+    odb: &odb::GitOdb,
+    tip: odb::Oid20,
+    path: &[u8],
+    ps: &index::PathSet,
+    k: usize,
+) -> Option<Vec<odb::Oid20>> {
+    let comps: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
+    let entry_in = |tree: &odb::Oid20| -> Option<Option<(u32, odb::Oid20)>> {
+        let e = odb.lookup_tree_path_entry(tree, &comps, false)?;
+        e.is_none_or(|(m, _)| matches!(m & 0o170000, 0o100000 | 0o120000)).then_some(e)
+    };
+    let mut mapped_opt: Option<Option<index::MappedIndex>> = None;
+    let mut cur = tip;
+    let mut cached_cur: Option<(odb::FullCommitMeta, Option<(u32, odb::Oid20)>)> = None;
+    let mut hits = Vec::with_capacity(k);
+    for step in 0..32usize {
+        if step >= 3 {
+            let mapped =
+                mapped_opt.get_or_insert_with(|| open_index_or_autowarm(git_bin, repo)).as_ref();
+            if let Some(m) = mapped {
+                if let Some(cid) = m.lookup_oid(&cur) {
+                    let (jumped_cid, _) = m.jump_untouched_p0_chain_no_merges(cid, None, ps)?;
+                    if jumped_cid != cid {
+                        cur = m.checked_oid_at(jumped_cid)?;
+                        cached_cur = None;
+                    }
+                }
+            } else if step >= 12 {
+                return None;
+            }
+        }
+        let (meta, entry) = match cached_cur.take() {
+            Some((m, e)) => (m, e),
+            None => {
+                let m = odb.read_commit_meta_only(&cur)?;
+                if m.p1.is_some() || m.extra_parents {
+                    return None;
+                }
+                let e = entry_in(&m.tree)?;
+                (m, e)
+            }
+        };
+        if meta.p1.is_some() || meta.extra_parents {
+            return None;
+        }
+        let Some(p0) = meta.p0 else {
+            if entry.is_some() {
+                hits.push(cur);
+            }
+            return Some(hits);
+        };
+        let p0_meta = odb.read_commit_meta_only(&p0)?;
+        if p0_meta.tree == meta.tree {
+            if p0_meta.p1.is_some() || p0_meta.extra_parents {
+                return None;
+            }
+            cur = p0;
+            cached_cur = Some((p0_meta, entry));
+            continue;
+        }
+        let parent_entry = entry_in(&p0_meta.tree)?;
+        if entry != parent_entry {
+            hits.push(cur);
+            if hits.len() >= k {
+                return Some(hits);
+            }
+        }
+        if p0_meta.p1.is_some() || p0_meta.extra_parents {
+            return None;
+        }
+        cur = p0;
+        cached_cur = Some((p0_meta, parent_entry));
+    }
+    None
+}
+
 pub(super) fn try_accel_commit_show_or_log1(
     git_bin: &Path,
     sp: &ReadonlySplit<'_>,
@@ -610,6 +694,7 @@ pub(super) fn try_accel_commit_show_or_log1(
 
     let (mut suppress_diff, mut max_count, mut had_dashdash) =
         (is_log, (!is_log).then_some(1usize), false);
+    let mut path_arg = None;
     let (
         mut saw_s_flag,
         mut want_no,
@@ -636,7 +721,11 @@ pub(super) fn try_accel_commit_show_or_log1(
     while i < sp.rest.len() {
         let b = sp.rest[i].as_encoded_bytes();
         if b == b"--" {
-            (i + 1 == sp.rest.len()).then_some(())?;
+            path_arg = match &sp.rest[i + 1..] {
+                [] => None,
+                [p] if is_log => Some(p),
+                _ => return None,
+            };
             had_dashdash = true;
             break;
         }
@@ -748,6 +837,14 @@ pub(super) fn try_accel_commit_show_or_log1(
     if is_log && max_count.is_none() && range_spec.is_none() {
         return None;
     }
+    if path_arg.is_some()
+        && (first_parent
+            || range_spec.is_some()
+            || rev_arg.is_some_and(|r| r.as_encoded_bytes().windows(2).any(|w| w == b".."))
+            || !max_count.is_some_and(|k| (1..=8).contains(&k)))
+    {
+        return None;
+    }
 
     let (pattern, use_term) = if oneline_mode {
         (b"" as &[u8], true)
@@ -813,9 +910,19 @@ pub(super) fn try_accel_commit_show_or_log1(
     };
 
     let has_shallow = repo.common_git_dir.join("shallow").exists();
-    if has_shallow && (range_spec.is_some() || max_count.unwrap_or(1) > 1) {
+    if has_shallow && (range_spec.is_some() || path_arg.is_some() || max_count.unwrap_or(1) > 1) {
         return None;
     }
+    let exact_path = match path_arg {
+        None => None,
+        Some(p) => {
+            let ps = index::PathSet::compile_raw(&sp.global_args, std::slice::from_ref(p), &repo)?;
+            match ps.exact_repo_paths()?.as_slice() {
+                [(path, false)] => Some((path.clone(), ps)),
+                _ => return None,
+            }
+        }
+    };
 
     let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
     let read_commit = |oid: odb::Oid20| -> Option<(odb::Oid20, std::sync::Arc<Vec<u8>>)> {
@@ -888,6 +995,26 @@ pub(super) fn try_accel_commit_show_or_log1(
                 listed.into_iter().map(read_commit).collect::<Option<Vec<_>>>()?
             }
         };
+    } else if let Some((path, ps)) = &exact_path {
+        let first_oid = match rev_arg {
+            None => {
+                let h = repo.head_oid.filter(|&h| h != odb::ZERO_OID)?;
+                (odb.read_object_header_info(&h)?.0 == odb::ObjKind::Commit).then_some(h)?
+            }
+            Some(r) => resolve_commit_oid(r.to_str()?)?,
+        };
+        commits = linear_path_log_commits(
+            git_bin,
+            &repo,
+            &odb,
+            first_oid,
+            path,
+            ps,
+            max_count.unwrap_or(1),
+        )?
+        .into_iter()
+        .map(read_commit)
+        .collect::<Option<Vec<_>>>()?;
     } else {
         let first = match rev_arg {
             None => read_commit(repo.head_oid.filter(|&h| h != odb::ZERO_OID)?)?,
@@ -919,6 +1046,22 @@ pub(super) fn try_accel_commit_show_or_log1(
             let Some(next) = p0 else { break };
             commits.push(read_commit(next)?);
         }
+    }
+
+    // Stock `git` refuses to show a commit whose root tree is gone; `show` also opens every
+    // parent's tree, even under `-s`.
+    let parent_trees_exist = |oid: &odb::Oid20| {
+        odb.read_all_parents_and_tree(oid).is_some_and(|(_, parents)| {
+            parents
+                .iter()
+                .all(|p| odb.read_tree_oid_fast(p).is_some_and(|t| is_present_tree(&odb, &t)))
+        })
+    };
+    if !commits
+        .iter()
+        .all(|(oid, raw)| commit_root_tree_exists(&odb, raw) && (is_log || parent_trees_exist(oid)))
+    {
+        return None;
     }
 
     let allow_parents = !has_shallow;
@@ -1109,10 +1252,10 @@ pub(super) fn try_accel_blob_show(
             return None;
         }
         let mode = sp.rest[0].as_encoded_bytes();
-        flag_in(mode, "-e -t -s -p blob tree commit tag").then_some((mode, &sp.rest[1]))?
+        flag_in(mode, "-e -t -s -p blob tree commit tag").then(|| (mode, &sp.rest[1]))?
     } else {
         (sp.rest.len() == 1 && !default_paginate_on_tty(&sp.global_args))
-            .then_some((b"show".as_slice(), &sp.rest[0]))?
+            .then(|| (b"show".as_slice(), &sp.rest[0]))?
     };
 
     let spec_b = spec_os.as_encoded_bytes();
@@ -1256,6 +1399,105 @@ pub(super) fn try_accel_blob_show(
     finish_with_odb(odb, res)
 }
 
+/// Whether a raw commit's root tree is present as a tree (stock `git` hard-codes the empty one).
+fn commit_root_tree_exists(odb: &odb::GitOdb, raw_commit: &[u8]) -> bool {
+    raw_commit
+        .strip_prefix(b"tree ")
+        .and_then(|r| odb::parse_hex_oid(r.get(..40)?))
+        .is_some_and(|t| is_present_tree(odb, &t))
+}
+
+fn is_present_tree(odb: &odb::GitOdb, oid: &odb::Oid20) -> bool {
+    *oid == odb::EMPTY_TREE_OID
+        || matches!(odb.read_object_header_info(oid), Some((odb::ObjKind::Tree, _)))
+}
+
+struct RawTreeEntry<'a> {
+    name: &'a [u8],
+    is_dir: bool,
+    oid: odb::Oid20,
+}
+
+/// Tree order: directories compare as if their name ended in `/`.
+fn tree_entry_cmp(a: &RawTreeEntry<'_>, b: &RawTreeEntry<'_>) -> std::cmp::Ordering {
+    let key = |e: &RawTreeEntry<'_>, i: usize| {
+        e.name.get(i).copied().or_else(|| (e.is_dir && i == e.name.len()).then_some(b'/'))
+    };
+    let common = a.name.len().min(b.name.len());
+    a.name[..common].cmp(&b.name[..common]).then_with(|| key(a, common).cmp(&key(b, common)))
+}
+
+/// Parses a tree, or `None` if it is malformed or its entries are not strictly ascending.
+fn parse_sorted_tree(buf: &[u8]) -> Option<Vec<RawTreeEntry<'_>>> {
+    let (mut out, mut rest) = (Vec::<RawTreeEntry<'_>>::new(), buf);
+    while !rest.is_empty() {
+        let sp = rest.iter().take(8).position(|&b| b == b' ')?;
+        let mode = rest[..sp].iter().try_fold(0u32, |m, &d| {
+            (b'0'..=b'7').contains(&d).then(|| (m << 3) | u32::from(d - b'0'))
+        })?;
+        let after = &rest[sp + 1..];
+        let nul = after.iter().position(|&b| b == 0)?;
+        let oid = after.get(nul + 1..nul + 21)?.try_into().ok()?;
+        let e = RawTreeEntry { name: &after[..nul], is_dir: odb::is_tree_mode(mode), oid };
+        if out.last().is_some_and(|prev| tree_entry_cmp(prev, &e).is_ge()) {
+            return None;
+        }
+        out.push(e);
+        rest = &after[nul + 21..];
+    }
+    Some(out)
+}
+
+/// Confirms every tree a diff of `a` against `b` has to open is well-formed and sorted. On a
+/// mis-sorted tree stock `git`'s merge walk reports different changes than a tolerant one.
+fn differing_trees_are_sorted(
+    odb: &odb::GitOdb,
+    a: Option<&odb::Oid20>,
+    b: Option<&odb::Oid20>,
+    exact_paths: Option<&[(Vec<u8>, bool)]>,
+    prefix: &mut Vec<u8>,
+    depth: usize,
+) -> Option<()> {
+    if a == b {
+        return Some(());
+    }
+    (depth < 128).then_some(())?;
+    let load = |t: Option<&odb::Oid20>| match t {
+        Some(o) if *o != odb::EMPTY_TREE_OID => odb.read_tree(o).map(Some),
+        _ => Some(None),
+    };
+    let (buf_a, buf_b) = (load(a)?, load(b)?);
+    let ea = parse_sorted_tree(buf_a.as_ref().map_or(&[], |v| v.as_slice()))?;
+    let eb = parse_sorted_tree(buf_b.as_ref().map_or(&[], |v| v.as_slice()))?;
+    let mut descend = |name: &[u8], x: Option<&odb::Oid20>, y: Option<&odb::Oid20>| {
+        let plen = prefix.len();
+        prefix.extend_from_slice(name);
+        prefix.push(b'/');
+        let relevant = exact_paths.is_none_or(|eps| {
+            eps.iter().any(|(ep, _)| ep.starts_with(prefix) || prefix.starts_with(ep))
+        });
+        let res = if relevant {
+            differing_trees_are_sorted(odb, x, y, exact_paths, prefix, depth + 1)
+        } else {
+            Some(())
+        };
+        prefix.truncate(plen);
+        res
+    };
+    let twin = |list: &[RawTreeEntry<'_>], e: &RawTreeEntry<'_>| {
+        list.binary_search_by(|p| tree_entry_cmp(p, e)).ok().map(|i| list[i].oid)
+    };
+    for e in ea.iter().filter(|e| e.is_dir) {
+        descend(e.name, Some(&e.oid), twin(&eb, e).as_ref())?;
+    }
+    for e in eb.iter().filter(|e| e.is_dir) {
+        if twin(&ea, e).is_none() {
+            descend(e.name, None, Some(&e.oid))?;
+        }
+    }
+    Some(())
+}
+
 fn render_tree_diff_names(
     odb: &odb::GitOdb,
     repo: &index::RepoContext,
@@ -1271,6 +1513,7 @@ fn render_tree_diff_names(
     (odb.diff_trees_with_paths_filtered(t1, t2, 8192, exact_paths, &mut changes)
         == odb::TreeDiffOutcome::Ok)
         .then_some(())?;
+    differing_trees_are_sorted(odb, t1, t2, exact_paths, &mut Vec::new(), 0)?;
     if let Some(eps) = exact_paths {
         let is_gl = |ch: &odb::FileChange| match *ch {
             odb::FileChange::Added { mode, .. } | odb::FileChange::Deleted { mode, .. } => {
@@ -1338,6 +1581,23 @@ fn render_tree_diff_names(
     Some(out)
 }
 
+/// `git diff-tree` loads the index before anything else and dies when it is unusable.
+fn index_header_is_sane(repo: &index::RepoContext) -> bool {
+    use std::io::Read as _;
+    if env::var_os("GIT_INDEX_FILE").is_some() {
+        return false;
+    }
+    let f = match crate::sys::open_nonblocking_ro(&repo.git_dir.join("index")) {
+        Ok(f) => f,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut hdr = Vec::with_capacity(12);
+    f.metadata().is_ok_and(|m| m.is_file() && m.len() >= 32)
+        && f.take(12).read_to_end(&mut hdr).is_ok()
+        && hdr.starts_with(b"DIRC")
+        && matches!(hdr.get(4..8), Some([0, 0, 0, 2..=4]))
+}
+
 pub(super) fn try_accel_diff_tree_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     if sp.saw_nonbenign_dash_c
         || !global_args_safe_for_odb_fast(&sp.global_args)
@@ -1382,6 +1642,7 @@ pub(super) fn try_accel_diff_tree_names(git_bin: &Path, sp: &ReadonlySplit<'_>) 
         || repo.cfg.submodule_recurse
         || repo.has_ambiguous_head_ref()
         || (dd_pos.is_none() && rev_may_name_a_file(&repo.work_base, rev_os))
+        || !index_header_is_sane(&repo)
     {
         return None;
     }

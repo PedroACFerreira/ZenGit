@@ -110,6 +110,10 @@ impl XplatRepo {
         );
     }
 
+    fn git_stdout(&self, args: &[&str]) -> String {
+        String::from_utf8(self.git(args).stdout).unwrap().trim().to_string()
+    }
+
     fn zgit(&self, args: &[&str]) -> Output {
         Command::new(zgit_bin())
             .args(args)
@@ -146,9 +150,46 @@ impl XplatRepo {
         self.git_ok(&["commit", "-q", "-m", msg]);
     }
 
+    fn commit_dated(&self, msg: &str, date: &str) {
+        let out = Command::new(&self.git_bin)
+            .args(["commit", "-q", "-m", msg])
+            .current_dir(&self.root)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .env("GIT_PAGER", "cat")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn stock git commit");
+        assert!(
+            out.status.success(),
+            "commit_dated({msg}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn assert_parity(&self, args: &[&str]) {
-        let g = self.git(args);
-        let z = self.zgit(args);
+        self.assert_parity_in(&self.root, args);
+    }
+
+    /// Byte-exact parity for `args` run in `cwd` (which need not be `self.root`).
+    fn assert_parity_in(&self, cwd: &Path, args: &[&str]) {
+        let g = Command::new(&self.git_bin)
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_PAGER", "cat")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn stock git");
+        let z = Command::new(zgit_bin())
+            .args(args)
+            .current_dir(cwd)
+            .env("ZGIT_GIT_BIN", &self.git_bin)
+            .env("ZGIT_CACHE_DIR", &self.cache)
+            .env_remove("ZGIT_DEPTH")
+            .env("GIT_PAGER", "cat")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn zgit");
         assert_eq!(
             g.status.code(),
             z.status.code(),
@@ -527,4 +568,130 @@ fn cross_platform_worktrees_live_index_replace_and_plumbing() {
     }
     let bench = repo.zgit_ok(&["--bench", "--json", "--min-speedup", "0.01"]);
     assert!(String::from_utf8_lossy(&bench.stdout).contains("\"protocol\":\"ABBAx3\""));
+}
+
+/// Round 3 cross-platform regression suite: runs on Windows MSVC, macOS, and Linux.
+///
+/// Covers the P0 bare-`show` crashes (populated, unborn, and non-repo directories) and the Windows
+/// `strip_win_verbatim` path over a relative `[include]` config file, a packed ODB (`repack -ad`)
+/// and a `commit-graph` with changed paths.
+#[test]
+fn cross_platform_round3_show_unborn_and_packed_include_parity() {
+    // 1. Bare `show` / `--no-pager show` in a populated repo, an unborn repo, and a non-repo dir.
+    let repo = XplatRepo::new("r3-show");
+    repo.write("f.txt", b"1\n2\n3\n4\n5\n");
+    repo.commit_all("initial");
+    repo.write("f.txt", b"1\n2\n3\n4\n5\nsix\n");
+    repo.commit_all("second");
+
+    let show_queries: &[&[&str]] = &[
+        &["show"],
+        &["--no-pager", "show"],
+        &["show", "HEAD"],
+        &["show", "-s", "HEAD"],
+        &["--no-pager", "show", "-s", "--format=%H|%s", "HEAD"],
+    ];
+    for q in show_queries {
+        repo.assert_parity(q);
+    }
+
+    // Unborn repository: stock `git` reports `fatal: ... does not have any commits yet` (rc=128).
+    // A `SIGABRT` (rc=134) here is the P0 index-out-of-bounds regression.
+    let unborn = repo.base.join("unborn");
+    fs::create_dir_all(&unborn).unwrap();
+    let u = Command::new(&repo.git_bin)
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&unborn)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(u.status.success(), "git init failed: {}", String::from_utf8_lossy(&u.stderr));
+    for q in [&["show"][..], &["--no-pager", "show"], &["show", "-s", "HEAD"]] {
+        repo.assert_parity_in(&unborn, q);
+    }
+
+    // Non-repository directory: stock `git` exits 128, never 134 (SIGABRT).
+    let nonrepo = repo.base.join("not_a_repo");
+    fs::create_dir_all(&nonrepo).unwrap();
+    for q in [&["show"][..], &["--no-pager", "show"]] {
+        repo.assert_parity_in(&nonrepo, q);
+        assert_eq!(
+            Command::new(&repo.git_bin)
+                .args(q)
+                .current_dir(&nonrepo)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(128),
+            "stock git should exit 128 for {q:?} outside a repository"
+        );
+    }
+
+    // 2. Relative `[include]` in `.git/config` + packed ODB + commit-graph with changed paths.
+    //    This drives `query_git_config_list` through Windows `strip_win_verbatim` and then reads
+    //    the packed objects and graph.
+    let inc = XplatRepo::new("r3-include-packed");
+    // `path` in `.git/config` resolves relative to `.git/`, so `../cfginc/extra.ini` is
+    // `<repo>/cfginc/extra.ini`.
+    fs::create_dir_all(inc.root.join("cfginc")).unwrap();
+    fs::write(
+        inc.root.join("cfginc").join("extra.ini"),
+        b"[log]\n\tdecorate = no\n[core]\n\tabbrev = 12\n",
+    )
+    .unwrap();
+    let mut cfg = fs::read(inc.root.join(".git/config")).unwrap();
+    cfg.extend_from_slice(b"[include]\n\tpath = ../cfginc/extra.ini\n");
+    fs::write(inc.root.join(".git/config"), cfg).unwrap();
+
+    inc.write("f.txt", b"1\n2\n3\n4\n5\n");
+    inc.git_ok(&["add", "-A"]);
+    inc.commit_dated("T0", "1700000000 +0000");
+    inc.write("f.txt", b"1\n2\n3\n4\ninc_needle_alpha\n");
+    inc.git_ok(&["add", "-A"]);
+    inc.commit_dated("T1", "1700000010 +0000");
+    inc.write("f.txt", b"inc_needle_alpha\n2\n3\n4\n5\n");
+    inc.git_ok(&["add", "-A"]);
+    inc.commit_dated("T2", "1700000020 +0000");
+    inc.git_ok(&["repack", "-ad", "-q"]);
+    inc.git_ok(&["commit-graph", "write", "--reachable", "--changed-paths"]);
+    inc.zgit_ok(&["--rebuild-index"]);
+
+    // Prove the include is actually live before asserting parity on it.
+    let abbrev = inc.git_stdout(&["rev-parse", "--short", "HEAD"]);
+    assert_eq!(abbrev.len(), 12, "relative [include] core.abbrev should be 12, got {abbrev:?}");
+
+    for q in [
+        &["log", "--oneline", "-S", "inc_needle_alpha"][..],
+        &["log", "--oneline", "-G", "inc_needle_[a-z]+"],
+        &["log", "--oneline", "--decorate=no"],
+        &["merge-base", "HEAD~1", "HEAD"],
+        &["rev-list", "--count", "HEAD"],
+        &["show", "-s", "--format=%H|%ad|%aD|%as", "HEAD"],
+        &["show", "-s", "--format=%H|%ad|%aD|%as", "HEAD~2"],
+        &["rev-parse", "HEAD"],
+        &["rev-parse", "HEAD~1"],
+        &["rev-parse", "--short", "HEAD"],
+        &["cat-file", "-p", "HEAD:f.txt"],
+        &["ls-tree", "HEAD"],
+        &["diff", "--stat", "HEAD~2", "HEAD"],
+        &["show", "--format=%H", "--name-only", "HEAD"],
+    ] {
+        inc.assert_parity(q);
+    }
+
+    // Same assertions after a second repack, which rewrites the pack and drops the loose objects.
+    inc.git_ok(&["repack", "-ad", "-q"]);
+    inc.git_ok(&["commit-graph", "write", "--reachable", "--changed-paths"]);
+    inc.zgit_ok(&["--rebuild-index"]);
+    for q in [
+        &["log", "--oneline", "-S", "inc_needle_alpha"][..],
+        &["show", "-s", "--format=%H|%ad|%aD|%as", "HEAD"],
+        &["rev-parse", "HEAD"],
+        &["rev-list", "--count", "HEAD"],
+        &["show"],
+    ] {
+        inc.assert_parity(q);
+    }
 }

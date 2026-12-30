@@ -241,10 +241,25 @@ fn fill_getrandom(fresh: &mut [u8; 32]) -> bool {
     *fresh != [0u8; 32]
 }
 
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+fn fill_getrandom(fresh: &mut [u8; 32]) -> bool {
+    let mut off = 0usize;
+    while off < fresh.len() {
+        let rem = &mut fresh[off..];
+        let n = unsafe { libc::getrandom(rem.as_mut_ptr().cast(), rem.len(), 0) };
+        if n > 0 {
+            off += n as usize;
+        } else if n == 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return false;
+        }
+    }
+    *fresh != [0u8; 32]
+}
+
 fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
     #[cfg(unix)]
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "illumos", target_os = "solaris"))]
         if fill_getrandom(fresh) {
             return true;
         }

@@ -693,14 +693,17 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
 
 #[cfg(unix)]
 #[inline]
-fn meta_is_exec(m: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    m.is_file() && (m.permissions().mode() & 0o111) != 0
+fn meta_is_exec(p: &Path, m: &fs::Metadata) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    m.is_file()
+        && (m.permissions().mode() & 0o111) != 0
+        && std::ffi::CString::new(p.as_os_str().as_bytes())
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 })
 }
 
 #[cfg(not(unix))]
 #[inline]
-fn meta_is_exec(m: &fs::Metadata) -> bool {
+fn meta_is_exec(_p: &Path, m: &fs::Metadata) -> bool {
     m.is_file()
 }
 
@@ -750,14 +753,17 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
     };
 
     if let Some(p) = env::var_os("ZGIT_GIT_BIN").map(PathBuf::from)
-        && fs::metadata(&p).is_ok_and(|m| meta_is_exec(&m) && !classify(&p, &m).0)
+        && fs::metadata(&p).is_ok_and(|m| meta_is_exec(&p, &m) && !classify(&p, &m).0)
     {
         return Some((p, false));
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(bin_name);
-            let Ok(m) = fs::metadata(&cand).ok().filter(meta_is_exec).ok_or(()) else { continue };
+            let Ok(m) = fs::metadata(&cand).ok().filter(|m| meta_is_exec(&cand, m)).ok_or(())
+            else {
+                continue;
+            };
             let (skip_cand, cand_is_zgit) = classify(&cand, &m);
             if !skip_cand {
                 return Some((cand, true));
@@ -765,7 +771,7 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
             if cand_is_zgit {
                 let bak = dir.join(bak_name);
                 if fs::metadata(&bak).is_ok_and(|rm| {
-                    meta_is_exec(&rm)
+                    meta_is_exec(&bak, &rm)
                         && !classify(&bak, &rm).0
                         && !is_likely_wrapper_binary(&bak, false)
                 }) {
@@ -777,7 +783,7 @@ pub(crate) fn resolve_real_git_binary(seen_bins: &[PathBuf]) -> Option<(PathBuf,
     #[cfg(unix)]
     for fb in ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"] {
         let p = Path::new(fb);
-        if fs::metadata(p).is_ok_and(|m| meta_is_exec(&m) && !classify(p, &m).0) {
+        if fs::metadata(p).is_ok_and(|m| meta_is_exec(p, &m) && !classify(p, &m).0) {
             return Some((p.to_path_buf(), false));
         }
     }

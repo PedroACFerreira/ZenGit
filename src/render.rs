@@ -23,7 +23,9 @@ use crate::{
     plumbing::{any_git_trace_enabled, flag_in, has_any_prefix},
 };
 
-const SYNC_STDIN_OID_CHUNK: usize = if cfg!(windows) { 64 } else { 256 };
+/// 64 OIDs (2,624 bytes) fit any pipe buffer, including one the kernel shrank to a single 4 KiB page
+/// under `pipe-user-pages-soft`, so writing them before reading the child's output cannot deadlock.
+const SYNC_STDIN_OID_CHUNK: usize = 64;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const LEAD_CHUNK_BYTES: usize = 4 * 1024;
 const STREAM_QUEUE_CHUNKS: usize = 16;
@@ -319,8 +321,9 @@ fn spawn_worker<'s>(
     Some(ActiveSlot { child, rx, free_tx, err_h })
 }
 
-/// Copies one worker's stdout to `bw`. `on_surviving_flush` fires once, after the first non-empty
-/// chunk is written (and flushed, when `eager`) while the downstream pipe is still open.
+/// Copies one worker's stdout to `bw`. `on_surviving_flush` fires once, after the second non-empty
+/// chunk is written (and flushed, when `eager`) while the downstream pipe is still open: a reader
+/// such as `| head -1` has usually hung up by then, so the parallel tail is never started for it.
 fn drain_rx<W: Write>(
     slot: &ActiveSlot<'_>,
     bw: &mut W,
