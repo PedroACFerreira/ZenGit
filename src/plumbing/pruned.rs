@@ -43,7 +43,16 @@ pub(super) fn try_accel_merge_base(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
     {
         return None;
     }
-    let mapped = open_index_or_autowarm(git_bin, &repo)?;
+    let from_graph = || merge_base_from_commit_graph(&repo, revs[0], revs[1], is_anc, want_all);
+    // A commit-graph answers without mapping a `.zgidx` that can run to hundreds of megabytes.
+    let graph_first = odb::CommitGraphPainter::graph_file_exists(&repo.common_git_dir);
+    if graph_first && let Some(code) = from_graph() {
+        return Some(code);
+    }
+    let from_objects = || if graph_first { None } else { from_graph() };
+    let Some(mapped) = open_index_or_autowarm(git_bin, &repo) else {
+        return from_objects();
+    };
     let out = (|| -> Option<i32> {
         let (c1, c2) =
             (mapped.resolve_rev_cid(&repo, revs[0])?, mapped.resolve_rev_cid(&repo, revs[1])?);
@@ -53,7 +62,7 @@ pub(super) fn try_accel_merge_base(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
                 .then(|| finish_accel_code(stats::ROUTE_ACCEL_LOG, i32::from(!anc)))?;
         }
         let bases = mapped.merge_bases(c1, c2, want_all)?;
-        if mapped.has_corrupt_block() {
+        if mapped.has_corrupt_block() || (!want_all && bases.len() > 1) {
             return None;
         }
         if bases.is_empty() {
@@ -64,7 +73,35 @@ pub(super) fn try_accel_merge_base(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Op
     if out.is_none() && mapped.has_corrupt_block() {
         index::maybe_spawn_background_autowarm(git_bin, &repo);
     }
-    out
+    // The index can lag behind commits made since it was built.
+    out.or_else(from_objects)
+}
+
+/// Answers `merge-base` without a `.zgidx` from `commit-graph` rows plus recent commit headers.
+/// Several merge bases without `--all` are left to Git, which picks one by corrected commit date.
+fn merge_base_from_commit_graph(
+    repo: &index::RepoContext,
+    a: &str,
+    b: &str,
+    is_anc: bool,
+    want_all: bool,
+) -> Option<i32> {
+    let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
+    let mut painter = odb::CommitGraphPainter::new(&odb)?;
+    let commit = |rev: &str| odb.peel_to_commit_oid(&repo.resolve_rev_to_oid(&odb, rev)?);
+    let (a, b) = (commit(a)?, commit(b)?);
+    if is_anc {
+        let anc = painter.is_ancestor(&a, &b)?;
+        return finish_accel_code(stats::ROUTE_ACCEL_LOG, i32::from(!anc));
+    }
+    let bases = painter.merge_bases(&a, &b)?;
+    if bases.is_empty() {
+        return finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, 1);
+    }
+    if !want_all && bases.len() > 1 {
+        return None;
+    }
+    emit_accel_raw_or_fallback(&serialize_oids_hex_lines(&bases))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

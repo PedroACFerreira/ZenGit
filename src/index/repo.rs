@@ -84,7 +84,8 @@ struct ExtraConfigFacts {
     log_decorate: LogDecorate,
     log_abbrev_commit: Option<bool>,
     has_diff_external: bool,
-    has_filter_driver: bool,
+    #[cfg(unix)]
+    has_attr_tree: bool,
 }
 
 impl ExtraConfigFacts {
@@ -144,11 +145,8 @@ impl ExtraConfigFacts {
             (b"diff", true, b"command") if val_opt.is_some_and(|v| !v.is_empty()) => {
                 self.has_diff_external = true;
             }
-            (b"filter", true, b"clean" | b"smudge" | b"process")
-                if val_opt.is_some_and(|v| !v.is_empty()) =>
-            {
-                self.has_filter_driver = true;
-            }
+            #[cfg(unix)]
+            (b"attr", false, b"tree") => self.has_attr_tree = true,
             _ => {}
         }
     }
@@ -222,7 +220,6 @@ impl RepoContext {
         let (hydrate_odb, hydrate_refs) =
             (scope == ResolveScope::Full, scope != ResolveScope::WorktreeOnly);
         if has_any_env(&[
-            "GIT_CEILING_DIRECTORIES",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM",
             "GIT_COMMON_DIR",
             "GIT_REFERENCE_BACKEND",
@@ -264,7 +261,9 @@ impl RepoContext {
                     (resolve_valid_gitdir(&cand)?, None)
                 }
                 Some(_) => return None,
-                None => discover_git_dir(&canon_base)?,
+                None => discover_git_dir(&canon_base).filter(|(gd, wt)| {
+                    ceilings_allow_discovery(&canon_base, wt.as_deref().unwrap_or(gd))
+                })?,
             };
 
         let common_raw = resolve_common_dir(&git_dir);
@@ -283,7 +282,10 @@ impl RepoContext {
         let mut need_git_cfg = cli_cfg.saw_include
             || env::var_os("GIT_CONFIG_PARAMETERS").is_some()
             || missing_win_sys_etc;
+        let repo_cfg_path = common_canon.join("config");
         for p in cfg_paths {
+            // Git reads `extensions.worktreeConfig` from the repository's own config file only.
+            cfg.worktree_config &= p != repo_cfg_path;
             need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, &mut extra_cfg, 0);
         }
         if cfg.worktree_config {
@@ -442,6 +444,11 @@ impl RepoContext {
     #[inline]
     pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> bool {
         dircache_matches_clean_tree(git_dir, expected_tree)
+    }
+
+    #[inline]
+    pub fn dircache_bytes_match_clean_tree(bytes: &[u8], expected_tree: &Oid20) -> bool {
+        dircache_entries_match_tree(bytes, expected_tree) && dircache_checksum_ok(bytes)
     }
 
     #[inline]
@@ -689,7 +696,15 @@ impl RepoContext {
         {
             return true;
         }
-        let global_attr = match self.cfg.attributes_file {
+        self.global_attributes_path().is_some_and(|p| check(&p))
+            || self.any_dircache_gitattributes(|wt_file| {
+                read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
+                    .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
+            })
+    }
+
+    fn global_attributes_path(&self) -> Option<PathBuf> {
+        match self.cfg.attributes_file {
             Some(ref af) => {
                 Some(if af.is_absolute() { af.clone() } else { self.work_base.join(af) })
             }
@@ -699,12 +714,247 @@ impl RepoContext {
                 .filter(|p| p.is_absolute())
                 .or_else(|| user_home_dir().map(|d| d.join(".config")))
                 .map(|uc| uc.join("git/attributes")),
+        }
+    }
+
+    /// Proves the working tree has no unstaged changes using only `.git/index` and `lstat`: every
+    /// entry must be an ordinary stage-0 file or symlink whose full cached stat data matches disk.
+    /// Any doubt (racy or fresh timestamps, index flags, unknown extensions, symlinked leading
+    /// directories, more than `max_entries` files or 4 ms of work) returns `false` so stock Git
+    /// decides.
+    #[cfg(unix)]
+    pub fn dircache_worktree_matches_index(&self, git_bin: &Path, max_entries: usize) -> bool {
+        self.worktree_matches_index_and_tree(git_bin, None, max_entries)
+    }
+
+    /// `dircache_worktree_matches_index` plus `dircache_matches_clean_tree` from one index read.
+    #[cfg(unix)]
+    pub fn dircache_and_worktree_match_clean_tree(
+        &self,
+        git_bin: &Path,
+        tree: &Oid20,
+        max_entries: usize,
+    ) -> bool {
+        self.worktree_matches_index_and_tree(git_bin, Some(tree), max_entries)
+    }
+
+    #[cfg(unix)]
+    fn worktree_matches_index_and_tree(
+        &self,
+        git_bin: &Path,
+        expected_tree: Option<&Oid20>,
+        max_entries: usize,
+    ) -> bool {
+        use std::{
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
-        global_attr.is_some_and(|p| check(&p))
-            || self.any_dircache_gitattributes(|wt_file| {
-                read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
-                    .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
+        const BUDGET: Duration = Duration::from_millis(4);
+        let started = Instant::now();
+        if self.cfg.is_bare
+            || self.cfg.has_custom_worktree
+            || env::var_os("GIT_INDEX_FILE").is_some()
+        {
+            return false;
+        }
+        let Some(wt_root) = self.worktree_root.as_deref() else { return false };
+        let idx_path = self.git_dir.join("index");
+        let Some((idx_meta, bytes)) = read_small_dircache(&idx_path, max_entries) else {
+            return false;
+        };
+        if expected_tree.is_some_and(|t| !dircache_entries_match_tree(&bytes, t)) {
+            return false;
+        }
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
+        let now_sec = now.as_secs() as i64;
+        let (idx_sec, idx_nsec) = (idx_meta.mtime(), idx_meta.mtime_nsec());
+        let precompose = self.cfg.effective_precompose_unicode();
+
+        let mut full = wt_root.as_os_str().as_bytes().to_vec();
+        if !full.ends_with(b"/") {
+            full.push(b'/');
+        }
+        let root_len = full.len();
+        let mut lstat = |rel: &[u8]| {
+            full.truncate(root_len);
+            full.extend_from_slice(rel);
+            fs::symlink_metadata(std::ffi::OsStr::from_bytes(&full))
+        };
+        let (mut seen, mut last_dir) = (0usize, Vec::<u8>::new());
+        let mut attr_dirs = std::collections::HashSet::<Vec<u8>>::new();
+
+        let differs = |path: &[u8], hdr: &[u8], ext_flags: u16| -> bool {
+            seen += 1;
+            if seen.is_multiple_of(64) && started.elapsed() > BUDGET {
+                return true;
+            }
+            let (mode, flags, size) = (be_u32(hdr, 24), be_u16(hdr, 60), be_u32(hdr, 36));
+            let (c_sec, c_nsec) = (be_u32(hdr, 0), be_u32(hdr, 4));
+            let (m_sec, m_nsec) = (be_u32(hdr, 8), be_u32(hdr, 12));
+            // `0xb000`: assume-unchanged bit plus the two merge-stage bits. `size == 0` on a
+            // non-empty blob is Git's smudged marker (`diff.autoRefreshIndex=false` / CRLF warns).
+            if (flags & 0xb000) != 0
+                || ext_flags != 0
+                || !matches!(mode, 0o100644 | 0o100755 | 0o120000)
+                || (precompose && !path.is_ascii())
+                || (size == 0 && hdr[40..60] != EMPTY_BLOB_OID)
+            {
+                return true;
+            }
+            let (m_sec64, m_nsec64) = (i64::from(m_sec), i64::from(m_nsec));
+            let not_newer_than_index = if m_nsec == 0 || idx_nsec == 0 {
+                m_sec64 <= idx_sec
+            } else {
+                (m_sec64, m_nsec64) <= (idx_sec, idx_nsec)
+            };
+            if !not_newer_than_index {
+                return true;
+            }
+
+            // A directory swapped for a symlink to its old contents keeps every file's stat data,
+            // yet Git reports those files as deleted.
+            let dir = path.iter().rposition(|&b| b == b'/').map_or(&b""[..], |p| &path[..p]);
+            if dir != last_dir.as_slice() {
+                let ends = dir.iter().enumerate().filter(|&(_, &b)| b == b'/').map(|(i, _)| i);
+                for end in ends.chain((!dir.is_empty()).then_some(dir.len())) {
+                    let verified = last_dir.starts_with(&dir[..end])
+                        && last_dir.get(end).is_none_or(|&b| b == b'/');
+                    if !verified && !lstat(&dir[..end]).is_ok_and(|m| m.is_dir()) {
+                        return true;
+                    }
+                }
+                last_dir.clear();
+                last_dir.extend_from_slice(dir);
+            }
+
+            let Ok(disk) = lstat(path) else { return true };
+            let is_link = mode == 0o120000;
+            let same_type = if is_link {
+                disk.file_type().is_symlink()
+            } else {
+                disk.is_file() && (disk.mode() & 0o100) == (mode & 0o100)
+            };
+            // The index keeps only the low 32 bits of each time; wider ones must not alias.
+            let fits_u32 = |secs: i64| (0..(1i64 << 32)).contains(&secs);
+            let same_stat = disk.len() < (1u64 << 32)
+                && disk.len() as u32 == size
+                && fits_u32(disk.ctime())
+                && fits_u32(disk.mtime())
+                && disk.ctime() as u32 == c_sec
+                && disk.mtime() as u32 == m_sec
+                && (c_nsec == 0 || disk.ctime_nsec() as u32 == c_nsec)
+                && (m_nsec == 0 || disk.mtime_nsec() as u32 == m_nsec)
+                && disk.dev() as u32 == be_u32(hdr, 16)
+                && disk.ino() as u32 == be_u32(hdr, 20)
+                && disk.uid() == be_u32(hdr, 28)
+                && disk.gid() == be_u32(hdr, 32);
+            if !same_type || !same_stat {
+                return true;
+            }
+            // Re-hash content whenever sharing/aliasing the index's second or touched <2s ago.
+            let may_be_racy = m_sec64 >= idx_sec
+                || m_nsec == 0
+                || idx_nsec == 0
+                || disk.ctime().saturating_add(2) > now_sec;
+            may_be_racy
+                && !self.racy_entry_content_matches(
+                    git_bin,
+                    wt_root,
+                    path,
+                    is_link,
+                    &hdr[40..60],
+                    &mut attr_dirs,
+                )
+        };
+        if scan_dircache_entries(&bytes, max_entries, differs) != Some(false)
+            || started.elapsed() > BUDGET
+        {
+            return false;
+        }
+        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        dircache_checksum_ok(&bytes)
+            && fs::metadata(&idx_path).is_ok_and(|m| stamp(&m) == stamp(&idx_meta))
+    }
+
+    #[cfg(not(unix))]
+    pub fn dircache_worktree_matches_index(&self, _git_bin: &Path, _max_entries: usize) -> bool {
+        false
+    }
+
+    #[cfg(not(unix))]
+    pub fn dircache_and_worktree_match_clean_tree(
+        &self,
+        _git_bin: &Path,
+        _tree: &Oid20,
+        _max_entries: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Re-hashes one entry and requires that no attribute could make Git transform its content
+    /// first: line-ending rules are inert without `\r`, and `filter`/`ident`/`working-tree-encoding`
+    /// must not be mentioned by any attributes file that applies to `path`.
+    #[cfg(unix)]
+    fn racy_entry_content_matches(
+        &self,
+        git_bin: &Path,
+        wt_root: &Path,
+        path: &[u8],
+        is_link: bool,
+        oid: &[u8],
+        checked_dirs: &mut std::collections::HashSet<Vec<u8>>,
+    ) -> bool {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        const MAX_BYTES: usize = 1024 * 1024;
+        let in_wt = |rel: &[u8]| wt_root.join(std::ffi::OsStr::from_bytes(rel));
+        let content = if is_link {
+            fs::read_link(in_wt(path)).ok().map(|t| t.into_os_string().into_vec())
+        } else {
+            read_bounded_regular_file(&in_wt(path), MAX_BYTES).ok().filter(|b| !b.contains(&b'\r'))
+        };
+        let Some(content) = content else { return false };
+        let mut blob = format!("blob {}\0", content.len()).into_bytes();
+        blob.extend_from_slice(&content);
+        if crate::odb::sha1_bytes(&blob) != oid {
+            return false;
+        }
+        if is_link {
+            return true;
+        }
+
+        let risky = |p: &Path, nested: bool| {
+            check_attr_path(p, MAX_BYTES, |b| {
+                gitattributes_has_warn_syntax(b, nested)
+                    || [&b"filter"[..], b"ident", b"encoding"]
+                        .iter()
+                        .any(|t| b.windows(t.len()).any(|w| w == *t))
             })
+        };
+        let risky_in_tree = |p: &Path, nested: bool| {
+            p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) || risky(p, nested)
+        };
+        let system_risky = || {
+            let mut system = Vec::new();
+            super::push_system_config_paths(git_bin, &mut system);
+            if let Ok(real_bin) = fs::canonicalize(git_bin) {
+                super::push_system_config_paths(&real_bin, &mut system);
+            }
+            system.iter().any(|p| risky(&p.with_file_name("gitattributes"), false))
+        };
+        if checked_dirs.insert(Vec::new())
+            && (self.extra_cfg.has_attr_tree
+                || env::var_os("GIT_ATTR_SOURCE").is_some()
+                || system_risky()
+                || self.global_attributes_path().is_some_and(|p| risky(&p, false))
+                || risky(&self.common_git_dir.join("info/attributes"), false)
+                || risky_in_tree(&wt_root.join(".gitattributes"), false))
+        {
+            return false;
+        }
+        path.iter().enumerate().filter(|&(_, &b)| b == b'/').all(|(i, _)| {
+            !checked_dirs.insert(path[..i].to_vec())
+                || !risky_in_tree(&in_wt(&path[..i]).join(".gitattributes"), true)
+        })
     }
 
     fn any_dircache_gitattributes(&self, mut pred: impl FnMut(&Path) -> bool) -> bool {
@@ -797,18 +1047,30 @@ pub(crate) fn scan_dircache_bytes(
     max_entries: usize,
     mut on_entry: impl FnMut(&[u8], u32, u16, u16, Oid20) -> bool,
 ) -> Option<bool> {
+    scan_dircache_entries(bytes, max_entries, |path, hdr, ext_flags| {
+        let stage = (be_u16(hdr, 60) >> 12) & 3;
+        on_entry(path, be_u32(hdr, 24), stage, ext_flags, hdr[40..60].try_into().unwrap())
+    })
+}
+
+/// Walks every `DIRC` entry, passing `(path, 62-byte fixed header, extended flags)`. Returns
+/// `Some(true)` once `on_entry` does, `Some(false)` after a clean full scan, `None` if malformed.
+fn scan_dircache_entries(
+    bytes: &[u8],
+    max_entries: usize,
+    mut on_entry: impl FnMut(&[u8], &[u8], u16) -> bool,
+) -> Option<bool> {
     (bytes.len() >= 32 && &bytes[0..4] == b"DIRC").then_some(())?;
     let (ver, count, end) = (be_u32(bytes, 4), be_u32(bytes, 8) as usize, bytes.len() - 20);
     (matches!(ver, 2..=4) && count <= max_entries && count <= (end - 12) / 62).then_some(())?;
     let (mut pos, mut prev_path) = (12usize, Vec::<u8>::new());
     for _ in 0..count {
         (pos + 62 <= end).then_some(())?;
-        let (mode, flags) = (be_u32(bytes, pos + 24), be_u16(bytes, pos + 60));
-        let (stage, extended) = ((flags >> 12) & 3, ver >= 3 && (flags & 0x4000) != 0);
+        let (hdr, flags) = (&bytes[pos..pos + 62], be_u16(bytes, pos + 60));
+        let extended = ver >= 3 && (flags & 0x4000) != 0;
         let hdr_len = if extended { 64usize } else { 62usize };
         (pos + hdr_len <= end).then_some(())?;
         let ext_flags = if extended { be_u16(bytes, pos + 62) } else { 0 };
-        let oid: Oid20 = bytes[pos + 40..pos + 60].try_into().unwrap();
         if ver <= 3 {
             let (ps, hint) = (pos + hdr_len, (flags & 0x0fff) as usize);
             let rel_nul = if hint < 0x0fff {
@@ -816,7 +1078,7 @@ pub(crate) fn scan_dircache_bytes(
             } else {
                 bytes[ps..end].iter().position(|&b| b == 0)?
             };
-            if on_entry(&bytes[ps..ps + rel_nul], mode, stage, ext_flags, oid) {
+            if on_entry(&bytes[ps..ps + rel_nul], hdr, ext_flags) {
                 return Some(true);
             }
             pos = pos.checked_add((hdr_len + rel_nul + 8) & !7).filter(|&p| p <= end)?;
@@ -834,7 +1096,7 @@ pub(crate) fn scan_dircache_bytes(
             let rel_nul = bytes[cur..end].iter().position(|&b| b == 0)?;
             prev_path.truncate(keep);
             prev_path.extend_from_slice(&bytes[cur..cur + rel_nul]);
-            if on_entry(&prev_path, mode, stage, ext_flags, oid) {
+            if on_entry(&prev_path, hdr, ext_flags) {
                 return Some(true);
             }
             pos = cur + rel_nul + 1;
@@ -851,6 +1113,32 @@ pub(crate) fn scan_dircache_bytes(
 }
 
 const MAX_DIRCACHE_CLEAN_CHECK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads a `DIRC` v2/v3/v4 index of at most `max_entries` entries, judging the 12-byte header
+/// before reading the rest. The metadata belongs to the very file the bytes came from.
+#[cfg(unix)]
+fn read_small_dircache(path: &Path, max_entries: usize) -> Option<(fs::Metadata, Vec<u8>)> {
+    let mut f = crate::sys::open_nonblocking_ro(path).ok()?;
+    let meta = f.metadata().ok()?;
+    let len = usize::try_from(meta.len()).ok()?;
+    (meta.is_file() && (32..=MAX_DIRCACHE_CLEAN_CHECK_BYTES).contains(&len)).then_some(())?;
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).ok()?;
+    (&hdr[..4] == b"DIRC"
+        && matches!(be_u32(&hdr, 4), 2..=4)
+        && be_u32(&hdr, 8) as usize <= max_entries)
+        .then_some(())?;
+    let mut bytes = Vec::with_capacity(len + 1);
+    bytes.extend_from_slice(&hdr);
+    f.take((len - hdr.len() + 1) as u64).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == len).then_some((meta, bytes))
+}
+
+#[cfg(unix)]
+const EMPTY_BLOB_OID: Oid20 = [
+    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2,
+    0xe4, 0x8c, 0x53, 0x91,
+];
 
 fn eoie_extensions_offset(bytes: &[u8], end: usize) -> Option<usize> {
     // Git's SHA-1 `EOIE` extension sits immediately before the 20-byte index trailer:
@@ -944,16 +1232,27 @@ pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> boo
     let Ok(bytes) = read_bounded_regular_file(&idx_path, MAX_DIRCACHE_CLEAN_CHECK_BYTES) else {
         return false;
     };
+    dircache_entries_match_tree(&bytes, expected_tree) && dircache_checksum_ok(&bytes)
+}
+
+/// Trailing SHA-1, or the all-zero trailer `index.skipHash=true` writes.
+fn dircache_checksum_ok(bytes: &[u8]) -> bool {
+    let (body, trailer) = bytes.split_at(bytes.len() - 20);
+    trailer == ZERO_OID || crate::odb::sha1_bytes(body) == trailer
+}
+
+/// `dircache_matches_clean_tree` on bytes already in memory, without the checksum.
+fn dircache_entries_match_tree(bytes: &[u8], expected_tree: &Oid20) -> bool {
     if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
         return false;
     }
-    let (ver, num_entries, end) = (be_u32(&bytes, 4), be_u32(&bytes, 8) as usize, bytes.len() - 20);
+    let (ver, num_entries, end) = (be_u32(bytes, 4), be_u32(bytes, 8) as usize, bytes.len() - 20);
     if !matches!(ver, 2..=4) || num_entries > (end - 12) / 62 {
         return false;
     }
 
-    if let Some(ext_off) = eoie_extensions_offset(&bytes, end)
-        && scan_dircache_extensions(&bytes, ext_off, end, num_entries) != Some(*expected_tree)
+    if let Some(ext_off) = eoie_extensions_offset(bytes, end)
+        && scan_dircache_extensions(bytes, ext_off, end, num_entries) != Some(*expected_tree)
     {
         return false;
     }
@@ -963,7 +1262,7 @@ pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> boo
         if pos + 62 > end {
             return false;
         }
-        let (mode, flags) = (be_u32(&bytes, pos + 24), be_u16(&bytes, pos + 60));
+        let (mode, flags) = (be_u32(bytes, pos + 24), be_u16(bytes, pos + 60));
         let (stage, extended) = ((flags >> 12) & 3, ver >= 3 && (flags & 0x4000) != 0);
         if stage != 0 || (mode & 0o170000) == 0o160000 {
             return false;
@@ -972,7 +1271,7 @@ pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> boo
         if pos + hdr_len > end {
             return false;
         }
-        if extended && (be_u16(&bytes, pos + 62) & 0x2000) != 0 {
+        if extended && (be_u16(bytes, pos + 62) & 0x2000) != 0 {
             return false;
         }
         if ver <= 3 {
@@ -1027,11 +1326,7 @@ pub fn dircache_matches_clean_tree(git_dir: &Path, expected_tree: &Oid20) -> boo
         }
     }
 
-    if scan_dircache_extensions(&bytes, pos, end, num_entries) != Some(*expected_tree) {
-        return false;
-    }
-    let trailer = &bytes[end..];
-    trailer == ZERO_OID || crate::odb::sha1_bytes(&bytes[..end]) == trailer
+    scan_dircache_extensions(bytes, pos, end, num_entries) == Some(*expected_tree)
 }
 
 #[cfg(unix)]
@@ -1105,6 +1400,41 @@ fn discover_git_dir(start: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
             return None;
         }
     }
+}
+
+/// Mirrors Git's `GIT_CEILING_DIRECTORIES` rule for a repository found at `found` from `cwd` (both
+/// canonical): the start directory is never excluded, and a ceiling strictly above `cwd` limits the
+/// ascent to directories strictly below it. Relative and missing entries are skipped as in Git. An
+/// empty entry (which disables canonicalization of later entries) defers, and so does a missing one
+/// spelled with `..` (or quoted, on Windows), which Git may still resolve to a real ceiling.
+fn ceilings_allow_discovery(cwd: &Path, found: &Path) -> bool {
+    let Some(raw) = env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    cwd == found
+        || env::split_paths(&raw).all(|entry| {
+            if entry.as_os_str().is_empty() {
+                return false;
+            }
+            if !entry.is_absolute() {
+                return true;
+            }
+            match fs::canonicalize(&entry) {
+                Ok(ceil) => {
+                    ceil == cwd
+                        || !cwd.starts_with(&ceil)
+                        || (found.starts_with(&ceil) && found != ceil)
+                }
+                Err(e) => {
+                    !entry.components().any(|c| c == std::path::Component::ParentDir)
+                        && !(cfg!(windows) && raw.as_encoded_bytes().contains(&b'"'))
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                }
+            }
+        })
 }
 
 #[inline]
@@ -1441,6 +1771,8 @@ fn scan_git_config_file(
                         _ => cfg.passthrough_only = true,
                     }
                 } else {
+                    // Git's repository-format reader does not follow includes.
+                    cfg.passthrough_only |= depth > 0 && sec_s == b"extensions";
                     cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
                     extra.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
                 }

@@ -451,8 +451,7 @@ pub(super) fn try_rev_list_count(e: LogEnv<'_>, has_fp: bool) -> Option<i32> {
     const OK_R: &str = "--count --left-right --no-merges --merges --first-parent";
     let (p, repo) = (e.plan, e.repo);
     let r_ok = p.render_args.iter().all(|a| flag_in(a.as_encoded_bytes(), OK_R));
-    let lr_bad =
-        p.is_rev_list_left_right() && (p.skip_count.is_some() || p.max_count.is_some() || has_fp);
+    let lr_bad = p.is_rev_list_left_right() && (p.skip_count.is_some() || p.max_count.is_some());
     let flt_bad = p.has_meta_patterns()
         || p.has_active_diff_filter()
         || p.has_since_bound
@@ -463,8 +462,22 @@ pub(super) fn try_rev_list_count(e: LogEnv<'_>, has_fp: bool) -> Option<i32> {
         || p.uses_custom_pretty_alias
         || !p.pathspecs.is_empty()
         || repo.has_ambiguous_head_ref();
-    if !env_ok || !r_ok || lr_bad || flt_bad || misc_bad {
+    if !env_ok || !r_ok || lr_bad || flt_bad || misc_bad || repo.has_warn_worktree_gitattributes() {
         return None;
+    }
+    let from_graph = |quick| crate::plumbing::try_accel_rev_list_count(repo, p, has_fp, quick);
+    // A commit-graph answers without mapping a `.zgidx` that can run to hundreds of megabytes.
+    let graph_first = !p.no_merges
+        && !p.only_merges
+        && odb::CommitGraphPainter::graph_file_exists(&repo.common_git_dir);
+    if graph_first && let Some(code) = from_graph(true) {
+        return Some(code);
+    }
+    // First-parent walks were not cut short above, so asking again would change nothing.
+    let without_zgidx = || if graph_first && has_fp { None } else { from_graph(false) };
+    if p.is_rev_list_left_right() && has_fp {
+        // The `.zgidx` walks cannot split sides along first parents.
+        return without_zgidx();
     }
     let (pending_base, extra_tips, count_mapped) = if p.is_plain_head_walk {
         let warm = repo.open_warm_index().map(|m| (None, 0usize, m));
@@ -478,7 +491,7 @@ pub(super) fn try_rev_list_count(e: LogEnv<'_>, has_fp: bool) -> Option<i32> {
     };
     let Some(m) = count_mapped else {
         index::maybe_spawn_background_autowarm(e.git_bin, repo);
-        return None;
+        return without_zgidx();
     };
     let qp = QueryPolicy {
         exclude_merges: p.no_merges,
@@ -486,18 +499,20 @@ pub(super) fn try_rev_list_count(e: LogEnv<'_>, has_fp: bool) -> Option<i32> {
         ..Default::default()
     };
     let m = m.with_query_policy(qp);
-    if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) != 0 || repo.has_warn_worktree_gitattributes()
-    {
+    if (m.repo_flags & index::REPO_FLAG_WARN_GITATTR) != 0 {
         return None;
     }
     let (ht, gw) = (pending_base.unwrap_or(e.head_oid), strip_meta_walk_args(&p.walk_args, true));
-    let out_line = if p.is_rev_list_left_right() {
-        let lr = if p.is_plain_head_walk {
-            m.count_cached_head_walk(repo, &ht).map(|n| (0usize, n.saturating_add(extra_tips)))
-        } else {
-            m.count_left_right_graph_walk(repo, &gw, p.had_dashdash)
-        }?;
-        format!("{}\t{}\n", lr.0, lr.1)
+    let zgidx_line = if p.is_rev_list_left_right() {
+        m.count_cached_head_walk(repo, &ht)
+            .filter(|_| p.is_plain_head_walk)
+            .map(|n| (0usize, n.saturating_add(extra_tips)))
+            .or_else(|| {
+                (!p.is_plain_head_walk)
+                    .then(|| m.count_left_right_graph_walk(repo, &gw, p.had_dashdash))
+                    .flatten()
+            })
+            .map(|lr| format!("{}\t{}\n", lr.0, lr.1))
     } else {
         let counted = if p.is_plain_head_walk {
             m.count_cached_head_walk(repo, &ht).map(|n| n.saturating_add(extra_tips))
@@ -513,9 +528,14 @@ pub(super) fn try_rev_list_count(e: LogEnv<'_>, has_fp: bool) -> Option<i32> {
                     .count_graph_walk(repo, &bgw, p.had_dashdash)
                     .map(|n| n.saturating_add(ex))
             })
-        }?;
-        let after_skip = counted.saturating_sub(p.skip_count.unwrap_or(0));
-        format!("{}\n", p.max_count.map_or(after_skip, |n| after_skip.min(n)))
+        };
+        counted.map(|c| {
+            let after_skip = c.saturating_sub(p.skip_count.unwrap_or(0));
+            format!("{}\n", p.max_count.map_or(after_skip, |n| after_skip.min(n)))
+        })
+    };
+    let Some(out_line) = zgidx_line else {
+        return without_zgidx();
     };
     let code = emit_accel_raw_or_fallback(out_line.as_bytes())?;
     std::mem::forget(m);

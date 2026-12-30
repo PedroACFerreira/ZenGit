@@ -1,7 +1,7 @@
 //! Raw commit header/ident/timestamp parser, `HexOid`, `format_raw_commit_pretty` renderer,
 //! and 64-hop cycle-checked annotated tag peeling.
 
-use std::{fs::File, path::Path};
+use std::{fs::File, io::Write as _, path::Path};
 
 use flate2::FlushDecompress;
 
@@ -149,14 +149,58 @@ fn split_strict_ident(raw: &[u8]) -> Option<StrictIdent<'_>> {
     Some((name, email, ts, tz))
 }
 
-/// Formats a Git `<unix_ts> <[+-]HHMM>` ident timestamp matching `%ai`/`%ci` (`strict == false`:
-/// `YYYY-MM-DD HH:MM:SS +ZZZZ`) or `%aI`/`%cI` (`strict == true`: `YYYY-MM-DDTHH:MM:SS+ZZ:ZZ`,
-/// using `Z` when offset is zero and normalizing `-0000` to `+0000`/`Z` just like stock Git).
-fn format_git_iso_date(ts: &[u8], tz: &[u8], strict: bool) -> Option<String> {
+/// Date styles Git renders from the commit alone, without the clock or the local time zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitDateMode {
+    Normal,
+    Short,
+    Iso,
+    IsoStrict,
+    Rfc2822,
+    Unix,
+    Raw,
+}
+
+impl CommitDateMode {
+    /// Parses a `--date=<mode>` value (case-sensitive, as in Git); other modes are `None`.
+    pub fn from_cli(spec: &[u8]) -> Option<Self> {
+        Some(match spec {
+            b"default" => Self::Normal,
+            b"short" => Self::Short,
+            b"iso" | b"iso8601" => Self::Iso,
+            b"iso-strict" | b"iso8601-strict" => Self::IsoStrict,
+            b"rfc" | b"rfc2822" => Self::Rfc2822,
+            b"unix" => Self::Unix,
+            b"raw" => Self::Raw,
+            _ => return None,
+        })
+    }
+}
+
+/// Appends a strict ident `<unix_ts> <[+-]HHMM>` timestamp the way Git's C-locale `show_date` does.
+/// Every mode prints a `-0000` offset as `+0000` (`Z` in strict ISO). `None` outside 1970..=9999.
+fn push_git_date(out: &mut Vec<u8>, ts: &[u8], tz: &[u8], mode: CommitDateMode) -> Option<()> {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let sign_ch = if tz[0] == b'-' && tz != b"-0000" { '-' } else { '+' };
+    match mode {
+        CommitDateMode::Unix => {
+            out.extend_from_slice(ts);
+            return Some(());
+        }
+        CommitDateMode::Raw => {
+            out.extend_from_slice(ts);
+            out.extend_from_slice(&[b' ', sign_ch as u8]);
+            out.extend_from_slice(&tz[1..]);
+            return Some(());
+        }
+        _ => {}
+    }
     let ts_secs: i64 = std::str::from_utf8(ts).ok()?.parse().ok()?;
     let sign: i64 = if tz[0] == b'-' { -1 } else { 1 };
-    let tz_hh = ((tz[1] - b'0') * 10 + (tz[2] - b'0')) as i64;
-    let tz_mm = ((tz[3] - b'0') * 10 + (tz[4] - b'0')) as i64;
+    let tz_hh = i64::from((tz[1] - b'0') * 10 + (tz[2] - b'0'));
+    let tz_mm = i64::from((tz[3] - b'0') * 10 + (tz[4] - b'0'));
     if tz_hh > 23 || tz_mm > 59 {
         return None;
     }
@@ -168,9 +212,7 @@ fn format_git_iso_date(ts: &[u8], tz: &[u8], strict: bool) -> Option<String> {
     }
     let days = local_secs / 86_400;
     let rem = local_secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
+    let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
 
     // Howard Hinnant's `civil_from_days` algorithm (exact proleptic Gregorian calendar).
     let z = days + 719_468;
@@ -184,20 +226,34 @@ fn format_git_iso_date(ts: &[u8], tz: &[u8], strict: bool) -> Option<String> {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
 
-    let sign_ch = if tz_offset_secs < 0 { '-' } else { '+' };
-    if strict {
-        if tz_offset_secs == 0 {
-            Some(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"))
-        } else {
-            Some(format!(
-                "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{sign_ch}{tz_hh:02}:{tz_mm:02}"
-            ))
-        }
-    } else {
-        Some(format!(
+    // 1970-01-01 was a Thursday.
+    let wday = WEEKDAYS[((days + 4) % 7) as usize];
+    let mon = MONTHS[(month - 1) as usize];
+    match mode {
+        CommitDateMode::Normal if tz == b"-0001" => return None,
+        CommitDateMode::Normal => write!(
+            out,
+            "{wday} {mon} {day} {hour:02}:{min:02}:{sec:02} {year} {sign_ch}{tz_hh:02}{tz_mm:02}"
+        ),
+        CommitDateMode::Rfc2822 => write!(
+            out,
+            "{wday}, {day} {mon} {year} {hour:02}:{min:02}:{sec:02} {sign_ch}{tz_hh:02}{tz_mm:02}"
+        ),
+        CommitDateMode::Iso => write!(
+            out,
             "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} {sign_ch}{tz_hh:02}{tz_mm:02}"
-        ))
+        ),
+        CommitDateMode::IsoStrict if tz_offset_secs == 0 => {
+            write!(out, "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+        }
+        CommitDateMode::IsoStrict => write!(
+            out,
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{sign_ch}{tz_hh:02}:{tz_mm:02}"
+        ),
+        CommitDateMode::Short => write!(out, "{year:04}-{month:02}-{day:02}"),
+        CommitDateMode::Unix | CommitDateMode::Raw => return None,
     }
+    .ok()
 }
 
 fn parse_commit_msg_parts(msg: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
@@ -238,6 +294,8 @@ fn parse_lower_hex40(s: &[u8]) -> Option<[u8; 40]> {
         .then(|| s.try_into().ok())?
 }
 
+/// Renders one commit through a `--format` pattern, or `None` when stock Git must do it. `date_mode`
+/// is the style of `%ad`/`%cd`; `None` defers on those two placeholders only.
 #[allow(clippy::too_many_arguments)]
 pub fn format_raw_commit_pretty(
     odb: &GitOdb,
@@ -248,6 +306,7 @@ pub fn format_raw_commit_pretty(
     allow_parents: bool,
     allow_ident_names: bool,
     abbrev_min: Option<usize>,
+    date_mode: Option<CommitDateMode>,
 ) -> Option<Vec<u8>> {
     if pattern.is_empty() {
         return Some(Vec::new());
@@ -261,7 +320,7 @@ pub fn format_raw_commit_pretty(
     let mut tree_hex: Option<[u8; 40]> = None;
     let mut parents_hex: Vec<[u8; 40]> = Vec::new();
     let (mut author_parts, mut committer_parts) = (None, None);
-    let mut in_skip_multiline = false;
+    let (mut in_skip_multiline, mut encoding) = (false, None::<&[u8]>);
     for line in hdr.split(|&b| b == b'\n') {
         if in_skip_multiline {
             if line.starts_with(b" ") {
@@ -287,7 +346,7 @@ pub fn format_raw_commit_pretty(
             }
             committer_parts = Some(split_strict_ident(c)?);
         } else if let Some(enc) = line.strip_prefix(b"encoding ") {
-            if !enc.trim_ascii().eq_ignore_ascii_case(b"utf-8") {
+            if !enc.trim_ascii().eq_ignore_ascii_case(b"utf-8") || encoding.replace(enc).is_some() {
                 return None;
             }
         } else if line.starts_with(b"gpgsig ")
@@ -322,6 +381,7 @@ pub fn format_raw_commit_pretty(
                 let toid = parse_hex_oid(&tree_hex)?;
                 out.extend_from_slice(odb.abbreviate_oid(&toid, abbrev_min)?.as_bytes());
             }
+            b'e' => out.extend_from_slice(encoding.unwrap_or_default()),
             b'P' => {
                 if !allow_parents {
                     return None;
@@ -358,14 +418,22 @@ pub fn format_raw_commit_pretty(
             }
             who @ (b'a' | b'c') => {
                 let (n, e, t, tz) = if who == b'a' { (an, ae, at, atz) } else { (cn, ce, ct, ctz) };
-                match *pattern.get(i + 2)? {
-                    b'n' if allow_ident_names => out.extend_from_slice(n),
-                    b'e' if allow_ident_names => out.extend_from_slice(e),
-                    b't' => out.extend_from_slice(t),
-                    b'i' => out.extend_from_slice(format_git_iso_date(t, tz, false)?.as_bytes()),
-                    b'I' => out.extend_from_slice(format_git_iso_date(t, tz, true)?.as_bytes()),
+                let mode = match *pattern.get(i + 2)? {
+                    b'n' | b'e' if !allow_ident_names => return None,
+                    field @ (b'n' | b'e') => {
+                        out.extend_from_slice(if field == b'n' { n } else { e });
+                        i += 3;
+                        continue;
+                    }
+                    b'd' => date_mode?,
+                    b'D' => CommitDateMode::Rfc2822,
+                    b's' => CommitDateMode::Short,
+                    b'i' => CommitDateMode::Iso,
+                    b'I' => CommitDateMode::IsoStrict,
+                    b't' => CommitDateMode::Unix,
                     _ => return None,
-                }
+                };
+                push_git_date(&mut out, t, tz, mode)?;
                 i += 3;
                 continue;
             }
@@ -688,5 +756,40 @@ fn parse_git_timestamp_strtoumax(ts_part: &[u8]) -> u64 {
         0u64.wrapping_sub(acc)
     } else {
         acc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Expected strings were printed by stock Git 2.56.
+    #[test]
+    fn git_dates_match_stock_output() {
+        use CommitDateMode::*;
+        let render = |ts: &str, tz: &str, mode| {
+            let mut out = Vec::new();
+            push_git_date(&mut out, ts.as_bytes(), tz.as_bytes(), mode)
+                .map(|()| String::from_utf8(out).unwrap())
+        };
+        for (ts, tz, mode, want) in [
+            ("1112911993", "+0200", Normal, "Fri Apr 8 00:13:13 2005 +0200"),
+            ("1112911993", "+0200", Rfc2822, "Fri, 8 Apr 2005 00:13:13 +0200"),
+            ("1112911993", "+0200", Short, "2005-04-08"),
+            ("1112911993", "+0200", Raw, "1112911993 +0200"),
+            ("1112911993", "-0000", Normal, "Thu Apr 7 22:13:13 2005 +0000"),
+            ("1112911993", "-0000", Raw, "1112911993 +0000"),
+            ("1112911993", "-0000", IsoStrict, "2005-04-07T22:13:13Z"),
+            ("1113811993", "-0330", Normal, "Mon Apr 18 04:43:13 2005 -0330"),
+            ("1113811993", "-0330", IsoStrict, "2005-04-18T04:43:13-03:30"),
+            ("86400", "-0030", Iso, "1970-01-01 23:30:00 -0030"),
+            ("0", "+0000", Rfc2822, "Thu, 1 Jan 1970 00:00:00 +0000"),
+            ("0", "-0500", Raw, "0 -0500"),
+            ("253402300799", "+0000", Normal, "Fri Dec 31 23:59:59 9999 +0000"),
+        ] {
+            assert_eq!(render(ts, tz, mode).as_deref(), Some(want), "{ts} {tz} {mode:?}");
+        }
+        assert_eq!(render("0", "-0500", Short), None);
+        assert_eq!(render("253402300800", "+0000", Short), None);
     }
 }

@@ -1,7 +1,14 @@
 //! Zero-spawn in-process Git ODB & ref plumbing accelerators (`rev-parse`, `symbolic-ref`,
 //! `branch --show-current`, `show-ref`, `show`, `cat-file`, `ls-tree`, `log -1`, and `diff --name-*`).
 
-use std::{env, ffi::OsString, fs, io::IsTerminal, path::Path};
+use std::{
+    collections::{BinaryHeap, HashMap},
+    env,
+    ffi::OsString,
+    fs,
+    io::IsTerminal,
+    path::Path,
+};
 
 use crate::{cli, index, odb, stats};
 
@@ -179,23 +186,89 @@ fn push_checked_os_line(out: &mut Vec<u8>, p: &Path, precompose: bool) -> Option
     })
 }
 
-fn try_accel_rev_parse_pure_wt(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
-    let repo = sp.resolve_trusted_worktree_repo(git_bin)?;
-    if pager_cfg_blocks(&repo, &sp.global_args) {
+/// Accepts only revision spellings `rev-parse` prints as exactly one object name.
+fn plain_rev_spec(arg: &OsString) -> Option<&str> {
+    std::str::from_utf8(arg.as_encoded_bytes()).ok().filter(|s| {
+        !s.is_empty() && !s.starts_with([':', '^', '-']) && !s.contains("..") && !s.contains("@{")
+    })
+}
+
+fn resolve_existing_rev(
+    odb: &odb::GitOdb,
+    repo: &index::RepoContext,
+    spec: &str,
+) -> Option<odb::Oid20> {
+    let oid = match spec.split_once(':') {
+        Some((rev, path)) => resolve_colon_subpath(
+            odb,
+            &repo.resolve_rev_to_tree_oid(odb, rev)?,
+            path.as_bytes(),
+            repo.cfg.effective_precompose_unicode(),
+            false,
+        )?,
+        None => repo.resolve_rev_to_oid(odb, spec)?,
+    };
+    odb.object_exists_fast(&oid).then_some(oid)
+}
+
+/// Answers `rev-parse` worktree queries, `--abbrev-ref`/`--symbolic-full-name HEAD`, and plain
+/// revisions, freely mixed, in one pass. Output is buffered in argument order and nothing is
+/// written unless every argument resolves: stock Git prints the earlier lines before failing.
+pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    const KNOWN_FLAGS: &str = "--is-bare-repository --is-inside-work-tree --is-inside-git-dir \
+        --is-shallow-repository --show-toplevel --show-prefix --show-cdup \
+        --git-dir --git-common-dir --absolute-git-dir \
+        --path-format=absolute --path-format=relative \
+        --abbrev-ref --abbrev-ref=strict --abbrev-ref=loose --symbolic-full-name";
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NameMode {
+        Oid,
+        Full,
+        Abbrev,
+    }
+
+    if sp.has_env_gd_wt_or_nonbenign_c() || sp.rest.is_empty() || sp.rest.len() > 40 {
+        return None;
+    }
+    // `--short` implies `--verify`, which moves the single revision's line after all other output.
+    if sp.rest.iter().any(|a| {
+        let b = a.as_encoded_bytes();
+        flag_in(b, "--verify -q --quiet --short") || b.starts_with(b"--short=")
+    }) {
+        return try_accel_rev_parse_single(git_bin, sp);
+    }
+    let mut has_rev = false;
+    for a in sp.rest {
+        if a.as_encoded_bytes().starts_with(b"-") {
+            flag_in(a.as_encoded_bytes(), KNOWN_FLAGS).then_some(())?;
+        } else {
+            plain_rev_spec(a)?;
+            has_rev = true;
+        }
+    }
+
+    let repo = if has_rev {
+        sp.resolve_trusted_refs_repo(git_bin, false)?
+    } else {
+        sp.resolve_trusted_worktree_repo(git_bin)?
+    };
+    if pager_cfg_blocks(&repo, &sp.global_args) || (has_rev && repo.has_ambiguous_head_ref()) {
         return None;
     }
     let (in_git, precomp) = (
         repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir),
         repo.cfg.effective_precompose_unicode(),
     );
-    let canon_clean_cwd = env::current_dir().ok().is_some_and(|mut eff| {
-        for step in sp.cwd_ov.iter().filter(|s| !s.is_empty()) {
-            let p = Path::new(step);
-            eff = if p.is_absolute() { p.to_path_buf() } else { eff.join(p) };
-        }
-        let norm: std::path::PathBuf = eff.components().collect();
-        norm == repo.work_base && fs::canonicalize(&norm).ok().as_ref() == Some(&repo.work_base)
-    });
+    let canon_clean_cwd = || {
+        env::current_dir().ok().is_some_and(|mut eff| {
+            for step in sp.cwd_ov.iter().filter(|s| !s.is_empty()) {
+                let p = Path::new(step);
+                eff = if p.is_absolute() { p.to_path_buf() } else { eff.join(p) };
+            }
+            let norm: std::path::PathBuf = eff.components().collect();
+            norm == repo.work_base && fs::canonicalize(&norm).ok().as_ref() == Some(&repo.work_base)
+        })
+    };
     let dot_git_matches = |wt: &Path| {
         let dg = wt.join(".git");
         fs::metadata(&dg).is_ok_and(|m| m.is_dir())
@@ -210,11 +283,19 @@ fn try_accel_rev_parse_pure_wt(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option
     let push_bool =
         |out: &mut Vec<u8>, v: bool| out.extend_from_slice(if v { b"true\n" } else { b"false\n" });
 
-    let mut path_format_abs = false;
-    let mut out = Vec::with_capacity(sp.rest.len() * 32);
+    let (mut path_abs, mut path_rel, mut name_mode) = (false, false, NameMode::Oid);
+    let mut odb_slot: Option<odb::GitOdb> = None;
+    let mut out = Vec::with_capacity(sp.rest.len() * 41);
     for arg in sp.rest {
         match arg.as_encoded_bytes() {
-            b"--path-format=absolute" => path_format_abs = true,
+            b"--path-format=absolute" => (path_abs, path_rel) = (true, false),
+            b"--path-format=relative" => (path_abs, path_rel) = (false, true),
+            b"--symbolic-full-name" => {
+                if name_mode == NameMode::Oid {
+                    name_mode = NameMode::Full;
+                }
+            }
+            b if b.starts_with(b"--abbrev-ref") => name_mode = NameMode::Abbrev,
             b"--is-bare-repository" => {
                 if (repo.cfg.set_mask & cli::CFG_SET_BARE) == 0
                     && (in_git || repo.worktree_root.is_none())
@@ -230,7 +311,7 @@ fn try_accel_rev_parse_pure_wt(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option
             b"--is-shallow-repository" => {
                 push_bool(&mut out, repo.common_git_dir.join("shallow").is_file())
             }
-            b"--show-toplevel" if !in_git && !cfg!(windows) => {
+            b"--show-toplevel" if !in_git && !cfg!(windows) && !path_rel => {
                 push_checked_os_line(&mut out, repo.worktree_root.as_ref()?, precomp)?
             }
             b"--show-prefix" if !in_git && !cfg!(windows) => {
@@ -253,72 +334,80 @@ fn try_accel_rev_parse_pure_wt(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option
                 push_cdup(&mut out, repo.worktree_root.as_ref()?)?;
                 out.push(b'\n');
             }
-            b"--absolute-git-dir" if !cfg!(windows) => {
+            b"--absolute-git-dir" if !cfg!(windows) && !path_rel => {
                 push_checked_os_line(&mut out, &repo.git_dir, precomp)?
             }
-            b"--git-dir" if !cfg!(windows) && !in_git && (path_format_abs || canon_clean_cwd) => {
+            b"--git-dir"
+                if !cfg!(windows) && !in_git && !path_rel && (path_abs || canon_clean_cwd()) =>
+            {
                 let wt = repo.worktree_root.as_ref()?;
                 (!precomp || repo.git_dir.as_os_str().as_encoded_bytes().is_ascii())
                     .then_some(())?;
-                if !path_format_abs && repo.work_base == *wt && dot_git_matches(wt) {
+                if !path_abs && repo.work_base == *wt && dot_git_matches(wt) {
                     out.extend_from_slice(b".git\n");
                 } else {
                     push_checked_os_line(&mut out, &repo.git_dir, precomp)?;
                 }
             }
             b"--git-common-dir"
-                if !cfg!(windows) && !in_git && (path_format_abs || canon_clean_cwd) =>
+                if !cfg!(windows) && !in_git && !path_rel && (path_abs || canon_clean_cwd()) =>
             {
                 let wt = repo.worktree_root.as_ref()?;
                 (!precomp || repo.common_git_dir.as_os_str().as_encoded_bytes().is_ascii())
                     .then_some(())?;
-                if !path_format_abs && repo.common_git_dir == repo.git_dir && dot_git_matches(wt) {
+                if !path_abs && repo.common_git_dir == repo.git_dir && dot_git_matches(wt) {
                     push_cdup(&mut out, wt)?;
                     out.extend_from_slice(b".git\n");
                 } else {
                     push_checked_os_line(&mut out, &repo.common_git_dir, precomp)?;
                 }
             }
-            _ => return None,
+            b if b.starts_with(b"-") => return None,
+            b if name_mode != NameMode::Oid => {
+                // Other revisions print a ref name, nothing, or an ambiguity error here.
+                if !matches!(b, b"HEAD" | b"@") || rev_may_name_a_file(&repo.work_base, arg) {
+                    return None;
+                }
+                let _ = repo.head_oid.filter(|&o| o != odb::ZERO_OID)?;
+                let name = match repo.read_head_symref_target().ok()? {
+                    Some(full) if name_mode == NameMode::Abbrev => {
+                        repo.unambiguous_short_head_branch(&full)?
+                    }
+                    Some(full) => full,
+                    None => "HEAD".to_string(),
+                };
+                out.extend_from_slice(name.as_bytes());
+                out.push(b'\n');
+            }
+            b => {
+                if repo.cfg.index_off || rev_may_name_a_file(&repo.work_base, arg) {
+                    return None;
+                }
+                let oid = if matches!(b, b"HEAD" | b"@") {
+                    repo.head_oid.filter(|&o| o != odb::ZERO_OID)?
+                } else {
+                    if odb_slot.is_none() {
+                        if index::history_overridden_loose(&repo.common_git_dir) {
+                            return None;
+                        }
+                        odb_slot = Some(odb::GitOdb::open_fast(&repo.common_git_dir)?);
+                    }
+                    resolve_existing_rev(odb_slot.as_ref()?, &repo, plain_rev_spec(arg)?)?
+                };
+                out.extend_from_slice(&odb::format_hex_oid(&oid));
+                out.push(b'\n');
+            }
         }
     }
-    emit_accel_raw_or_fallback(&out)
+    let res = emit_accel_raw_or_fallback(&out);
+    match odb_slot {
+        Some(odb) => finish_with_odb(odb, res),
+        None => res,
+    }
 }
 
-pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
-    const PURE_WT: &str = "--is-bare-repository --is-inside-work-tree --is-inside-git-dir \
-        --is-shallow-repository --show-toplevel --show-prefix --show-cdup \
-        --git-dir --git-common-dir --absolute-git-dir \
-        --path-format=absolute";
-    if sp.has_env_gd_wt_or_nonbenign_c() || sp.rest.is_empty() {
-        return None;
-    }
-    if sp.rest.len() <= 10 && sp.rest.iter().all(|a| flag_in(a.as_encoded_bytes(), PURE_WT)) {
-        return try_accel_rev_parse_pure_wt(git_bin, sp);
-    }
-
-    if sp.rest.len() == 2 && matches!(sp.rest[1].as_encoded_bytes(), b"HEAD" | b"@") {
-        let mode = sp.rest[0].as_encoded_bytes();
-        if matches!(mode, b"--abbrev-ref" | b"--symbolic-full-name") {
-            let repo = sp.resolve_trusted_refs_repo(git_bin, false)?;
-            if repo.cfg.is_reftable
-                || pager_cfg_blocks(&repo, &sp.global_args)
-                || repo.has_ambiguous_head_ref()
-            {
-                return None;
-            }
-            let _ = repo.head_oid.filter(|&o| o != odb::ZERO_OID)?;
-            let s = match repo.read_head_symref_target().ok()? {
-                Some(full) if mode == b"--abbrev-ref" => {
-                    repo.unambiguous_short_head_branch(&full)?
-                }
-                Some(full) => full,
-                None => "HEAD".to_string(),
-            };
-            return emit_line_bytes(s.as_bytes());
-        }
-    }
-
+/// `rev-parse [--verify [-q]] [--short[=<n>]] <rev>`: one revision and no other queries.
+fn try_accel_rev_parse_single(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     #[derive(Clone, Copy)]
     enum ShortMode {
         Default,
@@ -326,67 +415,36 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
     }
 
     let (mut saw_verify, mut has_quiet, mut short_mode) = (false, false, None::<ShortMode>);
-    let mut revs: Vec<&OsString> = Vec::with_capacity(sp.rest.len().min(32));
-    for a in sp.rest {
-        let b = a.as_encoded_bytes();
-        if !revs.is_empty() && b.starts_with(b"-") {
-            return None;
-        }
-        if b == b"--verify" {
-            saw_verify = true;
-        } else if matches!(b, b"-q" | b"--quiet") {
-            has_quiet = true;
-        } else if b == b"--short" {
-            short_mode = Some(ShortMode::Default);
-        } else if let Some(n_raw) = b.strip_prefix(b"--short=") {
-            if n_raw.is_empty() || !n_raw.iter().all(u8::is_ascii_digit) {
-                return None;
+    let (rev_arg, flags) = sp.rest.split_last()?;
+    let rev_str = plain_rev_spec(rev_arg)?;
+    for a in flags {
+        match a.as_encoded_bytes() {
+            b"--verify" => saw_verify = true,
+            b"-q" | b"--quiet" => has_quiet = true,
+            b"--short" => short_mode = Some(ShortMode::Default),
+            b => {
+                let n_raw = b.strip_prefix(b"--short=")?;
+                if n_raw.is_empty() || !n_raw.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let n = std::str::from_utf8(n_raw).ok()?.parse::<usize>().ok()?.clamp(4, 40);
+                short_mode = Some(ShortMode::Explicit(n));
             }
-            let n = std::str::from_utf8(n_raw).ok()?.parse::<usize>().ok()?.clamp(4, 40);
-            short_mode = Some(ShortMode::Explicit(n));
-        } else if !b.starts_with(b"-") {
-            if revs.len() >= 32 {
-                return None;
-            }
-            revs.push(a);
-        } else {
-            return None;
         }
     }
-    if revs.is_empty()
-        || (has_quiet && !saw_verify)
-        || ((saw_verify || short_mode.is_some()) && revs.len() != 1)
-    {
+    if has_quiet && !saw_verify {
         return None;
-    }
-
-    let mut rev_strs: Vec<&str> = Vec::with_capacity(revs.len());
-    for &rev_arg in &revs {
-        let s = std::str::from_utf8(rev_arg.as_encoded_bytes()).ok()?;
-        if s.is_empty()
-            || s.starts_with(':')
-            || s.starts_with('^')
-            || s.contains("..")
-            || s.contains("@{")
-        {
-            return None;
-        }
-        rev_strs.push(s);
     }
 
     let repo = sp.resolve_trusted_refs_repo(git_bin, false)?;
     if repo.cfg.index_off
         || pager_cfg_blocks(&repo, &sp.global_args)
         || repo.has_ambiguous_head_ref()
-        || (!saw_verify && revs.iter().any(|r| rev_may_name_a_file(&repo.work_base, r)))
+        || (!saw_verify && rev_may_name_a_file(&repo.work_base, rev_arg))
     {
         return None;
     }
-    if rev_strs.len() == 1
-        && matches!(rev_strs[0], "HEAD" | "@")
-        && short_mode.is_none()
-        && !repo.cfg.is_reftable
-    {
+    if matches!(rev_str, "HEAD" | "@") && short_mode.is_none() && !repo.cfg.is_reftable {
         return emit_oid_line(&repo.head_oid.filter(|&o| o != odb::ZERO_OID)?);
     }
     if index::history_overridden_loose(&repo.common_git_dir) {
@@ -398,35 +456,13 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
         Some(ShortMode::Default) => Some(repo.effective_abbrev_min_len().ok()?),
     };
 
-    let precomp = repo.cfg.effective_precompose_unicode();
     let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
-    let mut out = Vec::with_capacity(rev_strs.len() * 41);
-    for rev_str in rev_strs {
-        let oid = if let Some((rev_part, path_part)) = rev_str.split_once(':') {
-            if rev_part.is_empty() {
-                return None;
-            }
-            let root_tree = repo.resolve_rev_to_tree_oid(&odb, rev_part)?;
-            resolve_colon_subpath(&odb, &root_tree, path_part.as_bytes(), precomp, false)?
-        } else {
-            repo.resolve_rev_to_oid(&odb, rev_str)?
-        };
-        if !odb.object_exists_fast(&oid) {
-            return None;
-        }
-        match min_len_opt {
-            Some(min_n) => {
-                let abbrev = odb.abbreviate_oid(&oid, min_n)?;
-                out.extend_from_slice(abbrev.as_bytes());
-                out.push(b'\n');
-            }
-            None => {
-                out.extend_from_slice(&odb::format_hex_oid(&oid));
-                out.push(b'\n');
-            }
-        }
-    }
-    finish_with_odb(odb, emit_accel_raw_or_fallback(&out))
+    let oid = resolve_existing_rev(&odb, &repo, rev_str)?;
+    let res = match min_len_opt {
+        Some(min_n) => emit_line_bytes(odb.abbreviate_oid(&oid, min_n)?.as_bytes()),
+        None => emit_oid_line(&oid),
+    };
+    finish_with_odb(odb, res)
 }
 
 #[inline]
@@ -453,6 +489,109 @@ fn parse_commit_parents_from_raw(raw: &[u8]) -> Option<(Option<odb::Oid20>, bool
         }
     }
     Some((p0, is_merge))
+}
+
+/// Lists `exclude..include` in stock `git log` order when that order is provably newest-first:
+/// every visited child must be strictly newer than its parents and no two listed commits may share
+/// a timestamp. Defers on clock skew, ties, more than `max_listed` results, or a walk over 512.
+fn range_commits_by_date(
+    odb: &odb::GitOdb,
+    exclude: odb::Oid20,
+    include: odb::Oid20,
+    max_listed: usize,
+) -> Option<Vec<odb::Oid20>> {
+    const MAX_VISITED: usize = 512;
+    // Once only excluded commits remain, Git looks at 5 more for late skew; look a little further.
+    const SLOP: usize = 8;
+    let mut nodes = HashMap::<odb::Oid20, (odb::FullCommitMeta, bool)>::with_capacity(64);
+    let mut queue = BinaryHeap::new();
+    for (oid, excluded) in [(include, false), (exclude, true)] {
+        let meta = odb.read_commit_meta_only(&oid)?;
+        queue.push((meta.commit_time, oid));
+        nodes.insert(oid, (meta, excluded));
+    }
+    let (mut listed, mut last_listed_ts) = (Vec::new(), None::<u64>);
+    let (mut pending_listed, mut slop) = (1usize, SLOP);
+    while let Some((ts, oid)) = queue.pop() {
+        let (meta, excluded) = nodes.get(&oid)?;
+        let excluded = *excluded;
+        let parents: Vec<odb::Oid20> = if meta.extra_parents {
+            odb.read_all_parents_and_tree(&oid)?.1
+        } else {
+            [meta.p0, meta.p1].into_iter().flatten().collect()
+        };
+        if !excluded {
+            pending_listed -= 1;
+            if last_listed_ts == Some(ts) || listed.len() >= max_listed {
+                return None;
+            }
+            last_listed_ts = Some(ts);
+            listed.push(oid);
+        } else if pending_listed == 0 && last_listed_ts.is_none_or(|t| ts < t) {
+            if slop == 0 {
+                break;
+            }
+            slop -= 1;
+        }
+        for p in parents {
+            if let Some((p_meta, p_excluded)) = nodes.get_mut(&p) {
+                if p_meta.commit_time >= ts {
+                    return None;
+                }
+                // Strictly older than its child, so `p` is still queued.
+                if excluded && !*p_excluded {
+                    *p_excluded = true;
+                    pending_listed -= 1;
+                }
+            } else {
+                let p_meta = odb.read_commit_meta_only(&p)?;
+                if p_meta.commit_time >= ts || nodes.len() >= MAX_VISITED {
+                    return None;
+                }
+                pending_listed += usize::from(!excluded);
+                queue.push((p_meta.commit_time, p));
+                nodes.insert(p, (p_meta, excluded));
+            }
+        }
+    }
+    Some(listed)
+}
+
+/// Walks the top `k` commits from `start` in Git's streaming `commit_time` priority-queue order
+/// (`revs->limited == 0`), deferring only if two concurrent frontier commits tie on `commit_time`.
+fn top_k_commits_by_date(
+    odb: &odb::GitOdb,
+    start: odb::Oid20,
+    k: usize,
+) -> Option<Vec<odb::Oid20>> {
+    let start_meta = odb.read_commit_meta_only(&start)?;
+    let mut seen = std::collections::HashSet::with_capacity(k.saturating_mul(2));
+    let mut queue = BinaryHeap::with_capacity(16);
+    seen.insert(start);
+    queue.push((start_meta.commit_time, start));
+    let mut out = Vec::with_capacity(k);
+    while let Some((ts, oid)) = queue.pop() {
+        if queue.peek().is_some_and(|&(next_ts, _)| next_ts == ts) {
+            return None;
+        }
+        out.push(oid);
+        if out.len() >= k {
+            break;
+        }
+        let meta = odb.read_commit_meta_only(&oid)?;
+        let parents: Vec<odb::Oid20> = if meta.extra_parents {
+            odb.read_all_parents_and_tree(&oid)?.1
+        } else {
+            [meta.p0, meta.p1].into_iter().flatten().collect()
+        };
+        for p in parents {
+            if seen.insert(p) {
+                let pm = odb.read_commit_meta_only(&p)?;
+                queue.push((pm.commit_time, p));
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(super) fn try_accel_commit_show_or_log1(
@@ -489,8 +628,9 @@ pub(super) fn try_accel_commit_show_or_log1(
         mut cli_color,
         mut cli_abbrev_commit,
         mut fmt_raw,
+        mut cli_date,
         mut rev_arg,
-    ) = (None, None, None, None, None, None, None);
+    ) = (None, None, None, None, None, None, None, None);
 
     let mut i = 0usize;
     while i < sp.rest.len() {
@@ -514,7 +654,7 @@ pub(super) fn try_accel_commit_show_or_log1(
             b"--no-show-signature" => cli_show_sig = Some(false),
             b"--no-mailmap" | b"--no-use-mailmap" => cli_mailmap = Some(false),
             b"--mailmap" | b"--use-mailmap" => cli_mailmap = Some(true),
-            b"--no-decorate" => cli_decorate = Some(false),
+            b"--no-decorate" | b"--decorate=no" => cli_decorate = Some(false),
             b"--no-color" | b"--color=never" => cli_color = Some(false),
             b"--color=auto" => cli_color = None,
             b"--color" | b"--color=always" => cli_color = Some(true),
@@ -546,6 +686,15 @@ pub(super) fn try_accel_commit_show_or_log1(
                     .unwrap_or(&b[1..]);
                 (!nb.is_empty()).then_some(())?;
                 max_count = Some(parse_log_max_count_64(nb)?);
+            }
+            b"--date" => {
+                let spec = sp.rest.get(i + 1)?.as_encoded_bytes();
+                cli_date = Some(odb::CommitDateMode::from_cli(spec)?);
+                i += 2;
+                continue;
+            }
+            _ if b.starts_with(b"--date=") => {
+                cli_date = Some(odb::CommitDateMode::from_cli(&b[b"--date=".len()..])?);
             }
             _ if b.starts_with(b"--format=") || b.starts_with(b"--pretty=") => {
                 let spec = b.strip_prefix(b"--format=").or_else(|| b.strip_prefix(b"--pretty="))?;
@@ -694,35 +843,51 @@ pub(super) fn try_accel_commit_show_or_log1(
             return finish_with_odb(odb, emit_accel_raw_or_fallback(b""));
         }
         let max_out = max_count.unwrap_or(64);
-        let mut cur = oid_b;
-        let mut found_stop = false;
-        let mut total_before_stop = 0usize;
-        for step in 0..128usize {
-            if cur == oid_a {
-                found_stop = true;
-                break;
+        // A merge-free (or `--first-parent`) chain down to `A` has one possible order.
+        let linear_chain = || {
+            let (mut chain, mut cur) = (Vec::new(), oid_b);
+            for step in 0..128usize {
+                if cur == oid_a {
+                    return Some(chain);
+                }
+                if max_count.is_none() && step >= 64 {
+                    return None;
+                }
+                let (p0, is_merge) = if step < max_out {
+                    let (c_oid, raw) = read_commit(cur)?;
+                    let res = parse_commit_parents_from_raw(&raw)?;
+                    chain.push((c_oid, raw));
+                    res
+                } else {
+                    let meta = odb.read_commit_meta_only(&cur)?;
+                    (meta.p0, meta.p1.is_some() || meta.extra_parents)
+                };
+                if !first_parent && is_merge {
+                    return None;
+                }
+                cur = p0?;
             }
-            total_before_stop += 1;
-            if max_count.is_none() && total_before_stop > 64 {
-                return None;
+            None
+        };
+        commits = match linear_chain() {
+            Some(chain) => chain,
+            None if first_parent => return None,
+            None => {
+                let max_listed = if max_count.is_none() { 64 } else { usize::MAX };
+                let mut listed = range_commits_by_date(&odb, oid_a, oid_b, max_listed)?;
+                listed.truncate(max_out);
+                // An excluded commit older than the date walk looked could still reach a listed
+                // one; the generation-ordered painter settles membership and defers on skew.
+                let mut painter = odb::CommitGraphPainter::new(&odb)?;
+                let (_, exact) = painter.count_range(&oid_b, Some(&oid_a), false, false)?;
+                if listed.len() != usize::try_from(exact).ok()?.min(max_out)
+                    || !listed.iter().all(|c| painter.is_ancestor(c, &oid_a) == Some(false))
+                {
+                    return None;
+                }
+                listed.into_iter().map(read_commit).collect::<Option<Vec<_>>>()?
             }
-            let (p0, is_merge) = if step < max_out {
-                let (c_oid, raw) = read_commit(cur)?;
-                let res = parse_commit_parents_from_raw(&raw)?;
-                commits.push((c_oid, raw));
-                res
-            } else {
-                let meta = odb.read_commit_meta_only(&cur)?;
-                (meta.p0, meta.p1.is_some() || meta.extra_parents)
-            };
-            if !first_parent && is_merge {
-                return None;
-            }
-            cur = p0?;
-        }
-        if !found_stop {
-            return None;
-        }
+        };
     } else {
         let first = match rev_arg {
             None => read_commit(repo.head_oid.filter(|&h| h != odb::ZERO_OID)?)?,
@@ -740,11 +905,16 @@ pub(super) fn try_accel_commit_show_or_log1(
             }
         };
         let k = max_count.unwrap_or(1);
+        let first_oid = first.0;
         commits.push(first);
         while commits.len() < k {
             let (p0, is_merge) = parse_commit_parents_from_raw(&commits.last()?.1)?;
             if !first_parent && is_merge {
-                return None;
+                commits = top_k_commits_by_date(&odb, first_oid, k)?
+                    .into_iter()
+                    .map(read_commit)
+                    .collect::<Option<Vec<_>>>()?;
+                break;
             }
             let Some(next) = p0 else { break };
             commits.push(read_commit(next)?);
@@ -760,6 +930,10 @@ pub(super) fn try_accel_commit_show_or_log1(
                 matches!(wt.join(".mailmap").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             }));
 
+    // A configured `log.date` may name a style only stock Git renders; `--date` overrides it.
+    let date_mode =
+        cli_date.or((!repo.cfg.has_log_date_cfg).then_some(odb::CommitDateMode::Normal));
+
     let mut rendered = Vec::with_capacity(commits.len().saturating_mul(64));
     for (idx, (commit_oid, raw_bytes)) in commits.iter().enumerate() {
         if !eff_use_term && idx > 0 {
@@ -774,6 +948,7 @@ pub(super) fn try_accel_commit_show_or_log1(
             allow_parents,
             allow_ident,
             abbrev_min,
+            date_mode,
         )?;
         rendered.extend_from_slice(&chunk);
     }
@@ -1249,6 +1424,7 @@ pub(super) fn try_accel_diff_tree_names(git_bin: &Path, sp: &ReadonlySplit<'_>) 
 /// 1. `[--no-renames] (--name-only | --name-status) [-z] <A> <B>|<A>..<B>|<A>...<B> [-- <paths...>]`
 /// 2. O(1) clean-index `git diff (--cached|--staged) [safe flags] [<rev>] [-- <paths...>]`
 /// 3. O(1) identical-tree `git diff [safe flags] <revA> <revB> [-- <paths...>]`
+/// 4. Clean-worktree `git diff [safe flags] [HEAD] [-- <paths...>]` from `.git/index` stat data
 pub(super) fn try_accel_diff_names(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     try_accel_diff_names_inner(git_bin, sp).or_else(|| try_accel_empty_diff(git_bin, sp))
 }
@@ -1349,6 +1525,8 @@ fn all_safe_literal_rel_paths(
 }
 
 fn try_accel_empty_diff(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
+    // Larger indexes cost more to `lstat` than a dirty tree's inevitable `git diff` spawn saves.
+    const MAX_STAT_ENTRIES: usize = 2_048;
     if sp.saw_nonbenign_dash_c
         || !global_args_safe_for_odb_fast(&sp.global_args)
         || default_paginate_on_tty(&sp.global_args)
@@ -1394,7 +1572,7 @@ fn try_accel_empty_diff(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
         if revs.len() > 1 || env::var_os("GIT_INDEX_FILE").is_some() {
             return None;
         }
-    } else if revs.len() != 2 {
+    } else if revs.len() == 1 && !matches!(revs[0].as_encoded_bytes(), b"HEAD" | b"@") {
         return None;
     }
 
@@ -1410,8 +1588,13 @@ fn try_accel_empty_diff(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
         return None;
     }
 
+    if !is_cached && revs.is_empty() {
+        return repo
+            .dircache_worktree_matches_index(git_bin, MAX_STAT_ENTRIES)
+            .then(|| emit_accel_raw_or_fallback(b""))?;
+    }
     let odb = odb::GitOdb::open_fast(&repo.common_git_dir)?;
-    if is_cached {
+    if is_cached || revs.len() == 1 {
         let rev_oid = match revs.first() {
             None => repo.head_oid.filter(|&h| h != odb::ZERO_OID)?,
             Some(r) => {
@@ -1423,7 +1606,12 @@ fn try_accel_empty_diff(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
             }
         };
         let rev_tree = odb.peel_to_tree_oid(&rev_oid)?;
-        if !index::RepoContext::dircache_matches_clean_tree(&repo.git_dir, &rev_tree) {
+        let clean = if is_cached {
+            index::RepoContext::dircache_matches_clean_tree(&repo.git_dir, &rev_tree)
+        } else {
+            repo.dircache_and_worktree_match_clean_tree(git_bin, &rev_tree, MAX_STAT_ENTRIES)
+        };
+        if !clean {
             return None;
         }
         return finish_with_odb(odb, emit_accel_raw_or_fallback(b""));
@@ -1479,7 +1667,10 @@ fn try_accel_diff_names_inner(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<
             _ => return None,
         }
     }
-    if name_only == name_status || revs.is_empty() {
+    if name_only == name_status
+        || revs.is_empty()
+        || (revs.len() == 1 && !revs[0].as_encoded_bytes().windows(2).any(|w| w == b".."))
+    {
         return None;
     }
 

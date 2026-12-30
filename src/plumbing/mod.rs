@@ -4,6 +4,9 @@
 mod odb_fast;
 mod pruned;
 mod pruned_grep;
+mod zero_hit;
+
+pub(crate) use zero_hit::try_accel_rev_list_count;
 
 use std::{
     env,

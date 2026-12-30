@@ -45,6 +45,7 @@ pub struct ConfigFacts {
     pub custom_log_encoding: bool,
     pub log_show_signature: bool,
     pub log_show_root_false: bool,
+    pub has_log_date_cfg: bool,
     pub color_always_mask: u8,
     pub color_set_mask: u8,
     pub repo_fmt_ver: Option<u8>,
@@ -281,14 +282,20 @@ impl ConfigFacts {
             b"trace2" if !val.is_empty() && !matches!(val, b"false" | b"0") => {
                 self.has_trace2 = true
             }
+            // Honored in v0 repositories too: Git enables it without bumping the format version.
+            b"extensions" if !has_sub && key == b"worktreeconfig" => {
+                if let Some(b) = self.parse_bool(val) {
+                    self.worktree_config = b;
+                }
+            }
             b"extensions" => {
                 self.saw_v1_extension = true;
                 self.require(self.repo_fmt_ver != Some(0));
                 match key {
+                    _ if has_sub => self.passthrough_only = true,
                     b"objectformat" if val == b"sha1" => {}
                     b"refstorage" if val == b"files" => {}
                     b"refstorage" if val == b"reftable" => self.is_reftable = true,
-                    b"worktreeconfig" => self.worktree_config |= self.parse_bool(val) == Some(true),
                     b"relativeworktrees" | b"preciousobjects" => {
                         self.require(is_valid_git_bool(val))
                     }
@@ -475,10 +482,13 @@ impl ConfigFacts {
                 b"decorate" => {
                     self.require(is_valid_git_bool(val) || in_words(val, "short full auto no"))
                 }
-                b"date" => self.require(
-                    in_words(val_raw, LOG_DATE_VALS)
-                        || has_any_prefix(val_raw, &[b"format:", b"format-local:"]),
-                ),
+                b"date" => {
+                    self.has_log_date_cfg = true;
+                    self.require(
+                        in_words(val_raw, LOG_DATE_VALS)
+                            || has_any_prefix(val_raw, &[b"format:", b"format-local:"]),
+                    )
+                }
                 _ => {}
             },
             b"grep" if !has_sub => match key {
@@ -698,6 +708,7 @@ impl ConfigFacts {
             has_format_pretty,
             has_mailmap_cfg,
             has_notes_cfg,
+            has_log_date_cfg,
             saw_v1_extension,
             saw_include
         );

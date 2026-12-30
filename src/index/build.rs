@@ -21,9 +21,9 @@ use crate::{
     auth::{cache_secret_for_file, keyed_fast_hash64},
     odb::{GitOdb, Oid20, ZERO_OID, compute_shallow_fingerprint, hex_oid, parse_hex_oid},
     sys::{
-        acquire_swarm_worker_budget, atomic_replace_file, create_private_dir_all, le_u32, le_u64,
-        open_private_ro, open_private_rw, open_private_temp, sync_if_background, try_lock_bounded,
-        write_all_at_file,
+        acquire_swarm_worker_budget, atomic_replace_file, cached_parallelism,
+        create_private_dir_all, le_u32, le_u64, open_private_ro, open_private_rw,
+        open_private_temp, sync_if_background, try_lock_bounded, write_all_at_file,
     },
 };
 
@@ -56,7 +56,6 @@ fn scoped_worker_count(total_missing: usize) -> usize {
     if total_missing <= 24 {
         return 1;
     }
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let outer = ACTIVE_WARM_REPOS.load(AtomicOrdering::Relaxed).max(1);
     let max_t = if env::var_os("ZGIT_AUTOWARM_CHILD").is_some() {
         4
@@ -67,7 +66,7 @@ fn scoped_worker_count(total_missing: usize) -> usize {
     {
         n
     } else {
-        (cores / (2 * outer)).clamp(1, 8)
+        (cached_parallelism().unwrap_or(4) / (2 * outer)).clamp(1, 8)
     };
     total_missing.div_ceil(16).clamp(1, max_t)
 }

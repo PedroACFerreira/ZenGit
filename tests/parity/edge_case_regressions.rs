@@ -1470,3 +1470,187 @@ fn v017_telemetry_fastpaths_and_round2_parity() {
     r.par(&["diff", "--cached"]);
     r.par(&["diff", "--cached", "--stat"]);
 }
+
+#[test]
+fn wave2_telemetry_fastpaths_and_audit_regressions() {
+    let r = TempRepo::new("wave2_audit_parity");
+    // Enable `extensions.worktreeConfig=true` in a v0 repo (without bumping `repositoryformatversion`).
+    r.git_ok(&["config", "extensions.worktreeConfig", "true"]);
+    fs::write(r.root.join(".git/config.worktree"), b"[status]\n\tshowUntrackedFiles = normal\n")
+        .unwrap();
+
+    let backdate = |rel: &str| {
+        if let Ok(f) = fs::File::options().write(true).open(r.root.join(rel)) {
+            let _ = f.set_modified(std::time::SystemTime::now() - Duration::from_secs(5));
+        }
+    };
+    for i in 0..12 {
+        let rel = format!("sub/item_{i:02}.txt");
+        r.write_file(&rel, format!("payload_{i}\n").as_bytes());
+        backdate(&rel);
+        r.git_ok(&["add", "-A"]);
+        let ts = format!("{} +0200", 1_700_000_000 + i * 10);
+        r.commit_dated(&format!("r_{i}"), &ts, &[], &[]);
+    }
+
+    // Create side branch + merge + post-merge commit BEFORE building `.zgidx` (cold-cache path!).
+    r.git_ok(&["checkout", "-q", "-b", "side_w2", "HEAD~3"]);
+    r.write_file("sub/side_w2.txt", b"side_branch_work\n");
+    backdate("sub/side_w2.txt");
+    r.git_ok(&["add", "-A"]);
+    r.commit_dated("side_w2_c1", "1700000300 -0500", &[], &[]);
+    r.git_ok(&["checkout", "-q", "main"]);
+    let m_out = git_in(
+        &r.root,
+        &["merge", "--no-ff", "-q", "side_w2", "-m", "merge_side_w2"],
+        &[("GIT_AUTHOR_DATE", "1700000400 -0000"), ("GIT_COMMITTER_DATE", "1700000400 -0000")],
+    );
+    assert!(m_out.status.success());
+    backdate("sub/side_w2.txt");
+    r.write_file("sub/post_merge.txt", b"post_merge_payload\n");
+    backdate("sub/post_merge.txt");
+    r.git_ok(&["add", "-A"]);
+    r.commit_dated("post_merge_tip", "1700000500 +0530", &[], &[]);
+
+    // 1. Cold-cache (no `.zgidx`, across graphless, single-file `commit-graph`, AND split chain):
+    //    mixed `rev-parse`, `merge-base`, `rev-list --count`, merge `log`, and `%ad/%aD/%as/%e`.
+    for cg_step in 0..3u8 {
+        match cg_step {
+            1 => r.git_ok(&["commit-graph", "write", "--reachable"]),
+            2 => {
+                r.write_file("sub/split_layer.txt", b"split_cg_layer\n");
+                backdate("sub/split_layer.txt");
+                r.git_ok(&["add", "-A"]);
+                r.commit_dated("split_cg_tip", "1700000550 +0100", &[], &[]);
+                r.git_ok(&["commit-graph", "write", "--reachable", "--split=no-merge"]);
+            }
+            _ => {}
+        }
+        for q in [
+            &["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--abbrev-ref", "HEAD"][..],
+            &["merge-base", "HEAD", "side_w2"],
+            &["merge-base", "--all", "HEAD", "side_w2"],
+            &["merge-base", "--is-ancestor", "side_w2", "HEAD"],
+            &["rev-list", "--count", "HEAD"],
+            &["rev-list", "--count", "HEAD~4..HEAD"],
+            &["rev-list", "--left-right", "--count", "side_w2...HEAD"],
+            &["rev-list", "--left-right", "--first-parent", "--count", "side_w2...HEAD"],
+            &["log", "--oneline", "--decorate=no", "HEAD~5..HEAD"],
+            &["show", "-s", "--format=%H|%ad|%aD|%as|%cd|%cD|%cs|%e", "HEAD"],
+            &["show", "-s", "--date=raw", "--format=%ad|%cd", "HEAD~1"],
+            &["log", "-3", "--date=short", "--format=%h|%ad|%cd|%s"],
+            &["log", "-3", "--date=rfc", "--format=%h|%ad|%cd"],
+            &["log", "-3", "--date=iso-strict", "--format=%h|%ad|%cd"],
+            &["log", "-3", "--date=unix", "--format=%h|%ad|%cd"],
+        ] {
+            r.assert_route(q, "accelerated-log");
+            r.par(q);
+        }
+        // Non-ancestor exit code 1 parity.
+        r.par(&["merge-base", "--is-ancestor", "HEAD", "HEAD~2"]);
+    }
+
+    // Partial output before failing ref in mixed `rev-parse` must match stock `git` byte-for-byte.
+    r.par(&["rev-parse", "--is-inside-work-tree", "--show-toplevel", "definitely_not_a_ref_w2"]);
+
+    // `-0001` unknown-timezone sentinel in `Normal` date mode + same-second smudged index with
+    // `diff.autoRefreshIndex=false` must match stock `git` byte-for-byte.
+    r.write_file("sub/tz_neg0001.txt", b"neg0001\n");
+    r.git_ok(&["add", "-A"]);
+    r.commit_dated("tz_neg0001_c", "1700000590 -0001", &[], &[]);
+    r.par(&["show", "-s", "--format=%ad|%aD|%as", "HEAD"]);
+    r.par(&["-c", "diff.autoRefreshIndex=false", "diff", "--name-only"]);
+    backdate("sub/tz_neg0001.txt");
+    r.git_ok(&["status", "-s"]);
+
+    // 2. `GIT_CEILING_DIRECTORIES` discovery semantics from `-C sub`.
+    let repo_canon = fs::canonicalize(&r.root).unwrap();
+    let parent_canon = repo_canon.parent().unwrap().to_path_buf();
+    let sub_canon = repo_canon.join("sub");
+    for ceil in
+        [parent_canon.to_str().unwrap(), repo_canon.to_str().unwrap(), sub_canon.to_str().unwrap()]
+    {
+        r.assert_env_parity(
+            &["-C", "sub", "rev-parse", "--show-toplevel"],
+            &[("GIT_CEILING_DIRECTORIES", ceil)],
+        );
+    }
+
+    // 3. Clean unstaged `git diff` & `git diff HEAD` zero-spawn + dirty/singleflight invalidation.
+    r.git_ok(&["status", "-s"]);
+    #[cfg(unix)]
+    for clean_diff in [&["diff"][..], &["diff", "HEAD"], &["diff", "--stat", "HEAD"]] {
+        r.assert_route(clean_diff, "accelerated-log");
+        r.par(clean_diff);
+    }
+    #[cfg(not(unix))]
+    r.par_all(&[&["diff"], &["diff", "HEAD"], &["diff", "--stat", "HEAD"]]);
+
+    // Same-size edit on tracked file must NOT look clean and must invalidate unstaged diff stamps.
+    r.write_file("sub/item_00.txt", b"PAYLOAD_0\n");
+    r.par(&["diff"]);
+    r.par(&["diff", "--stat"]);
+    r.par(&["diff", "--stat"]);
+    r.write_file("sub/item_00.txt", b"CHANGED_0\n");
+    r.par(&["diff", "--stat"]);
+    r.par(&["diff", "--numstat", "HEAD"]);
+    r.par(&["diff", "--numstat", "HEAD"]);
+    r.git_ok(&["checkout", "-q", "--", "sub/item_00.txt"]);
+    r.par_all(&[
+        &["diff", "HEAD~2", "HEAD"],
+        &["diff", "HEAD~2..HEAD"],
+        &["diff", "side_w2...HEAD"],
+    ]);
+
+    // 4. Opus P1-1 regression: clock-skewed excluded ancestor (`S` at T-9000 with parent `feat` at T+5000)
+    //    must NOT leak already-merged `feat` into `git log --oneline skew_main..skew_feat`!
+    r.git_ok(&["checkout", "-q", "-b", "skew_feat", "main"]);
+    r.write_file("sub/skew_feat.txt", b"skew_feat\n");
+    r.git_ok(&["add", "-A"]);
+    r.commit_dated("skew_feat_c", "1700005500 +0000", &[], &[]);
+    r.git_ok(&["checkout", "-q", "-b", "skew_old", "skew_feat"]);
+    r.write_file("sub/skew_old.txt", b"skew_old\n");
+    r.git_ok(&["add", "-A"]);
+    r.commit_dated("skew_old_c", "1699991000 +0000", &[], &[]);
+    r.git_ok(&["checkout", "-q", "-b", "skew_main", "main"]);
+    let sm = git_in(
+        &r.root,
+        &["merge", "--no-ff", "-q", "skew_old", "-m", "merge_skew_old"],
+        &[("GIT_AUTHOR_DATE", "1700006500 +0000"), ("GIT_COMMITTER_DATE", "1700006500 +0000")],
+    );
+    assert!(sm.status.success());
+    assert_eq!(r.git_stdout(&["log", "--oneline", "skew_main..skew_feat"]), "");
+    r.par(&["log", "--oneline", "skew_main..skew_feat"]);
+    r.git_ok(&["commit-graph", "write", "--reachable"]);
+    r.par(&["log", "--oneline", "skew_main..skew_feat"]);
+    r.git_ok(&["checkout", "-q", "main"]);
+
+    // 5. Opus P1-2 regression: linked worktree in a `reftable` repo after `git reset --soft HEAD~1`.
+    let rt_dir = scratch_dir("wave2_reftable_wt");
+    let rt_main = rt_dir.join("main_repo");
+    let rt_wt = rt_dir.join("linked_wt");
+    let rt_cache = rt_dir.join("cache");
+    fs::create_dir_all(&rt_main).unwrap();
+    fs::create_dir_all(&rt_cache).unwrap();
+    if git_in(&rt_main, &["init", "-q", "--ref-format=reftable", "-b", "main"], &[])
+        .status
+        .success()
+    {
+        git_in_ok(&rt_main, &["config", "user.name", "ZenGit Test"]);
+        git_in_ok(&rt_main, &["config", "user.email", "test@zengit.dev"]);
+        git_in_ok(&rt_main, &["config", "commit.gpgsign", "false"]);
+        for k in 0..2 {
+            fs::write(rt_main.join("f.txt"), format!("v{k}\n")).unwrap();
+            git_in_ok(&rt_main, &["add", "f.txt"]);
+            git_in_ok(&rt_main, &["commit", "-q", "-m", &format!("c{k}")]);
+        }
+        git_in_ok(&rt_main, &["worktree", "add", "-q", "--detach", rt_wt.to_str().unwrap()]);
+        fs::write(rt_wt.join("f.txt"), b"dirty_in_wt\n").unwrap();
+        assert_dir_parity(&rt_wt, &rt_cache, &["diff", "HEAD"], &[]);
+        assert_dir_parity(&rt_wt, &rt_cache, &["diff", "HEAD"], &[]);
+        git_in_ok(&rt_wt, &["reset", "-q", "--soft", "HEAD~1"]);
+        assert_dir_parity(&rt_wt, &rt_cache, &["diff", "HEAD"], &[]);
+        assert_dir_parity(&rt_wt, &rt_cache, &["status", "--short"], &[]);
+    }
+    let _ = fs::remove_dir_all(&rt_dir);
+}

@@ -4,7 +4,9 @@ All notable changes to ZenGit (`zgit`) are documented in this file.
 
 ## Unreleased
 
-Telemetry-driven zero-spawn plumbing expansion (`diff --cached`, `-C` / `--short` / `<rev>:<path>` `rev-parse`, `show :<path>`, `ls-files`, bounded `log --oneline` / `A..B` / `--first-parent`), unified dual-lane singleflight reuse with real Git config parsing & self-tuning stamp profitability, exact-path `GitOdb` pre-filtering for bounded `log -- <path>`, and truthful `inproc-plumbing` vs `execvp-passthrough` telemetry.
+- **Telemetry Wave 1 & Wave 2 zero-spawn plumbing expansion:** Adds zero-spawn in-process fast paths for clean unstaged `git diff` / `git diff HEAD` (`DIRC` v2/v3/v4 stat-cache + racy-git SHA-1 verification), clean `git diff --cached`, `.zgidx`-free & split-`commit-graph` `merge-base` (`<A> <B>`, `--all`, `--is-ancestor`) and `rev-list --count` (`<rev>`, `A..B`, `A...B`, `--left-right`, `--first-parent`) via sparse `CommitGraphPainter`, mixed worktree + ref `rev-parse` (`--is-inside-work-tree --show-toplevel --abbrev-ref HEAD`), `show :<path>`, `ls-files`, `%ad`/`%aD`/`%as`/`%cd`/`%cD`/`%cs`/`%e` + `--date=` commit formatting (`37.8×` faster `show -s` on `Bounty`), and merge-crossing `log -n <k>` / `log A..B` (`--decorate=no` + generation-verified clock-skew safety).
+- **Broader repo & worktree eligibility:** Honors `extensions.worktreeConfig = true` in both `repositoryformatversion = 0` and `1` repositories (`config.worktree`), implements canonical `GIT_CEILING_DIRECTORIES` discovery semantics, and caches CPU parallelism lazily.
+- **Dynamic slow-tier singleflight & unstaged/two-rev `diff` reuse:** Scales singleflight worktree stamp caps dynamically when `git` runs `>= 40 ms`, adds fixed-deadline 48-bit cooldown tags, stamps linked `reftable` worktrees (`reftable/tables.list`), and enables 5s unchanged-repo reuse across unstaged `git diff`, `git diff HEAD`, and 2-dot/two-rev `git diff <A> <B>`.
 
 ## v0.1.6 (2026-12-30)
 

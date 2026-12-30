@@ -7,7 +7,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read, Seek as _, Write as _},
+    io::{self, Read},
     iter::Peekable,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,16 +23,18 @@ use crate::plumbing::any_git_trace_enabled;
 use crate::{
     auth::{cache_secret_for_file, fast_hash64, fnv1a_128, keyed_fast_hash64, siphash24_keyed},
     cli::ConfigFacts,
-    index::{RepoContext, push_system_config_paths},
-    odb::GitOdb,
+    index::{RepoContext, push_system_config_paths, refs_is_valid_git_ref_name},
+    odb::{EMPTY_TREE_OID, GitOdb, Oid20, parse_hex_oid},
     plumbing::{flag_in, has_any_prefix},
     sys::{
         LockTry, atomic_write_private, cache_root_dir, contains_subslice, create_private_dir_all,
         le_i32, le_u32, le_u64, open_nonblocking_ro, open_private_ro, open_private_rw,
-        read_bounded_regular_file, try_lock_bounded, try_lock_exclusive_status,
-        try_lock_shared_status,
+        read_bounded_regular_file, read_exact_at_file, try_lock_bounded, try_lock_exclusive_status,
+        try_lock_shared_status, write_all_at_file,
     },
 };
+#[cfg(not(unix))]
+use std::io::Write as _;
 
 use super::{
     arm_process_orphan_guard, configure_child_pre_exec, direct_exec_git, is_already_orphaned,
@@ -56,9 +58,31 @@ const MAX_ATTRS: usize = 65_536;
 /// How long an unchanged-repo flight may serve callers that arrived after it started.
 const SEQ_REUSE_NANOS: u64 = 5_000_000_000;
 /// Cooldown during which a structurally over-budget repo skips re-walking the worktree on solo calls.
-const UNSUPPORTED_STAMP_COOLDOWN_NANOS: u64 = 30_000_000_000;
-/// Stored in `opt_stamp` when stamping failed structurally (budget/cap/config), never for `< 2s` edits.
-const STAMP_UNSUPPORTED_SENTINEL: u64 = 1;
+const UNSUPPORTED_STAMP_COOLDOWN_MS: u64 = 30_000;
+/// Top-16-bit tag in `opt_stamp` marking an active cooldown; the low 48 bits hold the monotonic
+/// millisecond deadline (`2^48 ms ~= 8,925 years`). Real hashes with this prefix (or `<= 1`) flip bit 63.
+const STAMP_COOLDOWN_TAG: u64 = 0x0001_0000_0000_0000;
+const STAMP_COOLDOWN_MASK: u64 = 0xFFFF_0000_0000_0000;
+const STAMP_COOLDOWN_MS_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// Last-run duration (`40 ms`) above which stamping upgrades from fast-tier to slow-tier caps.
+const SLOW_TIER_THRESHOLD_NANOS: u64 = 40_000_000;
+
+fn normalize_valid_stamp(h: u64) -> u64 {
+    if h <= 1 || (h & STAMP_COOLDOWN_MASK) == STAMP_COOLDOWN_TAG { h ^ (1u64 << 63) } else { h }
+}
+
+fn encode_cooldown_stamp(until_ms: u64) -> u64 {
+    STAMP_COOLDOWN_TAG | (until_ms & STAMP_COOLDOWN_MS_MASK)
+}
+
+fn decode_cooldown_until_ms(opt_stamp: u64) -> Option<u64> {
+    ((opt_stamp & STAMP_COOLDOWN_MASK) == STAMP_COOLDOWN_TAG)
+        .then_some(opt_stamp & STAMP_COOLDOWN_MS_MASK)
+}
+
+fn is_valid_stamp(opt_stamp: u64) -> bool {
+    opt_stamp >= 2 && (opt_stamp & STAMP_COOLDOWN_MASK) != STAMP_COOLDOWN_TAG
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StampOutcome {
@@ -66,9 +90,17 @@ enum StampOutcome {
     Unsettled,
     Unsupported,
 }
+
+#[derive(Clone, Copy)]
+struct TimedStamp {
+    outcome: StampOutcome,
+    elapsed_ns: u64,
+    last_run_ns: u64,
+    cooldown_until_ms: Option<u64>,
+}
 /// How long a follower waits for the running leader before running `git` itself.
 const FOLLOWER_WAIT: Duration = Duration::from_secs(60);
-/// Wall-clock cap on stamping the worktree. Past it, running `git` again is cheaper than stamping.
+/// Fast-tier wall-clock cap on stamping the worktree. Past it, running `git` again is cheaper.
 const WORKTREE_STAMP_BUDGET: Duration = Duration::from_millis(4);
 /// `magic | started | completed | exit code | out len | err len | opt_stamp`, followed by the auth tag.
 const HDR_LEN: usize = 44;
@@ -257,7 +289,7 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
 
     // Taken at most once per wait, always after `arrival`, so it can both justify replaying an older
     // flight and serve as the leader's pre-run stamp.
-    let mut stamp: OnceCell<(StampOutcome, u64)> = OnceCell::new();
+    let mut stamp: OnceCell<TimedStamp> = OnceCell::new();
     // Waiting keeps the default signal actions, so `Ctrl-C` ends a follower at once (it owns no child).
     arm_process_orphan_guard();
     if let Some((code, body, out_len)) = read_flight(ctx, arrival, &stamp) {
@@ -288,12 +320,14 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
                     drop(lock_file);
                     return replay_flight_output(code, &body[..out_len], &body[out_len..]);
                 }
-                let pre_stamp = *stamp.get_or_init(|| compute_full_state_stamp_timed(&inputs));
+                let pre_stamp = *stamp.get_or_init(|| {
+                    compute_full_state_stamp_timed(&inputs, last_flight_run_ns(&data_path))
+                });
                 // Without a stamp only callers that arrive before `started_mono` can share this run. The
-                // second lane means a burst is under way, so give siblings ~3% of the last run (0.25 to
-                // 4 ms) to arrive. A first-lane caller may be alone, so it never waits.
-                if second_lane && !matches!(pre_stamp.0, StampOutcome::Valid(_)) {
-                    let last_run = flight_times(&data_path).map_or(0, |(t0, t1)| t1 - t0);
+                // second lane means a burst is under way, so give siblings a quarter of the last run
+                // (1.5 to 8 ms) to arrive. A first-lane caller may be alone, so it never waits.
+                if second_lane && !matches!(pre_stamp.outcome, StampOutcome::Valid(_)) {
+                    let last_run = last_flight_run_ns(&data_path);
                     let window = (last_run / 4).clamp(1_500_000, 8_000_000);
                     std::thread::sleep(Duration::from_nanos(window));
                 }
@@ -309,7 +343,11 @@ pub fn run_empty_tree_diff_singleflight(git_bin: &Path, args: &[OsString]) -> i3
             // only to run `git` afterwards would double our latency. Lead or join the next batch.
             LockTry::Contended if !second_lane => {
                 if !matches!(
-                    stamp.get_or_init(|| compute_full_state_stamp_timed(&inputs)).0,
+                    stamp
+                        .get_or_init(|| {
+                            compute_full_state_stamp_timed(&inputs, last_flight_run_ns(&data_path))
+                        })
+                        .outcome,
                     StampOutcome::Valid(_)
                 ) && read_run_start(&lock_file).is_some_and(|t| t != 0 && t < arrival)
                 {
@@ -426,27 +464,110 @@ impl StampBuf {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StampScope {
     IndexOnly,
-    /// `diff --cached`: the index plus the worktree's `.gitattributes`.
+    /// `diff --cached` and two-rev `diff`: index/refs plus worktree `.gitattributes`.
     StagedDiff,
+    /// Unstaged `diff` or `status -uno`: tracked files and ancestor `.gitattributes`, no worktree walk.
     TrackedWorktreeOnly,
+    /// `diff HEAD`: tracked files plus an `attrs_only` worktree walk for `git rm --cached` paths.
+    TrackedWorktreePlusAttrs,
     FullWorktreeWithUntracked,
 }
 
-impl StampScope {
-    /// Indexes with more entries than this cost more to stamp than the shared run saves.
-    fn max_index_entries(self) -> usize {
-        match self {
-            Self::IndexOnly => usize::MAX,
-            Self::StagedDiff => 65_536,
-            Self::TrackedWorktreeOnly | Self::FullWorktreeWithUntracked => 2_048,
+#[derive(Clone, Copy)]
+struct StampBudget {
+    max_index_entries: usize,
+    max_parent_dirs: usize,
+    max_wt_dirs: usize,
+    max_wt_entries: usize,
+    max_loose_refs: usize,
+    deadline: Duration,
+}
+
+impl StampBudget {
+    fn for_run(scope: StampScope, last_run_ns: u64) -> Self {
+        let slow = last_run_ns >= SLOW_TIER_THRESHOLD_NANOS;
+        let max_index_entries = match scope {
+            StampScope::IndexOnly => usize::MAX,
+            StampScope::StagedDiff => 65_536,
+            StampScope::TrackedWorktreeOnly => {
+                if slow {
+                    16_384
+                } else {
+                    8_192
+                }
+            }
+            StampScope::TrackedWorktreePlusAttrs => {
+                if slow {
+                    16_384
+                } else {
+                    2_048
+                }
+            }
+            StampScope::FullWorktreeWithUntracked => {
+                if slow {
+                    12_288
+                } else {
+                    2_048
+                }
+            }
+        };
+        if slow {
+            Self {
+                max_index_entries,
+                max_parent_dirs: 1_024,
+                max_wt_dirs: 2_048,
+                max_wt_entries: 65_536,
+                max_loose_refs: 1_024,
+                deadline: Duration::from_nanos((last_run_ns / 10).clamp(4_000_000, 16_000_000)),
+            }
+        } else {
+            Self {
+                max_index_entries,
+                max_parent_dirs: if scope == StampScope::StagedDiff { 1_024 } else { 256 },
+                max_wt_dirs: 512,
+                max_wt_entries: 16_384,
+                max_loose_refs: 256,
+                deadline: WORKTREE_STAMP_BUDGET,
+            }
         }
     }
 }
 
-/// The scope of commands whose every input `compute_full_state_stamp` covers. All others (unstaged
-/// `diff`, `grep`, `-c` overrides, ...) share only runs that started after they arrived.
-fn stamp_scope(args: &[OsString], wt: &Path) -> Option<StampScope> {
-    use StampScope::{FullWorktreeWithUntracked, IndexOnly, StagedDiff, TrackedWorktreeOnly};
+struct StampSpec {
+    scope: StampScope,
+    is_diff: bool,
+    probe_paths: Vec<PathBuf>,
+    extra_trees: Vec<Vec<u8>>,
+}
+
+fn is_safe_diff_endpoint(ep: &[u8]) -> bool {
+    if ep.len() == 40 && ep.iter().all(u8::is_ascii_hexdigit) {
+        return true;
+    }
+    if ep == b"HEAD" {
+        return true;
+    }
+    ep.starts_with(b"refs/") && std::str::from_utf8(ep).is_ok_and(refs_is_valid_git_ref_name)
+}
+
+/// Splits a two-dot revision range `A..B`. Three-dot `A...B` diffs against `merge-base(A, B)`,
+/// whose tree is not covered by `[A, B]` in `keep_untracked_in_head`, so it is left unstamped.
+fn split_diff_range(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let i = raw.windows(2).position(|w| w == b"..")?;
+    let (a, b) = (&raw[..i], &raw[i + 2..]);
+    if a.is_empty() || b.is_empty() || b.starts_with(b".") || contains_subslice(b, b"..") {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// The scope of commands whose every input `compute_full_state_stamp` covers. All others (arbitrary
+/// rev `diff`, `grep`, `-c` overrides, ...) share only runs that started after they arrived.
+fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSpec> {
+    use StampScope::{
+        FullWorktreeWithUntracked, IndexOnly, StagedDiff, TrackedWorktreeOnly,
+        TrackedWorktreePlusAttrs,
+    };
     const GLOBALS: &str = "-C -P --no-pager --no-optional-locks";
     const STATUS: &str = "-s --short -b --branch -sb -bs --porcelain --porcelain=v1 --porcelain=v2 \
         --porcelain=1 --porcelain=2 --long -z --ahead-behind --no-ahead-behind --renames \
@@ -466,7 +587,7 @@ fn stamp_scope(args: &[OsString], wt: &Path) -> Option<StampScope> {
     const DIFF_PREFIXES: &str = "-U --unified= --inter-hunk-context= --stat= --stat-width= \
         --stat-count= --stat-name-width= --dirstat= --color= --color-moved --word-diff \
         --diff-filter= --diff-algorithm= -M -C --find-renames= --find-copies= --abbrev= --relative= \
-        --src-prefix= --dst-prefix= --ws-error-highlight= --ignore-submodules";
+        --src-prefix= --dst-prefix= --ws-error-highlight=";
     let idx = scan_sf_globals(args, None, true)?;
     let globals_ok = args[..idx]
         .iter()
@@ -475,18 +596,27 @@ fn stamp_scope(args: &[OsString], wt: &Path) -> Option<StampScope> {
     globals_ok.then_some(())?;
     let mut flags = args.get(idx + 1..)?.iter().map(|a| a.as_encoded_bytes());
     match args[idx].as_encoded_bytes() {
-        b"status" => flags.try_fold(FullWorktreeWithUntracked, |scope, b| {
-            if flag_in(b, NO_UNTRACKED) {
-                Some(TrackedWorktreeOnly)
-            } else if flag_in(b, UNTRACKED) {
-                Some(FullWorktreeWithUntracked)
-            } else {
-                let known = flag_in(b, STATUS)
-                    || b.starts_with(b"--find-renames=")
-                    || (b.starts_with(b"--ignore-submodules=") && !wt.join(".gitmodules").exists());
-                known.then_some(scope)
-            }
-        }),
+        b"status" => {
+            let scope = flags.try_fold(FullWorktreeWithUntracked, |scope, b| {
+                if flag_in(b, NO_UNTRACKED) {
+                    Some(TrackedWorktreeOnly)
+                } else if flag_in(b, UNTRACKED) {
+                    Some(FullWorktreeWithUntracked)
+                } else {
+                    let known = flag_in(b, STATUS)
+                        || b.starts_with(b"--find-renames=")
+                        || (b.starts_with(b"--ignore-submodules=")
+                            && !wt.join(".gitmodules").exists());
+                    known.then_some(scope)
+                }
+            })?;
+            Some(StampSpec {
+                scope,
+                is_diff: false,
+                probe_paths: Vec::new(),
+                extra_trees: Vec::new(),
+            })
+        }
         b"ls-files" => {
             let (mut scope, mut untracked, mut excludes) = (IndexOnly, false, false);
             for b in flags {
@@ -499,18 +629,105 @@ fn stamp_scope(args: &[OsString], wt: &Path) -> Option<StampScope> {
                 }
             }
             // `stamp_worktree_dirs` skips ignored directories, which a bare `-o` would list.
-            (!untracked || excludes).then_some(scope)
+            (!untracked || excludes).then_some(StampSpec {
+                scope,
+                is_diff: false,
+                probe_paths: Vec::new(),
+                extra_trees: Vec::new(),
+            })
         }
-        // Revisions are left out (reflog, date, and ambiguous-name lookups read more than the stamp
-        // covers), while pathspecs after `--` only narrow the output.
+        // Only unambiguous revisions (`HEAD`, `refs/...`, or exact 40-hex OIDs) are stamped; pathspecs
+        // after `--` only narrow the output.
         b"diff" => {
-            let mut staged = false;
-            for b in flags.take_while(|&b| b != b"--") {
-                let is_staged = flag_in(b, "--cached --staged");
-                staged |= is_staged;
-                (is_staged || flag_in(b, DIFF) || has_any_prefix(b, DIFF_PREFIXES)).then_some(())?;
+            let has_gitmodules = wt.join(".gitmodules").exists();
+            let (mut staged, mut has_dashdash, mut revs) = (false, false, Vec::new());
+            for b in flags {
+                if b == b"--" {
+                    has_dashdash = true;
+                    break;
+                }
+                if b.starts_with(b"-") {
+                    let is_staged = flag_in(b, "--cached --staged");
+                    staged |= is_staged;
+                    let is_ignore_sub = b == b"--ignore-submodules=all"
+                        || ((b == b"--ignore-submodules"
+                            || b.starts_with(b"--ignore-submodules="))
+                            && !has_gitmodules);
+                    (is_staged
+                        || is_ignore_sub
+                        || flag_in(b, DIFF)
+                        || has_any_prefix(b, DIFF_PREFIXES))
+                    .then_some(())?;
+                } else {
+                    if b.is_empty()
+                        || b.contains(&b':')
+                        || contains_subslice(b, b"@{")
+                        || contains_subslice(b, b"^{")
+                        || contains_subslice(b, b"^!")
+                        || contains_subslice(b, b"^-")
+                    {
+                        return None;
+                    }
+                    revs.push(b);
+                }
             }
-            staged.then_some(StagedDiff)
+            let build_probes = |raw_revs: &[&[u8]]| -> Option<Vec<PathBuf>> {
+                if has_dashdash {
+                    return Some(Vec::new());
+                }
+                let mut out = Vec::with_capacity(raw_revs.len());
+                for &raw in raw_revs {
+                    let rel = crate::sys::path_from_os_bytes(raw)?;
+                    match fs::symlink_metadata(start_dir.join(&rel)) {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            out.push(rel);
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            };
+            let (scope, probe_paths, extra_trees) = match (staged, revs.as_slice()) {
+                (true, []) => (StagedDiff, Vec::new(), Vec::new()),
+                (true, [r]) if *r == b"HEAD" => {
+                    (!has_gitmodules).then_some(())?;
+                    (StagedDiff, build_probes(&revs)?, Vec::new())
+                }
+                (false, []) => {
+                    (!has_gitmodules).then_some(())?;
+                    (TrackedWorktreeOnly, Vec::new(), Vec::new())
+                }
+                (false, [r]) if *r == b"HEAD" => {
+                    (!has_gitmodules).then_some(())?;
+                    (TrackedWorktreePlusAttrs, build_probes(&revs)?, Vec::new())
+                }
+                (false, [a, b]) => {
+                    (!has_gitmodules && is_safe_diff_endpoint(a) && is_safe_diff_endpoint(b))
+                        .then_some(())?;
+                    let mut extra = vec![a.to_vec()];
+                    if b != a {
+                        extra.push(b.to_vec());
+                    }
+                    (StagedDiff, build_probes(&revs)?, extra)
+                }
+                (false, [range]) => {
+                    (!has_gitmodules).then_some(())?;
+                    let (a, b) = split_diff_range(range)?;
+                    (is_safe_diff_endpoint(a) && is_safe_diff_endpoint(b)).then_some(())?;
+                    let mut extra = vec![a.to_vec()];
+                    if b != a {
+                        extra.push(b.to_vec());
+                    }
+                    (StagedDiff, build_probes(&revs)?, extra)
+                }
+                _ => return None,
+            };
+            Some(StampSpec { scope, is_diff: true, probe_paths, extra_trees })
         }
         _ => None,
     }
@@ -675,7 +892,11 @@ fn stamp_config_entry(
     (section, sub, key, val): ConfigEntry<'_>,
     (inp, home): (&RepoStampInputs, &Path),
 ) -> Option<()> {
-    let staged_diff = inp.stamp_scope == Some(StampScope::StagedDiff);
+    let wt_diff = inp.is_diff
+        && matches!(
+            inp.stamp_scope,
+            Some(StampScope::TrackedWorktreeOnly | StampScope::TrackedWorktreePlusAttrs)
+        );
     match (section, sub.is_some(), key) {
         (b"include" | b"includeif", _, b"path") | (b"core", false, b"worktree") => None,
         (b"core", false, b"fsmonitor") => {
@@ -689,11 +910,12 @@ fn stamp_config_entry(
         }
         (b"diff", false, b"orderfile") => val?.is_empty().then_some(()),
         (b"diff", false, b"external") | (b"diff", true, b"textconv" | b"command")
-            if staged_diff =>
+            if inp.is_diff =>
         {
             val?.is_empty().then_some(())
         }
-        (b"diff", false, b"submodule") if staged_diff => (val? == b"short").then_some(()),
+        (b"diff", false, b"submodule") if inp.is_diff => (val? == b"short").then_some(()),
+        (b"filter", true, b"clean" | b"process") if wt_diff => val?.is_empty().then_some(()),
         _ => Some(()),
     }
 }
@@ -761,11 +983,12 @@ fn hash_loose_refs_bounded(acc: &mut StampBuf, refs_root: &Path, rem: &mut usize
     if !refs_root.exists() {
         return Some(());
     }
+    let max_dirs = (*rem / 2).max(128);
     let (mut q, mut files, mut dirs) =
         (VecDeque::from([refs_root.to_path_buf()]), Vec::new(), 0usize);
     while let Some(dir) = q.pop_front() {
         dirs += 1;
-        (dirs <= 128).then_some(())?;
+        (dirs <= max_dirs).then_some(())?;
         for ent in fs::read_dir(&dir).ok()?.flatten() {
             if ent.file_type().ok()?.is_dir() {
                 q.push_back(ent.path());
@@ -792,7 +1015,7 @@ fn root_ignored_names(wt_root: &Path) -> HashSet<Vec<u8>> {
     let is_file = fs::symlink_metadata(&p).is_ok_and(|m| m.is_file());
     let rules = is_file.then(|| read_bounded_regular_file(&p, MAX_ATTRS).ok()).flatten();
     let rules = rules.unwrap_or_default();
-    let lines = || rules.split(|&b| b == b'\n');
+    let lines = || rules.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     if lines().any(|l| l.starts_with(b"!")) {
         return HashSet::new();
     }
@@ -805,34 +1028,119 @@ fn root_ignored_names(wt_root: &Path) -> HashSet<Vec<u8>> {
         .collect()
 }
 
-/// Drops from `ignored` the directories that `HEAD` still tracks. After `git rm -r --cached`, their
-/// `.gitattributes` still shape `diff --cached`, though neither the index nor `status` mentions them.
+/// Drops from `ignored` the directories that `HEAD` (or `inp.extra_trees` for two-rev diffs) tracks.
+/// After `git rm -r --cached` or across revisions, their `.gitattributes` still shape `diff`, though
+/// neither the index nor `status` mentions them.
 fn keep_untracked_in_head(
     inp: &RepoStampInputs,
-    mut ignored: HashSet<Vec<u8>>,
+    ignored: HashSet<Vec<u8>>,
+    deadline: Instant,
 ) -> Option<HashSet<Vec<u8>>> {
-    ignored.retain(|name| {
-        !name.is_empty()
-            && crate::sys::path_from_os_bytes(name).is_some_and(|p| inp.wt.join(p).is_dir())
-    });
-    if ignored.is_empty() {
-        return Some(ignored);
+    let in_budget = || (Instant::now() < deadline).then_some(());
+    in_budget()?;
+    let mut existing = Vec::with_capacity(ignored.len().min(64));
+    for (i, name) in ignored.into_iter().enumerate() {
+        if (i & 63) == 0 {
+            in_budget()?;
+        }
+        if !name.is_empty()
+            && crate::sys::path_from_os_bytes(&name).is_some_and(|p| inp.wt.join(p).is_dir())
+        {
+            existing.push(name);
+        }
     }
+    if existing.is_empty() {
+        return Some(HashSet::new());
+    }
+    in_budget()?;
     let cwd = [inp.wt.clone().into_os_string()];
     let repo =
         RepoContext::resolve_refs_only(&inp.git_bin, &[], &cwd, None, &ConfigFacts::default())?;
-    // Replacement refs could swap in a different `HEAD` tree than the one read here.
+    in_budget()?;
+    // Replacement refs could swap in a different tree than the one read here.
     let replaced = repo.cfg.index_off || inp.canon_common.join("refs/replace").exists();
     (!replaced && !repo.cfg.passthrough_only).then_some(())?;
     let odb = GitOdb::open_fast(&inp.canon_common)?;
-    let tree = odb.read_tree_oid_fast(&repo.head_oid?)?;
-    let mut untracked = HashSet::with_capacity(ignored.len());
-    for name in ignored {
-        if odb.lookup_tree_path_entry(&tree, &[name.as_slice()], false)?.is_none() {
+    in_budget()?;
+    let mut trees: Vec<Oid20> = Vec::with_capacity(inp.extra_trees.len().max(1));
+    if inp.extra_trees.is_empty() {
+        trees.push(odb.peel_to_tree_oid(&repo.head_oid?)?);
+    } else {
+        for rev in &inp.extra_trees {
+            in_budget()?;
+            let oid = if rev.as_slice() == b"HEAD" {
+                repo.head_oid?
+            } else if let Some(h) = parse_hex_oid(rev) {
+                h
+            } else {
+                let s = std::str::from_utf8(rev).ok()?;
+                repo.resolve_exact_ref_unpeeled(s).ok()??
+            };
+            if oid == EMPTY_TREE_OID {
+                continue;
+            }
+            let t = odb.peel_to_tree_oid(&oid)?;
+            if t != EMPTY_TREE_OID && !trees.contains(&t) {
+                trees.push(t);
+            }
+        }
+    }
+    let mut untracked = HashSet::with_capacity(existing.len());
+    for name in existing {
+        in_budget()?;
+        let mut tracked = false;
+        for tree in &trees {
+            if odb.lookup_tree_path_entry(tree, &[name.as_slice()], false)?.is_some() {
+                tracked = true;
+                break;
+            }
+        }
+        if !tracked {
             untracked.insert(name);
         }
     }
+    in_budget()?;
     Some(untracked)
+}
+
+fn index_matches_head_tree(inp: &RepoStampInputs, idx_bytes: &[u8], deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let cwd = [inp.wt.clone().into_os_string()];
+    let Some(repo) =
+        RepoContext::resolve_refs_only(&inp.git_bin, &[], &cwd, None, &ConfigFacts::default())
+    else {
+        return false;
+    };
+    if repo.cfg.passthrough_only
+        || repo.cfg.index_off
+        || inp.canon_common.join("refs/replace").exists()
+        || Instant::now() >= deadline
+    {
+        return false;
+    }
+    let Some(head_oid) = repo.head_oid else { return false };
+    let Some(odb) = GitOdb::open_fast(&inp.canon_common) else { return false };
+    let Some(head_tree) = odb.peel_to_tree_oid(&head_oid) else { return false };
+    RepoContext::dircache_bytes_match_clean_tree(idx_bytes, &head_tree)
+}
+
+fn dir_already_stamped_attrs(dir: &Path, wt_root: &Path, seen_dirs: &HashSet<Vec<u8>>) -> bool {
+    let Ok(rel) = dir.strip_prefix(wt_root) else { return false };
+    let rel_b = rel.as_os_str().as_encoded_bytes();
+    if rel_b.is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        seen_dirs.contains(rel_b)
+    }
+    #[cfg(not(unix))]
+    {
+        let norm: Vec<u8> = rel_b.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
+        seen_dirs.contains(&norm)
+    }
 }
 
 /// Walks the worktree outside root-ignored directories. Stamps every directory that can hold untracked
@@ -842,26 +1150,32 @@ fn stamp_worktree_dirs(
     acc: &mut StampBuf,
     inp: &RepoStampInputs,
     attrs_only: bool,
-    deadline: Instant,
+    seen_dirs: &HashSet<Vec<u8>>,
+    (budget, deadline): (StampBudget, Instant),
 ) -> Option<()> {
     let in_budget = || (Instant::now() < deadline).then_some(());
     let wt_root = inp.wt.as_path();
     let mut ignored = root_ignored_names(wt_root);
     if attrs_only {
-        ignored = keep_untracked_in_head(inp, ignored)?;
+        ignored = keep_untracked_in_head(inp, ignored, deadline)?;
     }
     let (mut q, mut dirs, mut rule_files, mut entries) =
         (VecDeque::from([wt_root.to_path_buf()]), Vec::new(), Vec::new(), 0usize);
     while let Some(dir) = q.pop_front() {
-        (dirs.len() < 512).then_some(())?;
+        (dirs.len() < budget.max_wt_dirs).then_some(())?;
+        if (dirs.len() & 63) == 0 {
+            in_budget()?;
+        }
         for ent in fs::read_dir(&dir).ok()?.flatten() {
             let name = ent.file_name();
             if name.as_encoded_bytes() == b".git" {
                 continue;
             }
             entries += 1;
-            (entries <= 16_384).then_some(())?;
-            in_budget()?;
+            (entries <= budget.max_wt_entries).then_some(())?;
+            if (entries & 63) == 0 {
+                in_budget()?;
+            }
             let kind = ent.file_type().ok()?;
             if kind.is_dir() {
                 if dir != wt_root || !ignored.contains(name.as_encoded_bytes()) {
@@ -878,14 +1192,27 @@ fn stamp_worktree_dirs(
     }
     if attrs_only {
         // Probed by name, not matched in the listing, as names may be case-insensitive.
-        let attrs = dirs.drain(..).map(|dir| dir.join(".gitattributes"));
-        rule_files.extend(attrs.filter(|p| fs::symlink_metadata(p).is_ok()));
+        // Skip directories whose `.gitattributes` were already hashed by `stamp_index_paths`.
+        for (i, dir) in dirs.drain(..).enumerate() {
+            if (i & 63) == 0 {
+                in_budget()?;
+            }
+            if dir_already_stamped_attrs(&dir, wt_root, seen_dirs) {
+                continue;
+            }
+            let attr = dir.join(".gitattributes");
+            if fs::symlink_metadata(&attr).is_ok() {
+                rule_files.push(attr);
+            }
+        }
     }
     dirs.sort();
     rule_files.sort();
     for (paths, is_dir) in [(dirs, true), (rule_files, false)] {
-        for p in paths {
-            in_budget()?;
+        for (i, p) in paths.into_iter().enumerate() {
+            if (i & 63) == 0 {
+                in_budget()?;
+            }
             push_framed_bytes(&mut acc.buf, p.as_os_str().as_encoded_bytes());
             if is_dir {
                 hash_meta_full_into(acc, &p);
@@ -898,16 +1225,16 @@ fn stamp_worktree_dirs(
 }
 
 /// Stamps what `scope` reads at the index's paths: tracked files and their parent directories for
-/// worktree scopes, and every such directory's `.gitattributes`, tracked or not.
+/// worktree scopes, and every such directory's `.gitattributes`, tracked or not. Returns the
+/// relative directory paths already hashed so `stamp_worktree_dirs` does not re-probe them.
 fn stamp_index_paths(
     acc: &mut StampBuf,
     idx_bytes: &[u8],
     wt: &Path,
-    (scope, deadline): (StampScope, Instant),
-) -> Option<()> {
+    (scope, budget, deadline): (StampScope, StampBudget, Instant),
+) -> Option<HashSet<Vec<u8>>> {
     let reads_files = scope != StampScope::StagedDiff;
-    let (max_entries, max_dirs) =
-        (scope.max_index_entries(), if reads_files { 256 } else { 1_024 });
+    let (max_entries, max_dirs) = (budget.max_index_entries, budget.max_parent_dirs);
     let stamp_dir = |acc: &mut StampBuf, dir: &Path| {
         if reads_files {
             hash_meta_full_into(acc, dir);
@@ -915,13 +1242,17 @@ fn stamp_index_paths(
         hash_small_file_contents_into(acc, &dir.join(".gitattributes"), MAX_ATTRS);
     };
     stamp_dir(acc, wt);
-    let (mut seen_dirs, mut last_parent) = (HashSet::<Vec<u8>>::with_capacity(64), Vec::new());
+    let (mut seen_dirs, mut last_parent, mut idx_n) =
+        (HashSet::<Vec<u8>>::with_capacity(64), Vec::new(), 0usize);
     let aborted =
         crate::index::scan_dircache_bytes(idx_bytes, max_entries, |rel_b, mode, _, _, _| {
             if reads_files {
-                if (mode & 0o170000) == 0o160000 || Instant::now() >= deadline {
+                if (mode & 0o170000) == 0o160000
+                    || ((idx_n & 63) == 0 && Instant::now() >= deadline)
+                {
                     return true;
                 }
+                idx_n += 1;
                 let Some(rel_p) = crate::sys::path_from_os_bytes(rel_b) else { return true };
                 let joined = wt.join(rel_p);
                 let name = rel_b.rsplit(|&b| b == b'/').next().unwrap_or(rel_b);
@@ -946,7 +1277,9 @@ fn stamp_index_paths(
                     break;
                 }
                 let Some(dir_p) = crate::sys::path_from_os_bytes(parent_b) else { return true };
-                if seen_dirs.len() >= max_dirs || Instant::now() >= deadline {
+                if seen_dirs.len() >= max_dirs
+                    || ((seen_dirs.len() & 63) == 0 && Instant::now() >= deadline)
+                {
                     return true;
                 }
                 seen_dirs.insert(parent_b.to_vec());
@@ -954,7 +1287,7 @@ fn stamp_index_paths(
             }
             false
         })?;
-    (!aborted).then_some(())
+    (!aborted).then_some(seen_dirs)
 }
 
 struct RepoStampInputs {
@@ -962,9 +1295,13 @@ struct RepoStampInputs {
     canon_gd: PathBuf,
     canon_common: PathBuf,
     wt: PathBuf,
+    start_dir: PathBuf,
     idx_path: PathBuf,
     /// `None` when the command reads something the stamp does not cover.
     stamp_scope: Option<StampScope>,
+    is_diff: bool,
+    probe_paths: Vec<PathBuf>,
+    extra_trees: Vec<Vec<u8>>,
 }
 
 /// Cheap repo identity (no index read, no worktree scan) plus the full stamp's inputs.
@@ -1028,32 +1365,56 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
         .filter(|v| !v.is_empty())
         .map(|os| if Path::new(&os).is_absolute() { PathBuf::from(os) } else { orig_cwd.join(os) })
         .unwrap_or_else(|| canon_gd.join("index"));
-    let stamp_scope = stamp_scope(args, &cur);
+    let spec = stamp_scope(args, &cur, &start_dir);
+    let (stamp_scope, is_diff, probe_paths, extra_trees) = match spec {
+        Some(s) => (Some(s.scope), s.is_diff, s.probe_paths, s.extra_trees),
+        None => (None, false, Vec::new(), Vec::new()),
+    };
     let git_bin = git_bin.to_path_buf();
-    let inputs =
-        RepoStampInputs { git_bin, canon_gd, canon_common, wt: cur, idx_path, stamp_scope };
+    let inputs = RepoStampInputs {
+        git_bin,
+        canon_gd,
+        canon_common,
+        wt: cur,
+        start_dir,
+        idx_path,
+        stamp_scope,
+        is_diff,
+        probe_paths,
+        extra_trees,
+    };
     Some((fnv1a_128(&id) as u64, inputs))
 }
 
-fn compute_full_state_stamp_timed(inp: &RepoStampInputs) -> (StampOutcome, u64) {
+fn compute_full_state_stamp_timed(inp: &RepoStampInputs, last_run_ns: u64) -> TimedStamp {
     let t0 = Instant::now();
-    let out = compute_full_state_stamp(inp);
-    (out, t0.elapsed().as_nanos() as u64)
+    let outcome = compute_full_state_stamp(inp, last_run_ns);
+    TimedStamp {
+        outcome,
+        elapsed_ns: t0.elapsed().as_nanos() as u64,
+        last_run_ns,
+        cooldown_until_ms: None,
+    }
 }
 
-/// Non-zero stamp (`>= 2`) of everything a stampable command reads: config, `HEAD`, refs, index, ignore
-/// rules, and (when needed) the bounded worktree. Distinguishes `< 2s` unsettled edits from structural
-/// budget/config rejections so oversized repos skip futile re-walks during cooldown.
-fn compute_full_state_stamp(inp: &RepoStampInputs) -> StampOutcome {
+/// Non-zero stamp (normalized away from `0`, `1`, and `STAMP_COOLDOWN_TAG`) of everything a
+/// stampable command reads: config, `HEAD`, refs, index, ignore rules, and (when needed) the
+/// bounded worktree. Distinguishes `< 2s` unsettled edits from structural budget/config rejections
+/// so oversized repos skip futile re-walks during cooldown.
+fn compute_full_state_stamp(inp: &RepoStampInputs, last_run_ns: u64) -> StampOutcome {
     let mut unsettled = false;
-    match compute_full_state_stamp_inner(inp, &mut unsettled) {
+    match compute_full_state_stamp_inner(inp, last_run_ns, &mut unsettled) {
         Some(v) => StampOutcome::Valid(v),
         None if unsettled => StampOutcome::Unsettled,
         None => StampOutcome::Unsupported,
     }
 }
 
-fn compute_full_state_stamp_inner(inp: &RepoStampInputs, unsettled: &mut bool) -> Option<u64> {
+fn compute_full_state_stamp_inner(
+    inp: &RepoStampInputs,
+    last_run_ns: u64,
+    unsettled: &mut bool,
+) -> Option<u64> {
     const MID_OPERATION: &str = "MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG BISECT_START \
         rebase-merge rebase-apply sequencer";
     const SYSTEM_CONFIGS: &str = "/etc/gitconfig /usr/local/etc/gitconfig \
@@ -1061,11 +1422,12 @@ fn compute_full_state_stamp_inner(inp: &RepoStampInputs, unsettled: &mut bool) -
     const COMMON_FILES: &str = "packed-refs reftable/tables.list info/attributes info/grafts \
         shallow logs/refs/stash objects/pack";
     let scope = inp.stamp_scope?;
+    let budget = StampBudget::for_run(scope, last_run_ns);
     // The 12-byte header rules out large repos in microseconds, before any other file is read.
     let mut idx_hdr = [0u8; 12];
     open_nonblocking_ro(&inp.idx_path).ok()?.read_exact(&mut idx_hdr).ok()?;
     let entries = u32::from_be_bytes(idx_hdr[8..].try_into().ok()?) as usize;
-    (idx_hdr.starts_with(b"DIRC") && entries <= scope.max_index_entries()).then_some(())?;
+    (idx_hdr.starts_with(b"DIRC") && entries <= budget.max_index_entries).then_some(())?;
     let now_secs = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
     let (gd, common) = (&inp.canon_gd, &inp.canon_common);
     if MID_OPERATION.split_ascii_whitespace().any(|f| fs::symlink_metadata(gd.join(f)).is_ok()) {
@@ -1105,14 +1467,18 @@ fn compute_full_state_stamp_inner(inp: &RepoStampInputs, unsettled: &mut bool) -
 
     hash_small_file_contents_into(&mut acc, &inp.wt.join(".gitmodules"), MAX_ATTRS);
     hash_small_file_contents_into(&mut acc, &gd.join("HEAD"), 512);
-    let mut ref_budget = 256usize;
+    let mut ref_budget = budget.max_loose_refs;
     hash_loose_refs_bounded(&mut acc, &common.join("refs"), &mut ref_budget)?;
     if common != gd {
         hash_loose_refs_bounded(&mut acc, &gd.join("refs"), &mut ref_budget)?;
         hash_meta_full_into(&mut acc, &gd.join("info/attributes"));
+        hash_meta_full_into(&mut acc, &gd.join("reftable").join("tables.list"));
     }
     for rel in COMMON_FILES.split_ascii_whitespace() {
         hash_meta_full_into(&mut acc, &common.join(rel));
+    }
+    for rel in &inp.probe_paths {
+        hash_meta_full_into(&mut acc, &inp.start_dir.join(rel));
     }
     // Hash the whole index: its SHA-1 trailer is all zeros under `index.skipHash`.
     let idx_bytes = read_bounded_regular_file(&inp.idx_path, 32 * 1024 * 1024).ok()?;
@@ -1126,16 +1492,25 @@ fn compute_full_state_stamp_inner(inp: &RepoStampInputs, unsettled: &mut bool) -
         }
     };
     check_settled(&acc, unsettled)?;
-    let deadline = Instant::now() + WORKTREE_STAMP_BUDGET;
-    if scope != StampScope::IndexOnly {
-        stamp_index_paths(&mut acc, &idx_bytes, &inp.wt, (scope, deadline))?;
+    let deadline = Instant::now() + budget.deadline;
+    let seen_dirs = if scope != StampScope::IndexOnly {
+        stamp_index_paths(&mut acc, &idx_bytes, &inp.wt, (scope, budget, deadline))?
+    } else {
+        HashSet::new()
+    };
+    // `TrackedWorktreePlusAttrs` (`git diff HEAD`) reads the exact same paths as `.git/index`
+    // whenever `.git/index` matches `HEAD`'s tree (and deferring when staged changes exist avoids
+    // missing `git rm --cached` files or deleted-dir `.gitattributes` without walking untracked dirs).
+    if scope == StampScope::TrackedWorktreePlusAttrs {
+        index_matches_head_tree(inp, &idx_bytes, deadline).then_some(())?;
     }
     if matches!(scope, StampScope::StagedDiff | StampScope::FullWorktreeWithUntracked) {
         check_settled(&acc, unsettled)?;
-        stamp_worktree_dirs(&mut acc, inp, scope == StampScope::StagedDiff, deadline)?;
+        let attrs_only = scope == StampScope::StagedDiff;
+        stamp_worktree_dirs(&mut acc, inp, attrs_only, &seen_dirs, (budget, deadline))?;
     }
     check_settled(&acc, unsettled)?;
-    Some(fast_hash64(&acc.buf).max(2))
+    Some(normalize_valid_stamp(fast_hash64(&acc.buf)))
 }
 
 fn is_singleflight_env_key(b: &[u8]) -> bool {
@@ -1417,7 +1792,7 @@ fn publish_flight(
 fn execute_leader(
     git_bin: &Path,
     args: &[OsString],
-    (ctx, (pre_stamp, pre_stamp_ns)): (FlightCtx<'_>, (StampOutcome, u64)),
+    (ctx, pre_stamp): (FlightCtx<'_>, TimedStamp),
     guard: File,
 ) -> i32 {
     use std::thread::Builder;
@@ -1511,16 +1886,30 @@ fn execute_leader(
             // Exit codes above 1 are errors, which may be transient, so only waiting followers share them.
             // If stamping took at least half as long as `git` itself, sequential replay cannot save
             // meaningful wall-clock time: skip the post-stamp walk and cool down stamping for 30s.
+            // If a fast-tier stamp failed structurally on a slow (`>= 40 ms`) run, publish `0` instead
+            // of the cooldown sentinel so the next call immediately upgrades to the slow tier.
             let git_run_ns = completed_mono.saturating_sub(started_mono);
-            let unprofitable = pre_stamp_ns.saturating_mul(2) >= git_run_ns;
-            let pub_stamp = match pre_stamp {
-                StampOutcome::Valid(_) if unprofitable => STAMP_UNSUPPORTED_SENTINEL,
+            let unprofitable = pre_stamp.elapsed_ns.saturating_mul(2) >= git_run_ns;
+            let upgrade_tier = ctx.3.stamp_scope.is_some()
+                && pre_stamp.last_run_ns < SLOW_TIER_THRESHOLD_NANOS
+                && git_run_ns >= SLOW_TIER_THRESHOLD_NANOS;
+            let post_run_ns = git_run_ns.max(pre_stamp.last_run_ns);
+            let fresh_cooldown = encode_cooldown_stamp(
+                (completed_mono / 1_000_000).saturating_add(UNSUPPORTED_STAMP_COOLDOWN_MS),
+            );
+            let pub_stamp = match pre_stamp.outcome {
+                StampOutcome::Valid(_) if unprofitable => fresh_cooldown,
                 StampOutcome::Valid(pre)
-                    if code <= 1 && compute_full_state_stamp(ctx.3) == StampOutcome::Valid(pre) =>
+                    if code <= 1
+                        && compute_full_state_stamp(ctx.3, post_run_ns)
+                            == StampOutcome::Valid(pre) =>
                 {
                     pre
                 }
-                StampOutcome::Unsupported => STAMP_UNSUPPORTED_SENTINEL,
+                StampOutcome::Unsupported if upgrade_tier => 0,
+                StampOutcome::Unsupported => {
+                    pre_stamp.cooldown_until_ms.map_or(fresh_cooldown, encode_cooldown_stamp)
+                }
                 _ => 0,
             };
             let run = (started_mono, completed_mono, code, pub_stamp);
@@ -1550,15 +1939,15 @@ fn execute_leader(
 }
 
 /// Records in the lock file when its holder's run started (`0` = about to start).
-fn note_run_start(mut lock_file: &File, started_mono: u64) {
-    let _ = lock_file.rewind().and_then(|()| lock_file.write_all(&started_mono.to_le_bytes()));
+fn note_run_start(lock_file: &File, started_mono: u64) {
+    let _ = write_all_at_file(lock_file, &started_mono.to_le_bytes(), 0);
 }
 
 /// See `note_run_start`. `None` means the first holder has not written yet, so its run is still ahead. A
 /// stale value only costs a missed chance to share.
-fn read_run_start(mut lock_file: &File) -> Option<u64> {
+fn read_run_start(lock_file: &File) -> Option<u64> {
     let mut raw = [0u8; 8];
-    lock_file.rewind().and_then(|()| lock_file.read_exact(&mut raw)).ok()?;
+    read_exact_at_file(lock_file, &mut raw, 0).ok()?;
     Some(u64::from_le_bytes(raw))
 }
 
@@ -1571,12 +1960,16 @@ fn flight_times(data_path: &Path) -> Option<(u64, u64)> {
     (head.starts_with(b"ZGITFLT8") && t0 <= t1).then_some((t0, t1))
 }
 
+fn last_flight_run_ns(data_path: &Path) -> u64 {
+    flight_times(data_path).map_or(0, |(t0, t1)| t1.saturating_sub(t0))
+}
+
 /// Loads a flight this caller may replay: a run that started after `arrival`, or one that finished within
 /// `SEQ_REUSE_NANOS` whose repo stamp still holds. `stamp` caches the current stamp across calls.
 fn read_flight(
     (sf_dir, data_path, key, inputs): FlightCtx<'_>,
     arrival: u64,
-    stamp: &OnceCell<(StampOutcome, u64)>,
+    stamp: &OnceCell<TimedStamp>,
 ) -> Option<(i32, Vec<u8>, usize)> {
     let mut file = open_private_ro(data_path)?;
     let mut head = [0u8; HDR_LEN + 8];
@@ -1588,16 +1981,23 @@ fn read_flight(
     if completed_mono < started_mono || completed_mono > now {
         return None;
     }
+    let last_run_ns = completed_mono.saturating_sub(started_mono);
     // Herlihy-Wing linearizability: a run inside `[arrival, now]` is valid whatever changed around it.
     let ran_after_arrival = started_mono >= arrival;
     if !ran_after_arrival {
-        if opt_stamp == STAMP_UNSUPPORTED_SENTINEL
-            && now - completed_mono <= UNSUPPORTED_STAMP_COOLDOWN_NANOS
-        {
-            let _ = stamp.set((StampOutcome::Unsupported, 0));
+        if let Some(until_ms) = decode_cooldown_until_ms(opt_stamp) {
+            let now_ms = now / 1_000_000;
+            if now_ms < until_ms && until_ms - now_ms <= UNSUPPORTED_STAMP_COOLDOWN_MS {
+                let _ = stamp.set(TimedStamp {
+                    outcome: StampOutcome::Unsupported,
+                    elapsed_ns: 0,
+                    last_run_ns,
+                    cooldown_until_ms: Some(until_ms),
+                });
+            }
             return None;
         }
-        if opt_stamp < 2 || now - completed_mono > SEQ_REUSE_NANOS {
+        if !is_valid_stamp(opt_stamp) || now - completed_mono > SEQ_REUSE_NANOS {
             return None;
         }
     }
@@ -1610,7 +2010,8 @@ fn read_flight(
     let sec = cache_secret_for_file(sf_dir)?;
     let streams = body.split_at(out_len);
     (flight_auth_tag(&sec, key, &hdr, streams) == le_u64(&head, HDR_LEN)).then_some(())?;
-    let current = || stamp.get_or_init(|| compute_full_state_stamp_timed(inputs)).0;
+    let current =
+        || stamp.get_or_init(|| compute_full_state_stamp_timed(inputs, last_run_ns)).outcome;
     (ran_after_arrival || current() == StampOutcome::Valid(opt_stamp))
         .then_some((code, body, out_len))
 }

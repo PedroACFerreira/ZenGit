@@ -896,7 +896,7 @@ pub(crate) fn parallel_verify_candidates(
     limit: Option<usize>,
     fail: &AtomicBool,
 ) -> Vec<Oid20> {
-    let raw_max = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(2, 8);
+    let raw_max = crate::sys::cached_parallelism().unwrap_or(8).clamp(2, 8);
     let want_w = (cands.len() / 128).clamp(1, raw_max);
     let (max_w, _swarm_lease) = crate::sys::acquire_swarm_worker_budget(want_w);
     let Some(target) = limit else {

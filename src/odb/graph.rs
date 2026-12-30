@@ -2,7 +2,9 @@
 //! `multi-pack-index` (`MIDX` v1/v2), and `.idx` fanout table readers.
 
 use std::{
-    cmp::Ordering,
+    cell::Cell,
+    cmp::{Ordering, Reverse},
+    collections::{BinaryHeap, HashMap},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -15,7 +17,7 @@ use crate::{
 use memmap2::Mmap;
 
 use super::{
-    FullCommitMeta, GitOdb, Oid20, PackEntry, be_u32_at, be_u64_at, collect_object_dirs,
+    FullCommitMeta, GitOdb, ObjKind, Oid20, PackEntry, be_u32_at, be_u64_at, collect_object_dirs,
     parse_hex_oid, sha1_digest,
 };
 
@@ -674,6 +676,565 @@ impl CommitGraph {
     }
 }
 
+const GRAPH_PARENT_NONE: u32 = 0x7000_0000;
+const GRAPH_HIGH_BIT: u32 = 0x8000_0000;
+const GRAPH_GEN_MAX: u32 = 0x3fff_ffff;
+/// Commits one painter may expand before deferring to stock Git.
+const MAX_PAINT_NODES: usize = 131_072;
+/// Commits read from the object store because no commit-graph covers them yet.
+const MAX_TIP_COMMITS: usize = 512;
+/// Packed objects beyond which a graph-less repo is assumed to exceed `MAX_TIP_COMMITS`.
+const MAX_GRAPHLESS_OBJECTS: usize = 32_768;
+
+/// Parent node ids; only octopus merges allocate.
+#[derive(Clone)]
+enum SmallParents {
+    Inline([u32; 2], usize),
+    Octopus(Vec<u32>),
+}
+
+impl std::ops::Deref for SmallParents {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline(ids, len) => &ids[..*len],
+            Self::Octopus(ids) => ids,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GraphRow {
+    parents: SmallParents,
+    generation: u32,
+    commit_ts: u64,
+}
+
+impl CommitGraphLayer {
+    fn oid_at(&self, pos: usize) -> Option<Oid20> {
+        let off = self.oidl_off + pos * 20;
+        (pos < self.num_commits).then(|| self.mmap.get(off..off + 20)?.try_into().ok())?
+    }
+
+    /// Decodes `CDAT` row `pos` of a base layer with every parent (`EDGE` included). `None` on an
+    /// out-of-range parent or a generation number that is absent or saturated.
+    #[inline]
+    fn row_at(&self, pos: usize) -> Option<GraphRow> {
+        if pos >= self.num_commits {
+            return None;
+        }
+        let off = self.cdat_off + pos * 36 + 20;
+        let (p0, p1) = (be_u32_at(&self.mmap, off)?, be_u32_at(&self.mmap, off + 4)?);
+        let (gen_hi, ts_lo) = (be_u32_at(&self.mmap, off + 8)?, be_u32_at(&self.mmap, off + 12)?);
+        let parents = if p0 == GRAPH_PARENT_NONE && p1 == GRAPH_PARENT_NONE {
+            SmallParents::Inline([0; 2], 0)
+        } else if p1 == GRAPH_PARENT_NONE {
+            SmallParents::Inline([p0, 0], 1)
+        } else if (p1 & GRAPH_HIGH_BIT) == 0 {
+            SmallParents::Inline([p0, p1], 2)
+        } else {
+            let (es, ee) = self.edge_range?;
+            let start = es.checked_add(((p1 & !GRAPH_HIGH_BIT) as usize).checked_mul(4)?)?;
+            let edges = self.mmap.get(start..ee)?.as_chunks::<4>().0;
+            let last = edges.iter().position(|e| (e[0] & 0x80) != 0)?;
+            let rest = edges[..=last].iter().map(|e| u32::from_be_bytes(*e) & !GRAPH_HIGH_BIT);
+            SmallParents::Octopus(std::iter::once(p0).chain(rest).collect())
+        };
+        let generation = gen_hi >> 2;
+        let usable = (1..GRAPH_GEN_MAX).contains(&generation)
+            && parents.iter().all(|&p| (p as usize) < self.base_count + self.num_commits);
+        let commit_ts = (u64::from(gen_hi & 3) << 32) | u64::from(ts_lo);
+        usable.then_some(GraphRow { parents, generation, commit_ts })
+    }
+}
+
+impl CommitGraph {
+    #[inline]
+    fn num_commits(&self) -> usize {
+        self.layers.last().map_or(0, |l| l.base_count + l.num_commits)
+    }
+
+    #[inline]
+    fn layer_for(&self, global_pos: usize) -> Option<(&CommitGraphLayer, usize)> {
+        let l = self
+            .layers
+            .iter()
+            .find(|l| global_pos >= l.base_count && global_pos < l.base_count + l.num_commits)?;
+        Some((l, global_pos - l.base_count))
+    }
+
+    #[inline]
+    fn oid_at(&self, global_pos: usize) -> Option<Oid20> {
+        let (l, local) = self.layer_for(global_pos)?;
+        l.oid_at(local)
+    }
+
+    #[inline]
+    fn row_at(&self, global_pos: usize) -> Option<GraphRow> {
+        let (l, local) = self.layer_for(global_pos)?;
+        l.row_at(local)
+    }
+
+    fn position_of(&self, oid: &Oid20) -> Option<u32> {
+        for l in self.layers.iter().rev() {
+            if let Some(pos) =
+                fanout_binary_search(&l.mmap, l.oidf_off, l.oidl_off, l.num_commits, oid)
+            {
+                return u32::try_from(l.base_count + pos).ok();
+            }
+        }
+        None
+    }
+}
+
+/// Strict `(parents, committer timestamp)` header parse; anything Git might read differently is `None`.
+fn parse_commit_links(buf: &[u8]) -> Option<(Vec<Oid20>, u64)> {
+    let mut lines = buf.split(|&b| b == b'\n');
+    parse_hex_oid(lines.next()?.strip_prefix(b"tree ")?)?;
+    let (mut parents, mut line) = (Vec::new(), lines.next()?);
+    while let Some(hex) = line.strip_prefix(b"parent ") {
+        parents.push(parse_hex_oid(hex)?);
+        line = lines.next()?;
+    }
+    line.strip_prefix(b"author ")?;
+    let committer = lines.next()?.strip_prefix(b"committer ")?;
+    let gt = committer.iter().rposition(|&b| b == b'>')?;
+    let ts = committer[gt + 1..].strip_prefix(b" ")?.split(|&b| b == b' ').next()?;
+    if ts.is_empty() || ts.len() > 11 || !ts.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // The commit-graph stores 34-bit timestamps.
+    let ts: u64 = std::str::from_utf8(ts).ok()?.parse().ok()?;
+    (ts >> 34 == 0).then_some((parents, ts))
+}
+
+struct TipCommit {
+    oid: Oid20,
+    row: GraphRow,
+}
+
+/// Per-walk bit flags by node id. Large graphs start with an open-addressed table sized by the
+/// nodes touched, so a two-commit range never pays for a byte per commit in the repo, and go dense
+/// once a long walk has grown the table to that size anyway.
+enum NodeFlags {
+    Dense(Vec<u8>),
+    /// Power-of-two `slots` of `(id, flags)`, empty at `EMPTY_SLOT`, `len` of them occupied.
+    Sparse {
+        slots: Vec<(u32, u8)>,
+        len: usize,
+        num_nodes: usize,
+    },
+}
+
+const DENSE_FLAGS_MAX: usize = 8_192;
+const EMPTY_SLOT: (u32, u8) = (u32::MAX, 0);
+
+impl NodeFlags {
+    fn new(num_nodes: usize) -> Self {
+        if num_nodes <= DENSE_FLAGS_MAX {
+            Self::Dense(vec![0; num_nodes])
+        } else {
+            Self::Sparse { slots: vec![EMPTY_SLOT; 64], len: 0, num_nodes }
+        }
+    }
+
+    /// Slot holding `id`, or the empty slot where it belongs.
+    #[inline]
+    fn slot_of(slots: &[(u32, u8)], id: u32) -> usize {
+        // Fibonacci hashing: the product's high bits are the well-mixed ones.
+        let hash = id.wrapping_mul(0x9E37_79B9) >> (32 - slots.len().trailing_zeros());
+        let mut at = hash as usize;
+        while slots[at].0 != id && slots[at].0 != u32::MAX {
+            at = (at + 1) & (slots.len() - 1);
+        }
+        at
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> u8 {
+        match self {
+            Self::Dense(flags) => flags[id as usize],
+            Self::Sparse { slots, .. } => slots[Self::slot_of(slots, id)].1,
+        }
+    }
+
+    /// Adds `bits` to the flags of `id` and returns the flags it had before.
+    #[inline]
+    fn insert_or(&mut self, id: u32, bits: u8) -> u8 {
+        let (slots, len) = match self {
+            Self::Dense(flags) => {
+                let old = flags[id as usize];
+                flags[id as usize] = old | bits;
+                return old;
+            }
+            Self::Sparse { slots, len, .. } => (slots, len),
+        };
+        let at = Self::slot_of(slots, id);
+        let (key, old) = slots[at];
+        if key == u32::MAX {
+            if *len * 10 >= slots.len() * 7 {
+                self.grow();
+                return self.insert_or(id, bits);
+            }
+            *len += 1;
+        }
+        slots[at] = (id, old | bits);
+        old
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let Self::Sparse { slots, num_nodes, .. } = self else { return };
+        let used = slots.iter().filter(|slot| slot.0 != u32::MAX);
+        let cap = slots.len() * 2;
+        if cap * size_of::<(u32, u8)>() >= *num_nodes {
+            let mut flags = vec![0u8; *num_nodes];
+            used.for_each(|&(id, bits)| flags[id as usize] = bits);
+            *self = Self::Dense(flags);
+        } else {
+            let mut grown = vec![EMPTY_SLOT; cap];
+            for &slot in used {
+                let to = Self::slot_of(&grown, slot.0);
+                grown[to] = slot;
+            }
+            *slots = grown;
+        }
+    }
+}
+
+/// Max-heap on `(generation, commit_ts, id)`: children always leave before their parents, whatever
+/// the clocks say, so a node's flags are final once it is popped.
+struct PaintQueue {
+    flags: NodeFlags,
+    heap: BinaryHeap<(u32, u64, u32)>,
+    /// Queued nodes missing at least one `dead` bit; the walk is over when this reaches zero.
+    live: usize,
+    dead: u8,
+}
+
+impl PaintQueue {
+    #[inline]
+    fn is_live(&self, flags: u8) -> bool {
+        flags != 0 && (flags & self.dead) != self.dead
+    }
+
+    fn mark(&mut self, id: u32, bits: u8, row: &GraphRow) {
+        let old = self.flags.insert_or(id, bits);
+        let new = old | bits;
+        if old == 0 {
+            self.heap.push((row.generation, row.commit_ts, id));
+        }
+        self.live += usize::from(self.is_live(new));
+        self.live -= usize::from(self.is_live(old));
+    }
+
+    fn pop(&mut self) -> Option<(u32, u8)> {
+        let (_, _, id) = self.heap.pop()?;
+        let flags = self.flags.get(id);
+        self.live -= usize::from(self.is_live(flags));
+        Some((id, flags))
+    }
+}
+
+const SIDE_A: u8 = 1;
+const SIDE_B: u8 = 2;
+const ALL_SIDES: u8 = SIDE_A | SIDE_B;
+const STALE: u8 = 4;
+
+/// Bounded, exact ancestry queries over a `commit-graph` (single or split chain) plus the few
+/// commits above it
+/// (or a small repo with no graph at all). Node ids below `base` are graph positions; the rest index
+/// `tips`. Every method answers `None` when stock Git has to decide.
+pub struct CommitGraphPainter<'a> {
+    odb: &'a GitOdb,
+    graph: Option<&'a CommitGraph>,
+    base: usize,
+    tips: Vec<TipCommit>,
+    tip_ids: HashMap<Oid20, u32>,
+    budget: Cell<usize>,
+}
+
+impl<'a> CommitGraphPainter<'a> {
+    /// Whether a commit-graph exists to answer from; without one, a painter has to read every
+    /// commit object it walks.
+    pub fn graph_file_exists(common_git_dir: &Path) -> bool {
+        let info = common_git_dir.join("objects/info");
+        ["commit-graph", "commit-graphs/commit-graph-chain"].iter().any(|f| info.join(f).is_file())
+    }
+
+    /// `None` when shallow, grafted, or replaced history, or an alternate object store's graph,
+    /// would make commit-graph rows differ from what Git walks. Only loose replace refs are seen
+    /// here: callers rule out packed ones through `repo.cfg.index_off`.
+    pub fn new(odb: &'a GitOdb) -> Option<Self> {
+        let common = odb.object_dirs.first()?.parent()?;
+        if ["shallow", "info/grafts"].iter().any(|f| common.join(f).symlink_metadata().is_ok())
+            || fs::read_dir(common.join("refs/replace")).is_ok_and(|mut d| d.next().is_some())
+        {
+            return None;
+        }
+        let graph = match odb.commit_graphs.as_slice() {
+            [] => None,
+            [one] => Some(one),
+            _ => return None,
+        };
+        let packed = || {
+            let midx: usize = odb.midxes.iter().map(|m| m.num_objects).sum();
+            let idx = odb.fallback_packs.iter().map(|&i| odb.packs[i].num_objects as usize);
+            midx.saturating_add(idx.sum())
+        };
+        if graph.is_none() && packed() > MAX_GRAPHLESS_OBJECTS {
+            return None;
+        }
+        Some(Self {
+            odb,
+            graph,
+            base: graph.map_or(0, CommitGraph::num_commits),
+            tips: Vec::new(),
+            tip_ids: HashMap::new(),
+            budget: Cell::new(MAX_PAINT_NODES),
+        })
+    }
+
+    /// Lowers how many commits the walks may expand before they answer `None`.
+    pub fn limit_walk(&mut self, max_commits: usize) {
+        self.budget.set(self.budget.get().min(max_commits));
+    }
+
+    pub fn is_ancestor(&mut self, anc: &Oid20, desc: &Oid20) -> Option<bool> {
+        let (anc, desc) = (self.node_id(anc)?, self.node_id(desc)?);
+        if anc == desc {
+            return Some(true);
+        }
+        let floor = self.row(anc)?.generation;
+        let (mut seen, mut stack) = (NodeFlags::new(self.num_nodes()), vec![desc]);
+        while let Some(id) = stack.pop() {
+            let row = self.expand(id)?;
+            if row.generation <= floor {
+                continue;
+            }
+            for &p in row.parents.iter().rev() {
+                if p == anc {
+                    return Some(true);
+                }
+                if seen.insert_or(p, 1) == 0 {
+                    stack.push(p);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// Every best common ancestor, newest first like `git merge-base --all`. `None` when equal
+    /// timestamps leave that order to Git's insertion order.
+    pub fn merge_bases(&mut self, a: &Oid20, b: &Oid20) -> Option<Vec<Oid20>> {
+        let (a, b) = (self.node_id(a)?, self.node_id(b)?);
+        let mut found: Vec<(u64, u32)> = Vec::new();
+        self.paint([(a, SIDE_A), (b, SIDE_B)], STALE, false, |id, ts, flags| {
+            if flags != ALL_SIDES {
+                return flags;
+            }
+            found.push((ts, id));
+            flags | STALE
+        })?;
+        found.sort_unstable_by_key(|&(ts, _)| Reverse(ts));
+        if found.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        found.into_iter().map(|(_, id)| self.oid_of(id)).collect()
+    }
+
+    /// `rev-list --count` as `(left, right)`: `right` counts `pos` minus `neg`, and `left` counts
+    /// `neg` minus `pos` for a symmetric `neg...pos` (zero otherwise).
+    pub fn count_range(
+        &mut self,
+        pos: &Oid20,
+        neg: Option<&Oid20>,
+        symmetric: bool,
+        first_parent: bool,
+    ) -> Option<(u64, u64)> {
+        let pos = self.node_id(pos)?;
+        let Some(neg) = neg else {
+            return Some((0, self.count_reachable(pos, first_parent)?));
+        };
+        let neg = self.node_id(neg)?;
+        if symmetric && !first_parent {
+            return self.count_symmetric(pos, neg);
+        }
+        let left = if symmetric { self.count_excluding(neg, pos, first_parent)? } else { 0 };
+        Some((left, self.count_excluding(pos, neg, first_parent)?))
+    }
+
+    /// Both sides of `neg...pos` in one walk, which ends once only shared history is queued.
+    fn count_symmetric(&self, pos: u32, neg: u32) -> Option<(u64, u64)> {
+        let gap = self.row(pos)?.generation.abs_diff(self.row(neg)?.generation);
+        if gap as usize > self.budget.get() {
+            return None;
+        }
+        let (mut left, mut right) = (0u64, 0u64);
+        let skewed =
+            self.paint([(neg, SIDE_A), (pos, SIDE_B)], ALL_SIDES, false, |_, _, flags| {
+                left += u64::from(flags == SIDE_A);
+                right += u64::from(flags == SIDE_B);
+                flags
+            })?;
+        (!skewed).then_some((left, right))
+    }
+
+    fn count_reachable(&self, tip: u32, first_parent: bool) -> Option<u64> {
+        // A commit of generation `g` has at least `g - 1` ancestors.
+        if !first_parent && self.row(tip)?.generation as usize > self.budget.get() {
+            return None;
+        }
+        let (mut seen, mut stack) = (NodeFlags::new(self.num_nodes()), vec![tip]);
+        seen.insert_or(tip, 1);
+        let mut count = 0u64;
+        while let Some(id) = stack.pop() {
+            let parents = self.expand(id)?.parents;
+            count += 1;
+            for &p in parents.iter().take(if first_parent { 1 } else { usize::MAX }) {
+                if seen.insert_or(p, 1) == 0 {
+                    stack.push(p);
+                }
+            }
+        }
+        Some(count)
+    }
+
+    /// Commits reachable from `pos` (optionally by first parents only) but not from `neg`.
+    fn count_excluding(&self, pos: u32, neg: u32, first_parent: bool) -> Option<u64> {
+        let gap = self.row(pos)?.generation.saturating_sub(self.row(neg)?.generation);
+        if !first_parent && gap as usize > self.budget.get() {
+            return None;
+        }
+        let mut count = 0u64;
+        let skewed =
+            self.paint([(neg, SIDE_A), (pos, SIDE_B)], SIDE_A, first_parent, |_, _, flags| {
+                count += u64::from(flags == SIDE_B);
+                flags
+            })?;
+        // Git's own range walk is date-ordered and can miscount when a parent postdates its child.
+        (!skewed).then_some(count)
+    }
+
+    /// Walks down from `seeds`, handing `visit(id, commit_ts, flags)` each node with final flags and
+    /// passing the returned flags to its parents. With `first_parent`, only `SIDE_A` spreads past the
+    /// first parent. Reports whether any examined parent postdates its child.
+    fn paint(
+        &self,
+        seeds: [(u32, u8); 2],
+        dead: u8,
+        first_parent: bool,
+        mut visit: impl FnMut(u32, u64, u8) -> u8,
+    ) -> Option<bool> {
+        let flags = NodeFlags::new(self.num_nodes());
+        let mut q = PaintQueue { flags, heap: BinaryHeap::new(), live: 0, dead };
+        for (id, side) in seeds {
+            q.mark(id, side, &self.row(id)?);
+        }
+        let mut skewed = false;
+        while q.live > 0 {
+            let (id, flags) = q.pop()?;
+            let row = self.expand(id)?;
+            let flags = visit(id, row.commit_ts, flags);
+            for (i, &p) in row.parents.iter().enumerate() {
+                let bits = if first_parent && i > 0 { flags & SIDE_A } else { flags };
+                if bits == 0 {
+                    continue;
+                }
+                let parent = self.row(p)?;
+                if parent.generation >= row.generation {
+                    return None;
+                }
+                skewed |= parent.commit_ts > row.commit_ts;
+                q.mark(p, bits, &parent);
+            }
+        }
+        Some(skewed)
+    }
+
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        self.base + self.tips.len()
+    }
+
+    #[inline]
+    fn row(&self, id: u32) -> Option<GraphRow> {
+        match (id as usize).checked_sub(self.base) {
+            Some(tip) => self.tips.get(tip).map(|t| t.row.clone()),
+            None => self.graph?.row_at(id as usize),
+        }
+    }
+
+    /// `row`, charged against the node budget.
+    #[inline]
+    fn expand(&self, id: u32) -> Option<GraphRow> {
+        self.budget.set(self.budget.get().checked_sub(1)?);
+        self.row(id)
+    }
+
+    fn oid_of(&self, id: u32) -> Option<Oid20> {
+        match (id as usize).checked_sub(self.base) {
+            Some(tip) => self.tips.get(tip).map(|t| t.oid),
+            None => self.graph?.oid_at(id as usize),
+        }
+    }
+
+    fn known_id(&self, oid: &Oid20) -> Option<u32> {
+        self.graph.and_then(|g| g.position_of(oid)).or_else(|| self.tip_ids.get(oid).copied())
+    }
+
+    /// Node id of commit `oid`, first loading it and its uncovered ancestors, parents before
+    /// children so each gets generation `1 + max(parents)`.
+    fn node_id(&mut self, oid: &Oid20) -> Option<u32> {
+        if let Some(id) = self.known_id(oid) {
+            return Some(id);
+        }
+        let odb = self.odb;
+        let load = |oid: Oid20| {
+            let (kind, buf) = odb.read_object(&oid)?;
+            let (parents, ts) = (kind == ObjKind::Commit).then(|| parse_commit_links(&buf))??;
+            Some((oid, parents, ts, 0usize))
+        };
+        let mut stack = vec![load(*oid)?];
+        while let Some((_, parents, _, next)) = stack.last_mut() {
+            if let Some(&parent) = parents.get(*next) {
+                *next += 1;
+                if self.known_id(&parent).is_none() {
+                    if self.tips.len() + stack.len() >= MAX_TIP_COMMITS {
+                        return None;
+                    }
+                    stack.push(load(parent)?);
+                }
+                continue;
+            }
+            let (oid, parents, commit_ts, _) = stack.pop()?;
+            let ids = parents.iter().map(|p| self.known_id(p)).collect::<Option<Vec<u32>>>()?;
+            let mut generation = 1u32;
+            for &id in &ids {
+                generation = generation.max(self.row(id)?.generation + 1);
+            }
+            let parents = match *ids.as_slice() {
+                [] => SmallParents::Inline([0; 2], 0),
+                [p] => SmallParents::Inline([p, 0], 1),
+                [p, q] => SmallParents::Inline([p, q], 2),
+                _ => SmallParents::Octopus(ids),
+            };
+            self.tip_ids.insert(oid, u32::try_from(self.num_nodes()).ok()?);
+            self.tips.push(TipCommit { oid, row: GraphRow { parents, generation, commit_ts } });
+        }
+        self.known_id(oid)
+    }
+}
+
+impl GitOdb {
+    /// Peels tags to a commit that is present in the object store, not merely listed in the graph.
+    pub fn peel_to_commit_oid(&self, oid: &Oid20) -> Option<Oid20> {
+        self.peel_any_tag(oid)
+            .filter(|c| matches!(self.read_object_header_info(c), Some((ObjKind::Commit, _))))
+    }
+}
+
 impl MultiPackIdx {
     pub(super) fn open(
         pack_dir: &Path,
@@ -858,4 +1419,118 @@ fn sha1_compress_armv8(h: &mut [u32; 5], blocks: &[[u8; 64]]) {
     // SAFETY: as above.
     unsafe { vst1q_u32(h.as_mut_ptr(), abcd) };
     h[4] = e;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn sparse_node_flags_match_dense_across_growth() {
+        let (mut sparse, mut dense) = (NodeFlags::new(1 << 16), vec![0u8; 1 << 16]);
+        assert!(matches!(sparse, NodeFlags::Sparse { .. }));
+        let mut id = 1u32;
+        for i in 0..40_000u32 {
+            // Clustered and scattered ids, many revisited with other bits.
+            id = if i % 3 == 0 { (id * 75 + 74) % 65_537 } else { id + 64 } % (1 << 16);
+            let bits = 1 << (i % 3);
+            assert_eq!(sparse.insert_or(id, bits), dense[id as usize]);
+            dense[id as usize] |= bits;
+        }
+        assert!((0..1 << 16).all(|id| sparse.get(id) == dense[id as usize]));
+        assert!(matches!(sparse, NodeFlags::Dense(_)));
+    }
+
+    /// Compares every painter query with brute-force ancestor bitmasks on random DAGs (linear,
+    /// criss-cross, octopus, multi-root), with ordered and with skewed clocks.
+    #[test]
+    fn painter_matches_brute_force_on_random_dags() {
+        const N: usize = 40;
+        let odb = GitOdb {
+            odb_id: 0,
+            object_dirs: Vec::new(),
+            packs: Vec::new(),
+            midxes: Vec::new(),
+            fallback_packs: Vec::new(),
+            commit_graphs: Vec::new(),
+            shallow_oids: Vec::new(),
+            cached_fp: None,
+            loose_buckets: OnceLock::new(),
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let oid = |i: usize| -> Oid20 { [i as u8; 20] };
+        for round in 0..60 {
+            let skew = round % 2 == 1;
+            let mut p = CommitGraphPainter {
+                odb: &odb,
+                graph: None,
+                base: 0,
+                tips: Vec::new(),
+                tip_ids: HashMap::new(),
+                budget: Cell::new(usize::MAX),
+            };
+            let (mut all, mut first) = (Vec::<u64>::new(), Vec::<u64>::new());
+            for i in 0..N {
+                let mut ps: Vec<u32> = Vec::new();
+                for _ in 0..[1, 1, 1, 2, 2, 3, 0][rand(7)] {
+                    let c = (i.saturating_sub(1 + rand(6))) as u32;
+                    if i > 0 && !ps.contains(&c) {
+                        ps.push(c);
+                    }
+                }
+                let reach = |m: &[u64], ids: &[u32]| {
+                    ids.iter().fold(1u64 << i, |acc, &c| acc | m[c as usize])
+                };
+                all.push(reach(&all, &ps));
+                first.push(reach(&first, &ps[..ps.len().min(1)]));
+                let parent_gen = ps.iter().map(|&c| p.tips[c as usize].row.generation).max();
+                let row = GraphRow {
+                    generation: parent_gen.unwrap_or(0) + 1,
+                    commit_ts: (if skew { rand(1000) * N } else { 0 } + i) as u64,
+                    parents: SmallParents::Octopus(ps),
+                };
+                p.tip_ids.insert(oid(i), i as u32);
+                p.tips.push(TipCommit { oid: oid(i), row });
+            }
+            for a in 0..N {
+                let whole = u64::from(all[a].count_ones());
+                assert_eq!(p.count_range(&oid(a), None, false, false), Some((0, whole)));
+                let chain = u64::from(first[a].count_ones());
+                assert_eq!(p.count_range(&oid(a), None, false, true), Some((0, chain)));
+                for b in 0..N {
+                    let is_anc = (all[b] >> a) & 1 == 1;
+                    assert_eq!(p.is_ancestor(&oid(a), &oid(b)), Some(is_anc));
+
+                    let common = all[a] & all[b];
+                    let mut best: Vec<usize> = (0..N)
+                        .filter(|&c| (common >> c) & 1 == 1)
+                        .filter(|&c| {
+                            !(0..N)
+                                .any(|d| d != c && (common >> d) & 1 == 1 && (all[d] >> c) & 1 == 1)
+                        })
+                        .collect();
+                    best.sort_by_key(|&c| Reverse(p.tips[c].row.commit_ts));
+                    let expect: Vec<Oid20> = best.into_iter().map(oid).collect();
+                    assert_eq!(p.merge_bases(&oid(a), &oid(b)), Some(expect));
+
+                    for (fp, tips) in [(false, &all), (true, &first)] {
+                        let left = u64::from((tips[a] & !all[b]).count_ones());
+                        let right = u64::from((tips[b] & !all[a]).count_ones());
+                        let sym = p.count_range(&oid(b), Some(&oid(a)), true, fp);
+                        let one = p.count_range(&oid(b), Some(&oid(a)), false, fp);
+                        assert!(skew || (sym.is_some() && one.is_some()));
+                        assert!(sym.is_none_or(|got| got == (left, right)));
+                        assert!(one.is_none_or(|got| got == (0, right)));
+                    }
+                }
+            }
+        }
+    }
 }

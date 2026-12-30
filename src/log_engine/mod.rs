@@ -29,6 +29,7 @@ use crate::{
         parallel_render_separator, parallel_verify_candidates, run_stage1_walk, stdout_is_fifo,
         stream_render, verify_chunk_with_git,
     },
+    sys::cached_parallelism,
     tools::report_executed_route,
 };
 
@@ -151,16 +152,16 @@ fn try_par_unindexed(
     [m_ic, inc_m, ic_re]: [bool; 3],
 ) -> Option<i32> {
     let (p, repo) = (e.plan, e.repo);
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let plain = p.is_log() && p.has_pickaxe && p.is_plain_head_walk && !p.reverse && !p.follow;
     let unlim = p.pathspecs.is_empty() && p.max_count.is_none() && p.skip_count.is_none();
-    let clean = p.in_memory_skip() == 0 && !p.has_active_diff_filter() && cpus >= 2;
+    let clean = p.in_memory_skip() == 0 && !p.has_active_diff_filter();
     let rl_ok =
         matches!(p.cli_rename_limit.or(repo.cfg.rename_limit), None | Some(Ok(..=0 | 400..)));
     let env_ok = !repo.has_ambiguous_head_ref() && !any_git_trace_enabled();
     if !plain || !unlim || !clean || !rl_ok || !env_ok || std::io::stdout().is_terminal() {
         return None;
     }
+    let cpus = cached_parallelism().filter(|&n| n >= 2)?;
     let m = repo.open_warm_index().filter(|m| m.num_commits() >= 1_500)?;
     let rf = m.repo_flags;
     let tc_need = repo.cfg.has_astextplain_textconv && !p.explicit_no_textconv;
@@ -808,8 +809,11 @@ pub(crate) fn execute_accelerated_log(git_bin: &Path, raw: &[OsString], mut plan
     }
 
     let heavy = plan.has_pickaxe || has_diff_render;
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let w = if heavy { choose_workers(&wo, !plan.pathspecs.is_empty(), cpus) } else { 1 };
+    let w = if heavy {
+        choose_workers(&wo, !plan.pathspecs.is_empty(), cached_parallelism().unwrap_or(1))
+    } else {
+        1
+    };
 
     let mut rskip = if wo.stage1_walk_ran { 0 } else { in_mem_skip };
     let is_fifo = stdout_is_fifo();

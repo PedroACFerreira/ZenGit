@@ -599,6 +599,12 @@ pub(crate) fn try_lock_bounded(file: &File, timeout: Duration) -> bool {
     }
 }
 
+/// `available_parallelism`, asked once per process: each query re-reads affinity and cgroup quotas.
+pub(crate) fn cached_parallelism() -> Option<usize> {
+    static CPUS: OnceLock<Option<usize>> = OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+}
+
 /// Self-regulating cross-process worker budget for massive agent swarms.
 /// Always grants `1` non-blocking baseline worker; extra workers `2..=desired_max` lease kernel
 /// `flock`/`LockFileEx` tokens from `singleflight/wtoken_<NN>.lock` (auto-freed by OS on exit).
@@ -610,7 +616,7 @@ pub(crate) fn acquire_swarm_worker_budget(desired_max: usize) -> (usize, Vec<Fil
     let Some(dir) = cache_root_dir().map(|d| d.join("singleflight")) else {
         return (desired_max.min(2), Vec::new());
     };
-    let pool_n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 32);
+    let pool_n = cached_parallelism().unwrap_or(4).clamp(4, 32);
     let want_extra = (desired_max - 1).min(pool_n.saturating_sub(1).max(1));
     let max_probes = pool_n.min(want_extra.saturating_mul(3).max(4));
     let seed = (std::process::id()
