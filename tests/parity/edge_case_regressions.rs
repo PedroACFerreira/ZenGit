@@ -2385,6 +2385,32 @@ fn round3_whole_repo_audit_regressions() {
                 &[],
             );
 
+            // Round 19: `git diff --pathspec-from-file=-` with piped stdin must preserve piped
+            // pathspecs instead of entering stdin-nulling singleflight.
+            {
+                use std::io::Write as _;
+                let run_with_stdin = |bin: std::path::PathBuf| {
+                    let mut child = Command::new(bin)
+                        .current_dir(&r.root)
+                        .env("ZGIT_CACHE_DIR", &r.cache)
+                        .env("ZGIT_NO_STATS", "1")
+                        .env("ZGIT_NO_UPDATE_CHECK", "1")
+                        .args(["diff", "--name-only", "--pathspec-from-file=-", "HEAD~3", "HEAD"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    child.stdin.take().unwrap().write_all(b"src/sub/lib.rs\n").unwrap();
+                    child.wait_with_output().unwrap()
+                };
+                let g_out = run_with_stdin(stock_git());
+                let z_out = run_with_stdin(zgit_bin());
+                assert_eq!(g_out.status.code(), z_out.status.code());
+                assert_eq!(g_out.stdout, z_out.stdout);
+                assert_eq!(g_out.stderr, z_out.stderr);
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

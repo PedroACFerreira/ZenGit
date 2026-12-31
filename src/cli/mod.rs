@@ -275,7 +275,15 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
 
 #[inline]
 pub(crate) fn has_unshareable_special_arg(args: &[OsString]) -> bool {
-    args.iter().any(|a| {
+    pre_dashdash(args).iter().any(|a| {
+        let b = a.as_encoded_bytes();
+        b == b"--stdin"
+            || b.starts_with(b"--pathspec-from-file")
+            || (b.starts_with(b"-")
+                && b.ends_with(b"=-")
+                && !b.starts_with(b"-S")
+                && !b.starts_with(b"-G"))
+    }) || args.iter().any(|a| {
         let b = a.as_encoded_bytes();
         let unix_dev = b == b"-"
             || b.windows(5).any(|w| w == b"/dev/")
@@ -572,6 +580,7 @@ fn detect_bounded_ls_files(args: &[OsString]) -> bool {
         && !pre_dashdash(args).iter().any(|a| {
             let b = a.as_encoded_bytes();
             matches!(b, b"--stdin" | b"--help" | b"-h")
+                || (b.starts_with(b"-") && !b.starts_with(b"--") && b[1..].contains(&b'X'))
                 || has_word_prefix(
                     b,
                     "--pathspec-from-file -X --exclude-from --exclude-per-directory",
