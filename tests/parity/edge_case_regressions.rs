@@ -2425,6 +2425,87 @@ fn round3_whole_repo_audit_regressions() {
                 }
             }
 
+            // Round 22: nested `refs/...` ambiguity warnings (`refs/heads/x` +
+            // `refs/heads/refs/heads/x`), `~/C:...` tilde paths, and deep (`>= 248`-char)
+            // ceiling / `--is-inside-git-dir` parity.
+            git_in_ok(&r.root, &["update-ref", "refs/heads/ambig_probe", "HEAD"]);
+            git_in_ok(&r.root, &["update-ref", "refs/heads/refs/heads/ambig_probe", "HEAD~1"]);
+            for args in [
+                &["rev-parse", "refs/heads/ambig_probe"][..],
+                &["show", "--no-patch", "--oneline", "refs/heads/ambig_probe"][..],
+                &["log", "-n", "1", "--oneline", "refs/heads/ambig_probe"][..],
+                &["cat-file", "-t", "refs/heads/ambig_probe"][..],
+                &["rev-list", "--count", "refs/heads/ambig_probe"][..],
+            ] {
+                assert_dir_parity(&r.root, &r.cache, args, &[]);
+            }
+            git_in_ok(&r.root, &["update-ref", "-d", "refs/heads/refs/heads/ambig_probe"]);
+            git_in_ok(&r.root, &["update-ref", "-d", "refs/heads/ambig_probe"]);
+
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &["-c", "include.path=~/C:zgit_nonexistent_cfg", "rev-parse", "HEAD"],
+                &[],
+            );
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &[
+                    "-c",
+                    "core.attributesfile=~/C:zgit_nonexistent_attr",
+                    "log",
+                    "-n",
+                    "1",
+                    "-S",
+                    "fn",
+                ],
+                &[],
+            );
+            {
+                let seg = "d".repeat(56);
+                let ceil_sub = r.root.join("ceil_sub");
+                let deep_wt = ceil_sub.join(&seg).join(&seg).join(&seg).join(&seg).join(&seg);
+                if fs::create_dir_all(&deep_wt).is_ok()
+                    && let (Some(ceil_str), Some(deep_wt_str)) =
+                        (ceil_sub.to_str(), deep_wt.to_str())
+                {
+                    assert_dir_parity(
+                        &r.root,
+                        &r.cache,
+                        &["-C", deep_wt_str, "rev-parse", "HEAD"],
+                        &[("GIT_CEILING_DIRECTORIES", ceil_str)],
+                    );
+                    assert_dir_parity(
+                        &r.root,
+                        &r.cache,
+                        &["-C", deep_wt_str, "rev-parse", "--is-inside-work-tree"],
+                        &[("GIT_CEILING_DIRECTORIES", ceil_str)],
+                    );
+                }
+                let _ = fs::remove_dir_all(&ceil_sub);
+
+                let git_sub = r.root.join(".git").join("zgit_deep_probe");
+                let deep_gd = git_sub.join(&seg).join(&seg).join(&seg).join(&seg).join(&seg);
+                if fs::create_dir_all(&deep_gd).is_ok()
+                    && let Some(deep_gd_str) = deep_gd.to_str()
+                {
+                    assert_dir_parity(
+                        &r.root,
+                        &r.cache,
+                        &[
+                            "-C",
+                            deep_gd_str,
+                            "rev-parse",
+                            "--is-inside-git-dir",
+                            "--is-inside-work-tree",
+                        ],
+                        &[],
+                    );
+                }
+                let _ = fs::remove_dir_all(&git_sub);
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

@@ -316,7 +316,7 @@ pub fn is_skipped_discovery_dir_name(nb: &[u8]) -> bool {
 }
 
 fn is_valid_zenfind_repo(canon_base: &Path, repo_dir: &Path) -> bool {
-    let Ok(rel) = repo_dir.strip_prefix(canon_base) else { return false };
+    let Some(rel) = crate::sys::path_strip_prefix(repo_dir, canon_base) else { return false };
     let mut cur = canon_base.to_path_buf();
     for comp in rel.components() {
         let Component::Normal(c) = comp else { return false };

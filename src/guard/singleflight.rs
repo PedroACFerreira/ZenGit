@@ -590,7 +590,7 @@ fn resolve_scoped_diff_paths(post_dd: &[&[u8]], wt: &Path, start_dir: &Path) -> 
     {
         return Vec::new();
     }
-    let Ok(prefix) = start_dir.strip_prefix(wt) else {
+    let Some(prefix) = crate::sys::path_strip_prefix(start_dir, wt) else {
         return Vec::new();
     };
     if !prefix.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
@@ -963,7 +963,7 @@ fn resolve_config_path(base: &Path, home: &Path, val: &[u8]) -> Option<PathBuf> 
         }
         (!rest.is_empty() && !has_any_prefix(rest, "~ %( :(")).then_some(())?;
         let rel = crate::sys::path_from_os_bytes(rest)?;
-        if rel.is_absolute() || rel.has_root() {
+        if !crate::sys::is_clean_tilde_rel_path(&rel) {
             return None;
         }
         return Some(home.join(rel));
@@ -1260,7 +1260,7 @@ fn index_matches_head_tree(inp: &RepoStampInputs, idx_bytes: &[u8], deadline: In
 }
 
 fn dir_already_stamped_attrs(dir: &Path, wt_root: &Path, seen_dirs: &HashSet<Vec<u8>>) -> bool {
-    let Ok(rel) = dir.strip_prefix(wt_root) else { return false };
+    let Some(rel) = crate::sys::path_strip_prefix(dir, wt_root) else { return false };
     let rel_b = rel.as_os_str().as_encoded_bytes();
     if rel_b.is_empty() {
         return true;

@@ -256,7 +256,7 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
         return None;
     }
     let (in_git, precomp) = (
-        repo.work_base == repo.git_dir || repo.work_base.starts_with(&repo.git_dir),
+        crate::sys::path_starts_with(&repo.work_base, &repo.git_dir),
         repo.cfg.effective_precompose_unicode(),
     );
     let canon_clean_cwd = || {

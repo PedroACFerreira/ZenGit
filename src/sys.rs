@@ -104,48 +104,109 @@ pub(crate) fn path_from_os_bytes(raw: &[u8]) -> Option<PathBuf> {
     std::str::from_utf8(raw).ok().map(PathBuf::from)
 }
 
-/// Strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes returned by `fs::canonicalize` whenever
-/// the resulting UTF-16 path fits under `MAX_PATH - 12` (`248` code units).
+/// Strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes up to `max_units` UTF-16 code units.
 #[cfg(windows)]
-pub(crate) fn strip_win_verbatim(p: PathBuf) -> PathBuf {
+fn strip_win_verbatim_limit(p: &Path, max_units: usize) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
     const UNC_LO: [u16; 4] = [b'u' as u16, b'n' as u16, b'c' as u16, b'\\' as u16];
     const UNC_HI: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
     let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
     if !wide.starts_with(&VERBATIM) {
-        return p;
+        return None;
     }
     let rest = &wide[4..];
     if rest.len() >= 4
         && rest[..4].iter().zip(&UNC_LO).zip(&UNC_HI).all(|((&w, &lo), &hi)| w == lo || w == hi)
     {
         let tail = &rest[4..];
-        if 2 + tail.len() < 248 {
+        if 2 + tail.len() < max_units {
             let mut out = Vec::with_capacity(2 + tail.len());
             out.push(b'\\' as u16);
             out.push(b'\\' as u16);
             out.extend_from_slice(tail);
-            return PathBuf::from(std::ffi::OsString::from_wide(&out));
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&out)));
         }
-        return p;
+        return None;
     }
     if rest.len() >= 3
         && ((rest[0] >= b'A' as u16 && rest[0] <= b'Z' as u16)
             || (rest[0] >= b'a' as u16 && rest[0] <= b'z' as u16))
         && rest[1] == b':' as u16
         && rest[2] == b'\\' as u16
-        && rest.len() < 248
+        && rest.len() < max_units
     {
-        return PathBuf::from(std::ffi::OsString::from_wide(rest));
+        return Some(PathBuf::from(std::ffi::OsString::from_wide(rest)));
     }
-    p
+    None
+}
+
+/// Strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes returned by `fs::canonicalize` whenever
+/// the resulting UTF-16 path fits under `MAX_PATH - 12` (`248` code units).
+#[cfg(windows)]
+pub(crate) fn strip_win_verbatim(p: PathBuf) -> PathBuf {
+    strip_win_verbatim_limit(&p, 248).unwrap_or(p)
 }
 
 #[cfg(not(windows))]
 #[inline]
 pub(crate) fn strip_win_verbatim(p: PathBuf) -> PathBuf {
     p
+}
+
+#[cfg(windows)]
+#[inline]
+fn win_norm_cmp_path(p: &Path) -> std::borrow::Cow<'_, Path> {
+    match strip_win_verbatim_limit(p, usize::MAX) {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(p),
+    }
+}
+
+#[inline]
+pub(crate) fn path_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (aa, ba) = (win_norm_cmp_path(a), win_norm_cmp_path(b));
+        aa.as_ref() == ba.as_ref()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[inline]
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (pa, ba) = (win_norm_cmp_path(path), win_norm_cmp_path(base));
+        pa.as_ref().starts_with(ba.as_ref())
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+#[inline]
+pub(crate) fn path_strip_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let (pa, ba) = (win_norm_cmp_path(path), win_norm_cmp_path(base));
+        pa.as_ref().strip_prefix(ba.as_ref()).ok().map(Path::to_path_buf)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+}
+
+#[inline]
+pub(crate) fn is_clean_tilde_rel_path(rel: &Path) -> bool {
+    !rel.is_absolute()
+        && !rel.has_root()
+        && !matches!(rel.components().next(), Some(std::path::Component::Prefix(_)))
 }
 
 pub(crate) fn is_executable_file(p: &Path) -> bool {
@@ -851,4 +912,30 @@ pub(crate) fn sha256_hex(mut src: impl Read) -> io::Result<String> {
 
 pub(crate) fn sha256_file_hex(path: &Path) -> io::Result<String> {
     sha256_hex(File::open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilde_rel_path_guard_rejects_roots_and_win_prefixes() {
+        assert!(is_clean_tilde_rel_path(Path::new("sub/gitconfig")));
+        assert!(!is_clean_tilde_rel_path(Path::new("/etc/gitconfig")));
+        #[cfg(windows)]
+        {
+            assert!(!is_clean_tilde_rel_path(Path::new("C:foo")));
+            assert!(!is_clean_tilde_rel_path(Path::new(r"C:\foo")));
+            assert!(!is_clean_tilde_rel_path(Path::new(r"\foo")));
+            let short = Path::new(r"C:\root\repo\sub");
+            let long_seg = "a".repeat(250);
+            let deep = PathBuf::from(format!(r"\\?\C:\root\repo\sub\{long_seg}"));
+            assert!(path_starts_with(&deep, short));
+            assert!(!path_eq(&deep, short));
+            assert_eq!(path_strip_prefix(&deep, short), Some(PathBuf::from(&long_seg)));
+            let unc_short = Path::new(r"\\server\share\repo");
+            let unc_deep = PathBuf::from(format!(r"\\?\UNC\server\share\repo\{long_seg}"));
+            assert!(path_starts_with(&unc_deep, unc_short));
+        }
+    }
 }

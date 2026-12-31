@@ -193,18 +193,21 @@ impl PathSet {
         pathspecs: &[OsString],
         repo: &RepoContext,
     ) -> Option<Self> {
-        let valid_git_layout = if repo.git_dir == repo.common_git_dir {
+        let valid_git_layout = if crate::sys::path_eq(&repo.git_dir, &repo.common_git_dir) {
             repo.git_dir.file_name().is_some_and(|n| n == ".git")
         } else {
             repo.common_git_dir.file_name().is_some_and(|n| n == ".git")
-                && repo.git_dir.parent().is_some_and(|p| p == repo.common_git_dir.join("worktrees"))
+                && repo
+                    .git_dir
+                    .parent()
+                    .is_some_and(|p| crate::sys::path_eq(p, &repo.common_git_dir.join("worktrees")))
         };
         if pathspecs.is_empty()
             || repo.cfg.is_bare
             || repo.cfg.has_custom_worktree
             || !valid_git_layout
-            || repo.work_base.starts_with(&repo.git_dir)
-            || repo.work_base.starts_with(&repo.common_git_dir)
+            || crate::sys::path_starts_with(&repo.work_base, &repo.git_dir)
+            || crate::sys::path_starts_with(&repo.work_base, &repo.common_git_dir)
             || global_args.iter().any(|a| {
                 let b = a.as_encoded_bytes();
                 b.ends_with(b"-pathspecs")
@@ -227,7 +230,7 @@ impl PathSet {
             return None;
         }
         let wt_root = repo.worktree_root.as_deref()?;
-        let prefix = repo.work_base.strip_prefix(wt_root).ok()?;
+        let prefix = crate::sys::path_strip_prefix(&repo.work_base, wt_root)?;
         if repo.cfg.effective_precompose_unicode()
             && (!prefix.as_os_str().as_encoded_bytes().is_ascii()
                 || pathspecs.iter().any(|p| !p.as_encoded_bytes().is_ascii()))

@@ -140,7 +140,7 @@ fn expand_tilde_utf8(val_raw: &[u8], allow_bare_tilde: bool) -> Option<PathBuf> 
         let home = crate::sys::user_home_dir()?;
         let rest = s[2..].trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
         let rel = std::path::Path::new(rest);
-        if rel.is_absolute() || rel.has_root() {
+        if !crate::sys::is_clean_tilde_rel_path(rel) {
             return None;
         }
         return Some(if rest.is_empty() { home } else { home.join(rel) });

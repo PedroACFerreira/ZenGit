@@ -788,7 +788,9 @@ impl GitOdb {
                     return Err(true);
                 }
                 let delta_buf = inflate_exact(self.odb_id, &pack[z_pos..], size).ok_or(false)?;
-                if peek_delta_dst_size(&delta_buf).is_some_and(|sz| sz > MAX_OBJECT_BYTES) {
+                if peek_delta_dst_size_u64(&delta_buf)
+                    .is_some_and(|sz| sz > MAX_OBJECT_BYTES as u64)
+                {
                     return Err(true);
                 }
                 frames.push((pack_id, offset, delta_buf));
@@ -808,8 +810,8 @@ impl GitOdb {
             if base_kind == ObjKind::Blob
                 && frames
                     .first()
-                    .and_then(|(_, _, d)| peek_delta_dst_size(d))
-                    .is_some_and(|sz| sz > blob_cap)
+                    .and_then(|(_, _, d)| peek_delta_dst_size_u64(d))
+                    .is_some_and(|sz| sz > blob_cap as u64)
             {
                 return Err(true);
             }
@@ -819,7 +821,7 @@ impl GitOdb {
                 } else {
                     MAX_OBJECT_BYTES
                 };
-                if peek_delta_dst_size(&delta).is_some_and(|sz| sz > lim) {
+                if peek_delta_dst_size_u64(&delta).is_some_and(|sz| sz > lim as u64) {
                     return Err(true);
                 }
                 let applied = apply_git_delta(&cur_buf, &delta).ok_or(false)?;
@@ -1103,10 +1105,6 @@ fn peek_delta_dst_size_u64(delta: &[u8]) -> Option<u64> {
     let (_, p1) = read_delta_varint_u64(delta, 0)?;
     Some(read_delta_varint_u64(delta, p1)?.0)
 }
-#[inline]
-fn peek_delta_dst_size(delta: &[u8]) -> Option<usize> {
-    usize::try_from(peek_delta_dst_size_u64(delta)?).ok()
-}
 
 fn apply_git_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     let (src_size, p1) = read_delta_varint(delta, 0)?;
@@ -1253,5 +1251,26 @@ mod tests {
         ] {
             assert_eq!(Some(sha1_digest(data)), parse_hex_oid(hex));
         }
+    }
+
+    #[test]
+    fn peek_delta_dst_size_u64_preserves_multi_gib() {
+        fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        let mut hdr = Vec::new();
+        push_varint(&mut hdr, 16);
+        push_varint(&mut hdr, 5_000_000_000u64);
+        assert_eq!(peek_delta_dst_size_u64(&hdr), Some(5_000_000_000u64));
     }
 }

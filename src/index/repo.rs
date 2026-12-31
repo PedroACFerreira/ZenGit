@@ -328,8 +328,8 @@ impl RepoContext {
             || worktree_root.as_deref().is_some_and(pwd_is_symlink_alias);
         let git_canon =
             strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone()));
-        let has_symlink_gitdir = has_symlink_pwd || git_dir != git_canon;
-        let common_canon = if same_common || common_raw == git_canon {
+        let has_symlink_gitdir = has_symlink_pwd || !crate::sys::path_eq(&git_dir, &git_canon);
+        let common_canon = if same_common || crate::sys::path_eq(&common_raw, &git_canon) {
             git_canon.clone()
         } else {
             strip_win_verbatim(fs::canonicalize(&common_raw).unwrap_or(common_raw))
@@ -1711,7 +1711,7 @@ fn ceilings_allow_discovery(cwd: &Path, found: &Path) -> bool {
     let Some(raw) = env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty()) else {
         return true;
     };
-    cwd == found
+    crate::sys::path_eq(cwd, found)
         || env::split_paths(&raw).all(|entry| {
             if entry.as_os_str().is_empty() {
                 return false;
@@ -1721,9 +1721,10 @@ fn ceilings_allow_discovery(cwd: &Path, found: &Path) -> bool {
             }
             match fs::canonicalize(&entry).map(strip_win_verbatim) {
                 Ok(ceil) => {
-                    ceil == cwd
-                        || !cwd.starts_with(&ceil)
-                        || (found.starts_with(&ceil) && found != ceil)
+                    crate::sys::path_eq(&ceil, cwd)
+                        || !crate::sys::path_starts_with(cwd, &ceil)
+                        || (crate::sys::path_starts_with(found, &ceil)
+                            && !crate::sys::path_eq(found, &ceil))
                 }
                 Err(e) => {
                     !entry.components().any(|c| c == std::path::Component::ParentDir)
@@ -1905,7 +1906,7 @@ fn resolve_included_config_path(base_file: &Path, val_clean: &[u8]) -> Option<Pa
             return Some(home);
         }
         let rel = path_from_os_bytes(rest)?;
-        if rel.is_absolute() || rel.has_root() {
+        if !crate::sys::is_clean_tilde_rel_path(&rel) {
             return None;
         }
         return Some(home.join(rel));

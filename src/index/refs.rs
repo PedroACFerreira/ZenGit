@@ -676,8 +676,7 @@ fn for_each_dwim_candidate(base: &str, mut f: impl FnMut(&str, bool) -> bool) {
         (b"refs/remotes/", b""),
         (b"refs/remotes/", b"/HEAD"),
     ];
-    let is_r0 = !base.starts_with("refs/");
-    if !f(base, is_r0) || !is_r0 {
+    if !f(base, !base.starts_with("refs/")) {
         return;
     }
     let (bb, mut stack) = (base.as_bytes(), [0u8; 256]);
