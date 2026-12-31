@@ -874,6 +874,10 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
     let (mut add_keys, mut del_keys) = (Vec::new(), Vec::new());
     let inspect_gitattr = |mode: u32, blob_oid: &Oid20, path: &[u8], rbits: &mut u32| {
         if is_gitattributes_path(path) {
+            if (mode & 0o170000) == 0o120000 {
+                *rbits |= REPO_FLAG_WARN_GITATTR | REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
+                return;
+            }
             *rbits |= match read_change_bytes(odb, mode, blob_oid) {
                 ChangeBytes::Bytes(b) => {
                     let w = gitattributes_has_warn_syntax(
@@ -884,7 +888,9 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
                     (if w { REPO_FLAG_WARN_GITATTR } else { 0 })
                         | (if a { REPO_FLAG_MAY_NEED_ASTEXTPLAIN } else { 0 })
                 }
-                ChangeBytes::Oversize | ChangeBytes::Missing => REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
+                ChangeBytes::Oversize | ChangeBytes::Missing => {
+                    REPO_FLAG_WARN_GITATTR | REPO_FLAG_MAY_NEED_ASTEXTPLAIN
+                }
             };
         }
     };

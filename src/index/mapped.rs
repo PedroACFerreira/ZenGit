@@ -859,6 +859,42 @@ impl MappedIndex {
             .any(|s| has_all4(&s.dir_grams) || s.file_grams.as_ref().is_some_and(has_all4))
     }
 
+    pub(super) fn any_commit_touches_dir_prefix(&self, dir_rel: &[u8]) -> bool {
+        if self.has_corrupt_block() || !self.ensure_core_verified() {
+            return true;
+        }
+        let qgs = super::probe::compile_path_grams4(
+            crate::needle::DOM_PATH_DIR,
+            super::probe::path_payloads4(dir_rel),
+        );
+        let arena = self.words_slice();
+        (0..self.num_commits).any(|cid| {
+            let (w_off, n_words, flags) = self.meta_at(cid);
+            if (flags & COMMIT_FLAG_SATURATED) != 0 {
+                return true;
+            }
+            let (slice, single_blk) = match self.checked_commit_slice(w_off, n_words, arena) {
+                Ok(pair) => pair,
+                Err(res) => return res,
+            };
+            let nw = n_words as u64;
+            let last_blk =
+                Cell::new(if single_blk { w_off >> WORDS_BLOCK_SHIFT } else { usize::MAX });
+            qgs.iter().all(|qg| {
+                let idx = ((qg.h32 * nw) >> 32) as usize;
+                let w_abs = w_off + idx;
+                let blk = w_abs >> WORDS_BLOCK_SHIFT;
+                if blk != last_blk.get() {
+                    if !self.ensure_word_verified(w_abs) {
+                        return true;
+                    }
+                    last_blk.set(blk);
+                }
+                (u64::from_le(slice[idx]) & qg.mask) == qg.mask
+            })
+        })
+    }
+
     #[inline]
     pub(super) fn slice_matches_branches(
         &self,

@@ -175,6 +175,7 @@ pub struct RepoContext {
     ambiguous_head_loose: bool,
     fp_cache: OnceLock<Option<(u32, u32)>>,
     warn_wt_gitattr_cache: OnceLock<bool>,
+    live_astextplain_cache: OnceLock<bool>,
 }
 
 impl RepoContext {
@@ -455,6 +456,7 @@ impl RepoContext {
             ambiguous_head_loose,
             fp_cache: OnceLock::new(),
             warn_wt_gitattr_cache: OnceLock::new(),
+            live_astextplain_cache: OnceLock::new(),
         })
     }
 
@@ -640,44 +642,17 @@ impl RepoContext {
     }
 
     pub fn for_each_nested_gitattributes_bounded(&self, mut visit: impl FnMut(&Path)) {
-        const SKIP_DESCEND: [&[u8]; 4] = [b".git", b"node_modules", b"target", b".venv"];
         let Some(wt_root) = self.effective_worktree_dir() else { return };
-        let mut q: VecDeque<(PathBuf, u8)> = VecDeque::from([(wt_root.to_path_buf(), 0)]);
-        let (mut dirs_scanned, mut entries_scanned) = (0usize, 0usize);
-        while let Some((dir, depth)) = q.pop_front() {
-            if dirs_scanned >= 256 {
-                break;
-            }
-            if depth > 0 {
-                let cand = dir.join(".gitattributes");
-                if cand.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    visit(&cand);
-                }
-            }
-            if depth >= 16 || entries_scanned >= 2048 {
-                continue;
-            }
-            dirs_scanned += 1;
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            for ent in rd.flatten() {
-                entries_scanned += 1;
-                if entries_scanned > 2048 {
-                    break;
-                }
-                let fname = ent.file_name();
-                let fb = fname.as_encoded_bytes();
-                if fb == b".git" || !ent.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    continue;
-                }
-                let child = ent.path();
-                if SKIP_DESCEND.contains(&fb) {
-                    let cand = child.join(".gitattributes");
-                    if cand.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        visit(&cand);
-                    }
-                } else if q.len() < 256 {
-                    q.push_back((child, depth + 1));
-                }
+        let (_, _, skipped_heavy) = scan_nested_gitattributes_root(wt_root, true, &mut |cand| {
+            visit(cand);
+            false
+        });
+        for (heavy_dir, rel_bytes) in skipped_heavy {
+            if self.history_may_touch_dir(&rel_bytes) {
+                let _ = scan_nested_gitattributes_root(&heavy_dir, false, &mut |cand| {
+                    visit(cand);
+                    false
+                });
             }
         }
     }
@@ -691,24 +666,106 @@ impl RepoContext {
         }
     }
 
+    fn history_may_touch_dir(&self, dir_rel: &[u8]) -> bool {
+        let Some(cp) = self.cache_path() else { return true };
+        let Some(idx) = MappedIndex::open(&cp) else { return true };
+        let Some(refs) = self.list_refs_under_prefix("refs/").filter(|r| r.len() <= 512) else {
+            return true;
+        };
+        let mut unindexed_tips: Vec<Oid20> = Vec::new();
+        if let Some(h) = self.non_zero_head().filter(|o| idx.lookup_oid(o).is_none()) {
+            unindexed_tips.push(h);
+        }
+        for (name, oid) in refs {
+            if !["refs/bisect/", "refs/rewritten/", "refs/worktree/"]
+                .iter()
+                .any(|p| name.starts_with(p))
+                && oid != ZERO_OID
+                && idx.lookup_oid(&oid).is_none()
+            {
+                unindexed_tips.push(oid);
+            }
+        }
+        if !unindexed_tips.is_empty() {
+            let Some(odb) = GitOdb::open_fast(&self.common_git_dir) else { return true };
+            let comps: Vec<&[u8]> =
+                dir_rel.split(|&b| b == b'/').filter(|s| !s.is_empty()).collect();
+            let mut stack: Vec<Oid20> = Vec::with_capacity(unindexed_tips.len());
+            for tip in unindexed_tips {
+                let Some(peeled) = odb.peel_any_tag(&tip) else { return true };
+                if idx.lookup_oid(&peeled).is_none() && odb.read_commit(&peeled).is_some() {
+                    stack.push(peeled);
+                }
+            }
+            let mut seen: HashSet<Oid20> = HashSet::new();
+            while let Some(c) = stack.pop() {
+                if !seen.insert(c) || idx.lookup_oid(&c).is_some() {
+                    continue;
+                }
+                if seen.len() > 64 {
+                    return true;
+                }
+                let Some((tree_oid, parents)) = odb.read_all_parents_and_tree(&c) else {
+                    return true;
+                };
+                if !matches!(odb.lookup_tree_path_entry(&tree_oid, &comps, false), Some(None)) {
+                    return true;
+                }
+                stack.extend(parents);
+            }
+        }
+        idx.any_commit_touches_dir_prefix(dir_rel)
+    }
+
+    fn any_nested_worktree_gitattributes(&self, mut check: impl FnMut(&Path) -> bool) -> bool {
+        let Some(wt) = self.effective_worktree_dir() else { return false };
+        let mut seen_dirs: HashSet<Vec<u8>> = HashSet::new();
+        let dircache_hit = self.scan_dircache(|p, _, _, _, _| {
+            for (i, &b) in p.iter().enumerate() {
+                if b == b'/'
+                    && seen_dirs.insert(p[..i].to_vec())
+                    && (seen_dirs.len() > 4096
+                        || path_from_os_bytes(&p[..i])
+                            .is_none_or(|rel| check(&wt.join(rel).join(".gitattributes"))))
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if dircache_hit != Some(false) {
+            return true;
+        }
+        let (matched, truncated, skipped_heavy) =
+            scan_nested_gitattributes_root(wt, true, &mut check);
+        if matched || truncated {
+            return true;
+        }
+        for (heavy_dir, rel_bytes) in skipped_heavy {
+            if self.history_may_touch_dir(&rel_bytes) {
+                let (h_match, h_trunc, _) =
+                    scan_nested_gitattributes_root(&heavy_dir, false, &mut check);
+                if h_match || h_trunc {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn has_warn_worktree_gitattributes(&self) -> bool {
         *self.warn_wt_gitattr_cache.get_or_init(|| {
             let check = |p: &Path, nested: bool| {
                 check_attr_path(p, 2 * 1024 * 1024, |b| gitattributes_has_warn_syntax(b, nested))
             };
             let wt_root = self.effective_worktree_dir();
-            if check(&self.common_git_dir.join("info/attributes"), false)
+            check(&self.common_git_dir.join("info/attributes"), false)
                 || check(&self.git_dir.join("info/attributes"), false)
                 || wt_root.is_some_and(|wt| check(&wt.join(".gitattributes"), false))
                 || self.any_dircache_gitattributes(|wt_file| {
                     check(wt_file, wt_root.is_none_or(|r| wt_file.parent() != Some(r)))
                 })
-            {
-                return true;
-            }
-            let mut warn = false;
-            self.for_each_nested_gitattributes_bounded(|c| warn |= !warn && check(c, true));
-            warn
+                || self.any_nested_worktree_gitattributes(|c| check(c, true))
         })
     }
 
@@ -760,46 +817,23 @@ impl RepoContext {
         if !self.cfg.has_astextplain_textconv {
             return false;
         }
-        if self.cfg.has_custom_worktree {
-            return true;
-        }
-        let check = |p: &Path| {
-            check_attr_path(p, 8 * 1024 * 1024, gitattributes_mentions_astextplain_or_macro)
-        };
-        if check(&self.common_git_dir.join("info/attributes"))
-            || self.effective_worktree_dir().is_some_and(|wt| check(&wt.join(".gitattributes")))
-        {
-            return true;
-        }
-        if self.global_attributes_path().is_some_and(|p| check(&p))
-            || self.any_dircache_gitattributes(|wt_file| {
-                read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
-                    .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
-            })
-        {
-            return true;
-        }
-        let mut nested_live = false;
-        if let Some(wt) = self.effective_worktree_dir() {
-            let mut seen_dirs: HashSet<Vec<u8>> = HashSet::new();
-            let dircache_hit = self.scan_dircache(|p, _, _, _, _| {
-                for (i, &b) in p.iter().enumerate() {
-                    if b == b'/'
-                        && seen_dirs.insert(p[..i].to_vec())
-                        && path_from_os_bytes(&p[..i])
-                            .is_some_and(|rel| check(&wt.join(rel).join(".gitattributes")))
-                    {
-                        return true;
-                    }
-                }
-                false
-            });
-            if dircache_hit != Some(false) {
+        *self.live_astextplain_cache.get_or_init(|| {
+            if self.cfg.has_custom_worktree {
                 return true;
             }
-        }
-        self.for_each_nested_gitattributes_bounded(|c| nested_live |= !nested_live && check(c));
-        nested_live
+            let check = |p: &Path| {
+                check_attr_path(p, 8 * 1024 * 1024, gitattributes_mentions_astextplain_or_macro)
+            };
+            check(&self.common_git_dir.join("info/attributes"))
+                || check(&self.git_dir.join("info/attributes"))
+                || self.effective_worktree_dir().is_some_and(|wt| check(&wt.join(".gitattributes")))
+                || self.global_attributes_path().is_some_and(|p| check(&p))
+                || self.any_dircache_gitattributes(|wt_file| {
+                    read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
+                        .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
+                })
+                || self.any_nested_worktree_gitattributes(check)
+        })
     }
 
     fn global_attributes_path(&self) -> Option<PathBuf> {
@@ -1951,6 +1985,86 @@ fn query_git_config_list(
         }
     }
     true
+}
+
+#[inline]
+fn is_file_or_symlink(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+}
+
+fn scan_nested_gitattributes_root(
+    root: &Path,
+    skip_heavy: bool,
+    visit: &mut impl FnMut(&Path) -> bool,
+) -> (bool, bool, Vec<(PathBuf, Vec<u8>)>) {
+    const HEAVY_DIRS: [&[u8]; 3] = [b"node_modules", b"target", b".venv"];
+    let mut q: VecDeque<(PathBuf, Vec<u8>, u8)> =
+        VecDeque::from([(root.to_path_buf(), Vec::new(), 0)]);
+    let (mut dirs_scanned, mut entries_scanned, mut truncated) = (0usize, 0usize, false);
+    let mut skipped_heavy: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    while let Some((dir, rel, depth)) = q.pop_front() {
+        if depth > 0 {
+            let cand = dir.join(".gitattributes");
+            if is_file_or_symlink(&cand) && visit(&cand) {
+                return (true, truncated, skipped_heavy);
+            }
+        }
+        if dirs_scanned >= 1024 || entries_scanned >= 8192 {
+            truncated = true;
+            break;
+        }
+        dirs_scanned += 1;
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                truncated |= e.kind() != std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        for ent_res in rd {
+            let Ok(ent) = ent_res else {
+                truncated = true;
+                continue;
+            };
+            entries_scanned += 1;
+            if entries_scanned > 8192 {
+                truncated = true;
+                break;
+            }
+            let fname = ent.file_name();
+            let fb = fname.as_encoded_bytes();
+            if fb == b".git" {
+                continue;
+            }
+            let Ok(ft) = ent.file_type() else {
+                truncated = true;
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let child = ent.path();
+            let mut child_rel =
+                Vec::with_capacity(rel.len() + usize::from(!rel.is_empty()) + fb.len());
+            if !rel.is_empty() {
+                child_rel.extend_from_slice(&rel);
+                child_rel.push(b'/');
+            }
+            child_rel.extend_from_slice(fb);
+            if skip_heavy && HEAVY_DIRS.contains(&fb) {
+                let cand = child.join(".gitattributes");
+                if is_file_or_symlink(&cand) && visit(&cand) {
+                    return (true, truncated, skipped_heavy);
+                }
+                skipped_heavy.push((child, child_rel));
+            } else if depth >= 32 || q.len() >= 1024 {
+                truncated = true;
+            } else {
+                q.push_back((child, child_rel, depth + 1));
+            }
+        }
+    }
+    (false, truncated, skipped_heavy)
 }
 
 #[cfg(test)]

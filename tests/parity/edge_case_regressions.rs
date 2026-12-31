@@ -2070,6 +2070,50 @@ fn round3_whole_repo_audit_regressions() {
         let _ = fs::remove_file(r.root.join("a/b/c/d/e/.gitattributes"));
         git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
 
+        // 11. Round 11: historically committed then `git rm --cached`d `node_modules/pkg/a.txt`
+        //     with untracked `node_modules/pkg/.gitattributes`, negative-pattern warnings inside
+        //     tracked `node_modules/pkg/`, and symlinked nested `sub/.gitattributes`.
+        r.write_file("node_modules/pkg/a.txt", b"nm_hist_lower_tok\n");
+        r.commit_all("r11_nm_add");
+        git_in_ok(&r.root, &["rm", "-rf", "--cached", "node_modules"]);
+        git_in_ok(&r.root, &["commit", "-m", "r11_nm_rm_cached"]);
+        r.rebuild();
+        git_in_ok(&r.root, &["config", "diff.astextplain.textconv", "tr a-z A-Z <"]);
+        r.write_file("node_modules/pkg/.gitattributes", b"*.txt diff=astextplain\n");
+        for q in [
+            &["log", "-2", "--format=%H", "-S", "NM_HIST_LOWER_TOK"][..],
+            &["diff", "--stat", "HEAD~2", "HEAD~1", "-S", "NM_HIST_LOWER_TOK"],
+        ] {
+            r.par(q);
+        }
+        r.write_file("node_modules/pkg/.gitattributes", b"!badpat diff\n");
+        for q in [
+            &["log", "-2", "--format=%H", "-S", "nope_never_matches"][..],
+            &["log", "-2", "--format=%H", "-p"],
+        ] {
+            r.par(q);
+        }
+        let _ = fs::remove_dir_all(r.root.join("node_modules"));
+        #[cfg(unix)]
+        {
+            r.write_file("sub_sym/s.txt", b"sym_lower_tok\n");
+            r.commit_all("r11_sym_base");
+            r.rebuild();
+            let ext_attr = r.cache.join("ext_gitattributes");
+            fs::write(&ext_attr, b"*.txt diff=astextplain\n!negwarn diff\n").unwrap();
+            std::os::unix::fs::symlink(&ext_attr, r.root.join("sub_sym/.gitattributes")).unwrap();
+            for q in [
+                &["log", "-1", "--format=%H", "-S", "SYM_LOWER_TOK"][..],
+                &["log", "-1", "--format=%H", "-S", "nope_never_matches"],
+                &["blame", "sub_sym/s.txt"],
+            ] {
+                r.par(q);
+            }
+            let _ = fs::remove_file(r.root.join("sub_sym/.gitattributes"));
+            let _ = fs::remove_file(&ext_attr);
+        }
+        git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }

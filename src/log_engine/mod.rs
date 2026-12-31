@@ -588,8 +588,9 @@ pub(crate) fn execute_accelerated_log(git_bin: &Path, raw: &[OsString], mut plan
     let copies_blocks = plan.cli_copy_count >= 2
         || (plan.cli_copy_count >= 1 && (repo.cfg.renames_copies || plan.has_reverse_diff))
         || (plan.has_reverse_diff && repo.cfg.renames_copies);
-    let tc_cfg = repo.cfg.has_textconv_driver || repo.has_live_astextplain_attr();
-    let textconv_blocks = plan.has_pickaxe && !plan.explicit_no_textconv && tc_cfg;
+    let textconv_blocks = plan.has_pickaxe
+        && !plan.explicit_no_textconv
+        && (repo.cfg.has_textconv_driver || repo.has_live_astextplain_attr());
     let has_first_parent = plan.walk_args.iter().any(|a| a.as_encoded_bytes() == b"--first-parent");
     let config_merge = repo.cfg.config_merge_diff && !plan.explicit_no_diff_merges;
     let include_merges = match () {

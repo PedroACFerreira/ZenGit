@@ -36,12 +36,7 @@ use crate::{
 
 use super::{LogEnv, WalkOutcome};
 
-fn push_meta_stamp(buf: &mut Vec<u8>, p: &Path) {
-    let Ok(m) = fs::metadata(p) else {
-        buf.push(0);
-        return;
-    };
-    buf.push(1);
+fn push_one_meta(buf: &mut Vec<u8>, m: &fs::Metadata) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -58,6 +53,27 @@ fn push_meta_stamp(buf: &mut Vec<u8>, p: &Path) {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
         buf.extend_from_slice(&ns.to_le_bytes());
+    }
+}
+
+fn push_meta_stamp(buf: &mut Vec<u8>, p: &Path) {
+    let Ok(lm) = fs::symlink_metadata(p) else {
+        buf.push(0);
+        return;
+    };
+    if lm.file_type().is_symlink() {
+        buf.push(2);
+        push_one_meta(buf, &lm);
+        match fs::metadata(p) {
+            Ok(tm) => {
+                buf.push(1);
+                push_one_meta(buf, &tm);
+            }
+            Err(_) => buf.push(0),
+        }
+    } else {
+        buf.push(1);
+        push_one_meta(buf, &lm);
     }
 }
 
