@@ -2190,7 +2190,9 @@ fn query_git_config_list(
         }
     }
     crate::guard::configure_child_pre_exec(&mut cmd, false, false);
+    // `git config` alone treats legacy `GIT_CONFIG` as `--file`; other subcommands ignore it.
     let Some(out) = cmd
+        .env_remove("GIT_CONFIG")
         .args(["config", "--includes", "-z", "--list"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -3078,12 +3078,22 @@ base
                         &[],
                     );
 
-                    // Round 35: `scripts/install.sh` strict `ZGIT_VERSION` validation + bootstrap dry-run.
+                    // Round 35 + 37: `scripts/install.sh` strict SemVer `ZGIT_VERSION` validation + bootstrap dry-run.
                     #[cfg(unix)]
                     {
                         let install_sh = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                             .join("scripts/install.sh");
-                        for bad_ver in ["v", ".", "0.1..2", "../0.1.0", "bogus"] {
+                        for bad_ver in [
+                            "v",
+                            ".",
+                            "0.1..2",
+                            "0.1.0-a..b",
+                            "0.1.0-a.",
+                            "0.1.0-.",
+                            "0.1.0+.",
+                            "../0.1.0",
+                            "bogus",
+                        ] {
                             let st = Command::new("bash")
                                 .arg(&install_sh)
                                 .arg("--dry-run")
@@ -3130,6 +3140,28 @@ base
                             "expected install.sh to honor CARGO_TARGET_DIR + CARGO_BUILD_TARGET, got: {s}"
                         );
                     }
+
+                    // Round 37: inherited legacy `GIT_CONFIG` must not mask global `core.abbrev`
+                    // when `includeIf` triggers the `git config --includes -z --list` fallback.
+                    let inc_file = miss_r.root.join("extra_inc.cfg");
+                    fs::write(&inc_file, "[user]\n\tname = Extra\n").unwrap();
+                    let glob_cfg = miss_r.root.join("global_git_config.cfg");
+                    fs::write(
+                        &glob_cfg,
+                        "[core]\n\tabbrev = 12\n[includeIf \"onbranch:main\"]\n\tpath = extra_inc.cfg\n",
+                    )
+                    .unwrap();
+                    let repo_cfg = miss_r.root.join(".git/config");
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["log", "-1", "--format=%h"],
+                        &[
+                            ("GIT_CONFIG", repo_cfg.to_str().unwrap()),
+                            ("GIT_CONFIG_GLOBAL", glob_cfg.to_str().unwrap()),
+                            ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ],
+                    );
                 }
             }
 

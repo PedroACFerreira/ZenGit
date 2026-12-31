@@ -65,8 +65,8 @@ esac
 _REQ_TAG=""
 if [[ -n "${ZGIT_VERSION:-}" && "${ZGIT_VERSION}" != "latest" ]]; then
   _REQ_VER="${ZGIT_VERSION#v}"
-  _SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
-  if [[ ! "$_REQ_VER" =~ $_SEMVER_RE ]] || [[ "$_REQ_VER" == *..* ]]; then
+  _SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+  if [[ ! "$_REQ_VER" =~ $_SEMVER_RE ]]; then
     die2 "invalid ZGIT_VERSION '${ZGIT_VERSION}' (expected latest, or a version such as 0.1.0)"
   fi
   _REQ_TAG="v${_REQ_VER}"
@@ -495,7 +495,11 @@ fi
 if [[ -n "$ZGIT_SRC_BIN" && "$DRY_RUN" -eq 1 ]]; then :
 elif [[ -n "$ROOT_DIR" ]] && is_zengit_cargo_toml "$ROOT_DIR/Cargo.toml"; then
   _TGT_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT_DIR/target}}"
-  [[ "$_TGT_DIR" == /* ]] || _TGT_DIR="$(pwd)/$_TGT_DIR"
+  if [[ "$_TGT_DIR" == [A-Za-z]:[\\/]* ]] && command -v cygpath >/dev/null 2>&1; then
+    _TGT_DIR="$(cygpath -u "$_TGT_DIR")"
+  elif [[ "$_TGT_DIR" != /* && "$_TGT_DIR" != [A-Za-z]:[\\/]* ]]; then
+    _TGT_DIR="$(pwd)/$_TGT_DIR"
+  fi
   _REL_DIR="$_TGT_DIR/release"
   [[ -z "${CARGO_BUILD_TARGET:-}" ]] || _REL_DIR="$_TGT_DIR/${CARGO_BUILD_TARGET}/release"
   if [[ "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" && -x "$_REL_DIR/zgit${EXE_EXT}" ]] && [[ -z "$(find "$ROOT_DIR/src" "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock" -newer "$_REL_DIR/zgit${EXE_EXT}" 2>/dev/null)" ]] && "$_REL_DIR/zgit${EXE_EXT}" --zgit-version >/dev/null 2>&1; then
@@ -510,14 +514,17 @@ elif [[ -n "$ROOT_DIR" ]] && is_zengit_cargo_toml "$ROOT_DIR/Cargo.toml"; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --target-dir $_TGT_DIR --release)"
     else
+      _BUILD_STAMP="$SCRATCH_DIR/.zgit-build-stamp.$$"
+      : > "$_BUILD_STAMP"
       (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --target-dir "$_TGT_DIR" --release)
       if [[ -z "${CARGO_BUILD_TARGET:-}" ]]; then
         for _cand in "$_TGT_DIR"/*/release/"zgit${EXE_EXT}"; do
-          if [[ -x "$_cand" && ( ! -x "$_REL_DIR/zgit${EXE_EXT}" || "$_cand" -nt "$_REL_DIR/zgit${EXE_EXT}" ) ]]; then
+          if [[ -x "$_cand" && ( ! -x "$_REL_DIR/zgit${EXE_EXT}" || ( "$_cand" -nt "$_BUILD_STAMP" && ! "$_REL_DIR/zgit${EXE_EXT}" -nt "$_BUILD_STAMP" ) ) ]] && "$_cand" --zgit-version >/dev/null 2>&1; then
             _REL_DIR="${_cand%/*}"
           fi
         done
       fi
+      rm -f "$_BUILD_STAMP" 2>/dev/null || true
     fi
     ZGIT_SRC_BIN="$_REL_DIR/zgit${EXE_EXT}"
   fi

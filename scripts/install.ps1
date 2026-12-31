@@ -345,9 +345,24 @@ param(
             if (-not [IO.Path]::IsPathRooted($out)) { $out = Join-Path $Root $out }
             $args = @('build', '--release', '--target-dir', $out)
             if (Test-Path -LiteralPath (Join-Path $Root 'Cargo.lock')) { $args += '--locked' }
+            $started = [DateTime]::UtcNow.AddSeconds(-1)
             Invoke-Cargo $args
-            if ($env:CARGO_BUILD_TARGET) { $out = Join-Path $out $env:CARGO_BUILD_TARGET }
-            Join-Path $out 'release'
+            if ($env:CARGO_BUILD_TARGET) { return Join-Path (Join-Path $out $env:CARGO_BUILD_TARGET) 'release' }
+            $rel = Join-Path $out 'release'
+            if (-not $DryRun) {
+                $def = Join-Path $rel 'zgit.exe'
+                $defFresh = (Test-Path -LiteralPath $def -PathType Leaf) -and ([IO.File]::GetLastWriteTimeUtc($def) -ge $started)
+                if (-not $defFresh -and (Test-Path -LiteralPath $out -PathType Container)) {
+                    foreach ($sub in [IO.Directory]::GetDirectories($out)) {
+                        $cand = Join-Path $sub 'release\zgit.exe'
+                        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+                        if (-not (Test-Path -LiteralPath $def -PathType Leaf) -or ([IO.File]::GetLastWriteTimeUtc($cand) -ge $started)) {
+                            try { $null = & $cand --zgit-version 2>$null; if ($LASTEXITCODE -eq 0) { $rel = Split-Path -Parent $cand } } catch {}
+                        }
+                    }
+                }
+            }
+            $rel
         } finally {
             $env:RUSTFLAGS = $prevFlags
             Pop-Location
@@ -418,7 +433,7 @@ param(
         'git-alias' { $Mode = 'auto' }
     }
     $Version = $Version -replace '^v(?=\d)', ''
-    if ($Version -and $Version -ne 'latest' -and $Version -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') {
+    if ($Version -and $Version -ne 'latest' -and $Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
         throw "invalid -Version '$Version' (expected latest, or a version such as 0.1.0)"
     }
     if (-not $Prefix) { $Prefix = $env:ZGIT_INSTALL_DIR }

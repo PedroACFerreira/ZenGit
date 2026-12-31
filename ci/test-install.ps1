@@ -29,6 +29,12 @@ Copy-Item $foreign $git
 $path_before = Get-RawPath
 
 try {
+    foreach ($badVer in 'v', '.', '0.1..2', '0.1.0-a..b', '0.1.0-a.', '0.1.0-.', '0.1.0+.') {
+        $rejected = $false
+        try { & $install -Prefix $prefix -Version $badVer -DryRun *> $null } catch { $rejected = $true }
+        Assert $rejected "rejects invalid -Version '$badVer'"
+    }
+
     & $install -Prefix $prefix -Mode auto -DryRun
     Assert (@(Get-ChildItem $prefix).Count -eq 1 -and (Get-RawPath) -ceq $path_before) 'a dry run changes nothing'
 
