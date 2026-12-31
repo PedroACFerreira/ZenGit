@@ -434,7 +434,7 @@ impl PackedRefsCache {
 
     /// Resolves `name` via stock `git rev-parse --verify` on `reftable` repositories,
     /// memoizing per `(name, peel_tags)` and rejecting any warning (`ambiguous`, `dangling symref`).
-    fn resolve_reftable_dwim(&self, name: &str, peel_tags: bool) -> Option<Oid20> {
+    pub(super) fn resolve_reftable_dwim(&self, name: &str, peel_tags: bool) -> Option<Oid20> {
         if name.is_empty()
             || name.starts_with('-')
             || name.starts_with(':')

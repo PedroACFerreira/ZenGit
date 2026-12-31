@@ -1791,7 +1791,10 @@ fn round3_whole_repo_audit_regressions() {
             for q in [
                 &["rev-parse", "HEAD"][..],
                 &["log", "-1", "--format=%H", "HEAD", "--"],
+                &["log", "-1", "--format=%H"],
                 &["show", "-s", "--format=%H", "HEAD"],
+                &["show", "-s", "--format=%H"],
+                &["diff", "--cached", "--name-only"],
             ] {
                 assert_dir_parity(&repo, &cache, q, &[]);
             }
@@ -1896,5 +1899,62 @@ fn round3_whole_repo_audit_regressions() {
         }
         let _ = fs::remove_file(r.root.join("alt.idx"));
         let _ = fs::remove_file(r.root.join("a/b/alt.idx"));
+
+        // 7. Round 7: empty `GIT_INDEX_FILE=""`, nested bare repo inside outer worktree,
+        //    and uncommitted `.mailmap` under `--git-dir=.git` / `GIT_DIR=.git` / bare-repo worktree.
+        for q in [&["show", ":sub/lin.txt"][..], &["cat-file", "-p", ":sub/lin.txt"]] {
+            assert_dir_parity(&r.root, &r.cache, q, &[("GIT_INDEX_FILE", "")]);
+        }
+        let inner_bare = r.root.join("a/inner.git");
+        git_in_ok(&r.root, &["clone", "-q", "--bare", ".", inner_bare.to_str().unwrap()]);
+        git_in_ok(&inner_bare, &["branch", "hx", "HEAD~2"]);
+        assert_dir_parity(
+            &inner_bare,
+            &r.cache,
+            &["diff", "-U1", "refs/heads/hx", "HEAD", "--"],
+            &[],
+        );
+        git_in_ok(&inner_bare, &["update-ref", "HEAD", "HEAD~1"]);
+        assert_dir_parity(
+            &inner_bare,
+            &r.cache,
+            &["diff", "-U1", "refs/heads/hx", "HEAD", "--"],
+            &[],
+        );
+
+        r.write_file(".mailmap", b"Mapped Zen <mapped@zengit.dev> ZenGit Test <test@zengit.dev>\n");
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["--git-dir=.git", "log", "-3", "--format=%H", "--author=Mapped"],
+            &[],
+        );
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["log", "-3", "--format=%H", "--author=Mapped"],
+            &[("GIT_DIR", ".git")],
+        );
+        let _ = fs::remove_file(r.root.join(".mailmap"));
+
+        let bare_wt = r.root.parent().unwrap().join("r7_bare_linked_wt");
+        git_in_ok(
+            &inner_bare,
+            &["worktree", "add", "-q", "-b", "wt_r7", bare_wt.to_str().unwrap(), "main"],
+        );
+        assert!(zgit_in(&bare_wt, &r.cache, &["--rebuild-index"], &[]).status.success());
+        fs::write(
+            bare_wt.join(".mailmap"),
+            b"Mapped Zen <mapped@zengit.dev> ZenGit Test <test@zengit.dev>\n",
+        )
+        .unwrap();
+        assert_dir_parity(
+            &bare_wt,
+            &r.cache,
+            &["log", "-3", "--format=%H", "--author=Mapped"],
+            &[],
+        );
+        let _ = fs::remove_dir_all(&bare_wt);
+        let _ = fs::remove_dir_all(&inner_bare);
     }
 }

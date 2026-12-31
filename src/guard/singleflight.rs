@@ -1619,6 +1619,12 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
                 break if Path::new(s).is_absolute() { PathBuf::from(s) } else { cur.join(s) };
             }
         }
+        if cur.join("HEAD").is_file()
+            && cur.join("objects").is_dir()
+            && (cur.join("refs").is_dir() || cur.join("reftable").is_dir())
+        {
+            return None;
+        }
         let prev = cur.clone();
         if !cur.pop() || !same_filesystem(&prev, &cur) {
             return None;
@@ -1654,10 +1660,12 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
         id.extend_from_slice(&m.dev().to_le_bytes());
         id.extend_from_slice(&m.ino().to_le_bytes());
     }
-    let idx_path = env::var_os("GIT_INDEX_FILE")
-        .filter(|v| !v.is_empty())
-        .map(|os| if Path::new(&os).is_absolute() { PathBuf::from(os) } else { cur.join(os) })
-        .unwrap_or_else(|| canon_gd.join("index"));
+    let idx_path = match env::var_os("GIT_INDEX_FILE") {
+        Some(os) if os.is_empty() => return None,
+        Some(os) if Path::new(&os).is_absolute() => PathBuf::from(os),
+        Some(os) => cur.join(os),
+        None => canon_gd.join("index"),
+    };
     let spec = stamp_scope(args, &cur, &start_dir);
     let (stamp_scope, is_diff, probe_paths, extra_trees, scoped_diff_paths) = match spec {
         Some(s) => (Some(s.scope), s.is_diff, s.probe_paths, s.extra_trees, s.scoped_diff_paths),

@@ -251,18 +251,22 @@ impl RepoContext {
         }
         let canon_base = strip_win_verbatim(fs::canonicalize(&base).ok()?);
 
-        let (git_dir, worktree_root) =
-            match git_dir_override.cloned().or_else(|| env::var_os("GIT_DIR")) {
-                Some(gd) if !gd.is_empty() => {
-                    let p = Path::new(&gd);
-                    let cand = if p.is_absolute() { p.to_path_buf() } else { canon_base.join(p) };
-                    (resolve_valid_gitdir(&cand)?, None)
-                }
-                Some(_) => return None,
-                None => discover_git_dir(&canon_base).filter(|(gd, wt)| {
-                    ceilings_allow_discovery(&canon_base, wt.as_deref().unwrap_or(gd))
-                })?,
-            };
+        let dash_bare = global_args.iter().any(|a| a.as_encoded_bytes() == b"--bare");
+        let eff_gd_ov = git_dir_override
+            .cloned()
+            .or_else(|| env::var_os("GIT_DIR"))
+            .or_else(|| dash_bare.then(|| OsString::from(".")));
+        let (git_dir, worktree_root) = match eff_gd_ov {
+            Some(gd) if !gd.is_empty() => {
+                let p = Path::new(&gd);
+                let cand = if p.is_absolute() { p.to_path_buf() } else { canon_base.join(p) };
+                (resolve_valid_gitdir(&cand)?, None)
+            }
+            Some(_) => return None,
+            None => discover_git_dir(&canon_base).filter(|(gd, wt)| {
+                ceilings_allow_discovery(&canon_base, wt.as_deref().unwrap_or(gd))
+            })?,
+        };
         let worktree_root = worktree_root.map(strip_win_verbatim);
 
         let common_raw = resolve_common_dir(&git_dir);
@@ -353,6 +357,9 @@ impl RepoContext {
             extra_cfg = sub_extra;
         }
         cfg.merge_from(cli_cfg);
+        if !dash_bare && git_canon != common_canon && worktree_root.is_some() {
+            cfg.is_bare = false;
+        }
         let mut gi = 0usize;
         while gi < global_args.len() {
             let gb = global_args[gi].as_encoded_bytes();
@@ -655,10 +662,10 @@ impl RepoContext {
         if self.cfg.has_custom_worktree {
             return None;
         }
-        let idx_path = env::var_os("GIT_INDEX_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .map(|pb| {
+        let idx_path = match env::var_os("GIT_INDEX_FILE") {
+            Some(os) if os.is_empty() => return None,
+            Some(os) => {
+                let pb = PathBuf::from(os);
                 if pb.is_absolute() {
                     pb
                 } else {
@@ -669,8 +676,9 @@ impl RepoContext {
                     };
                     base.join(pb)
                 }
-            })
-            .unwrap_or_else(|| self.git_dir.join("index"));
+            }
+            None => self.git_dir.join("index"),
+        };
         let bytes_buf = match read_bounded_regular_file(&idx_path, 64 * 1024 * 1024) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
@@ -975,7 +983,11 @@ impl RepoContext {
     }
 
     pub fn has_ambiguous_head_ref(&self) -> bool {
-        self.ambiguous_head_loose || self.packed_refs.ambiguous_head
+        self.ambiguous_head_loose
+            || self.packed_refs.ambiguous_head
+            || (self.cfg.is_reftable
+                && self.head_oid.is_some_and(|h| h != ZERO_OID)
+                && self.packed_refs.resolve_reftable_dwim("HEAD", false).is_none())
     }
 
     /// Verifies that `safe.directory`, `safe.bareRepository`, and `trace2` cannot cause Git to
@@ -1037,13 +1049,16 @@ impl RepoContext {
     }
 
     pub fn has_mailmap_file(&self) -> bool {
+        let absent = |p: &Path| matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if self.cfg.is_bare || self.worktree_root.is_none() {
+            if !self.cfg.is_bare && !absent(&self.work_base.join(".mailmap")) {
+                return true;
+            }
             let Some(hd) = self.non_zero_head() else { return false };
             let Some(odb) = GitOdb::open_fast(&self.common_git_dir) else { return true };
             let Some(rt) = odb.read_tree_oid_fast(&hd) else { return true };
             return !matches!(odb.lookup_tree_path_entry(&rt, &[b".mailmap"], false), Some(None));
         }
-        let absent = |p: &Path| matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         let wt = self.worktree_root.as_deref().unwrap_or(&self.work_base);
         !absent(&wt.join(".mailmap")) || !absent(&self.work_base.join(".mailmap"))
     }
@@ -1873,14 +1888,21 @@ mod tests {
     #[test]
     fn dircache_rejects_unknown_mandatory_extensions_and_accepts_optional_uppercase() {
         let tree_oid = crate::odb::EMPTY_TREE_OID;
-        let base = env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .filter(|p| !p.starts_with("/tmp"))
-            .or_else(|| user_home_dir().map(|h| h.join(".cache").join("scratch")))
-            .unwrap_or_else(env::temp_dir)
-            .join(format!("zgit_dircache_unit_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
+        let suffix = format!("zgit_dircache_unit_{}", std::process::id());
+        let candidates = [
+            env::var_os("TMPDIR").map(PathBuf::from).filter(|p| !p.starts_with("/tmp")),
+            user_home_dir().map(|h| h.join(".cache").join("scratch")),
+            Some(env::temp_dir()),
+        ];
+        let base = candidates
+            .into_iter()
+            .flatten()
+            .map(|root| root.join(&suffix))
+            .find(|cand| {
+                let _ = fs::remove_dir_all(cand);
+                fs::create_dir_all(cand).is_ok()
+            })
+            .expect("create unit test scratch directory");
 
         // Unknown lowercase mandatory extension `abcd` must be rejected by both scanners.
         let mandatory = build_minimal_dircache(b"abcd", b"xyz", Some(tree_oid));
