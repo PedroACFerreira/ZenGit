@@ -89,19 +89,27 @@ fn append_setup_key_prefix(rk: &mut Vec<u8>, e: LogEnv<'_>, include_locale: bool
         rk.push(0);
     }
     let mut vars: Vec<_> = env::vars_os()
-        .filter(|(k, _)| {
-            let kb = k.as_encoded_bytes();
+        .filter_map(|(k, v)| {
+            let raw_kb = k.as_encoded_bytes();
+            let upper;
+            let kb = if cfg!(windows) {
+                upper = raw_kb.to_ascii_uppercase();
+                upper.as_slice()
+            } else {
+                raw_kb
+            };
             let git_v = kb.starts_with(b"GIT_")
                 && kb != b"GIT_PAGER"
                 && !has_any_prefix(kb, "GIT_AUTHOR_ GIT_COMMITTER_");
-            git_v
+            let keep = git_v
                 || flag_in(kb, "HOME USERPROFILE HOMEDRIVE HOMEPATH XDG_CONFIG_HOME LOCALAPPDATA")
-                || (include_locale && flag_in(kb, "LC_ALL LC_MESSAGES LC_CTYPE LANG LANGUAGE"))
+                || (include_locale && flag_in(kb, "LC_ALL LC_MESSAGES LC_CTYPE LANG LANGUAGE"));
+            keep.then(|| (kb.to_vec(), v))
         })
         .collect();
     vars.sort_unstable();
     for (k, v) in vars {
-        for s in [k.as_encoded_bytes(), b"=", v.as_encoded_bytes(), b"\0"] {
+        for s in [k.as_slice(), b"=", v.as_encoded_bytes(), b"\0"] {
             rk.extend_from_slice(s);
         }
     }

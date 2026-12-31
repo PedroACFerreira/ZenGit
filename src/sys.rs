@@ -539,6 +539,7 @@ pub(crate) fn is_dedicated_zgit_cache_dir(dir: &Path, m: &fs::Metadata) -> bool 
         b"zgit.key",
         b"zgit.key.lock",
         b".maint.lock",
+        b".budget.lock",
         b"singleflight",
         b"quiet-setups",
         b"rename-warns",

@@ -75,8 +75,9 @@ pub(crate) fn stdout_is_fifo() -> bool {
 fn stdout_fifo_broken() -> bool {
     #[cfg(unix)]
     unsafe {
-        let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLERR, revents: 0 };
-        libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLERR) != 0
+        let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
+        libc::poll(&mut pfd, 1, 0) > 0
+            && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
     }
     #[cfg(not(unix))]
     false

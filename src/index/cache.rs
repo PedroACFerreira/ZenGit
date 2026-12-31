@@ -244,8 +244,12 @@ pub fn inspect_zgidx_entry(path: &Path) -> ZgidxHeaderSummary {
     }
 }
 
-fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::File> {
-    let mut lf = open_private_rw(&dir.join(".maint.lock"), false).ok()?;
+fn try_acquire_maint_lease(
+    dir: &Path,
+    lock_name: &str,
+    min_interval: Duration,
+) -> Option<fs::File> {
+    let mut lf = open_private_rw(&dir.join(lock_name), false).ok()?;
     lf.try_lock().ok()?;
     let now = SystemTime::now();
     if lf
@@ -264,7 +268,7 @@ fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::Fil
 }
 
 pub(super) fn enforce_cache_budget_throttled(dir: &Path) -> (usize, u64) {
-    try_acquire_maint_lease(dir, Duration::from_secs(30))
+    try_acquire_maint_lease(dir, ".budget.lock", Duration::from_secs(30))
         .map_or((0, 0), |_| enforce_cache_budget(dir))
 }
 
@@ -360,7 +364,9 @@ pub(super) fn sweep_stale_cache_temps(dir: &Path) {
         b".route.tmp.",
         b".stats.tmp.",
     ];
-    let Some(_lease) = try_acquire_maint_lease(dir, Duration::from_secs(60)) else { return };
+    let Some(_lease) = try_acquire_maint_lease(dir, ".maint.lock", Duration::from_secs(60)) else {
+        return;
+    };
     let now = SystemTime::now();
     let cut = |secs| now.checked_sub(Duration::from_secs(secs)).unwrap_or(SystemTime::UNIX_EPOCH);
     let (tmp_cut, orphan_cut, idx_cut) = (cut(3600), cut(120), cut(30 * 24 * 3600));
@@ -523,18 +529,22 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        let lf = try_acquire_maint_lease(&base, Duration::from_secs(30));
+        let lf = try_acquire_maint_lease(&base, ".maint.lock", Duration::from_secs(30));
         assert!(lf.is_some());
         drop(lf);
-        assert!(try_acquire_maint_lease(&base, Duration::from_secs(30)).is_none());
+        assert!(try_acquire_maint_lease(&base, ".maint.lock", Duration::from_secs(30)).is_none());
+        assert!(
+            try_acquire_maint_lease(&base, ".budget.lock", Duration::from_secs(30)).is_some(),
+            "temp sweep lease must not starve post-build cache budget enforcement"
+        );
 
         let lock_path = base.join(".maint.lock");
         let future = SystemTime::now() + Duration::from_secs(86_400);
         open_private_rw(&lock_path, false).unwrap().set_modified(future).unwrap();
-        let healed = try_acquire_maint_lease(&base, Duration::from_secs(30));
+        let healed = try_acquire_maint_lease(&base, ".maint.lock", Duration::from_secs(30));
         assert!(healed.is_some(), "future mtime must self-heal instead of wedging lease");
         drop(healed);
-        assert!(try_acquire_maint_lease(&base, Duration::from_secs(30)).is_none());
+        assert!(try_acquire_maint_lease(&base, ".maint.lock", Duration::from_secs(30)).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

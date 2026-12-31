@@ -397,7 +397,8 @@ pub(crate) fn any_git_trace_enabled() -> bool {
         }
         #[cfg(not(unix))]
         env::vars_os().any(|(k, v)| {
-            k.as_encoded_bytes().starts_with(b"GIT_TRACE") && is_active(v.as_encoded_bytes())
+            k.as_encoded_bytes().get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"GIT_TRACE"))
+                && is_active(v.as_encoded_bytes())
         })
     })
 }
