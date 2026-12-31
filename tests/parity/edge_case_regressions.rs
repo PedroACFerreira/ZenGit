@@ -2553,6 +2553,83 @@ fn round3_whole_repo_audit_regressions() {
                 assert_dir_parity(&r.root, &r.cache, args, &[]);
             }
 
+            // Round 24: refs pointing at a deleted loose commit still present in `.zgidx`
+            // must defer to stock `git` across `merge-base`, `tag/branch --contains`, and `log --all`.
+            {
+                let tree_hex = String::from_utf8(
+                    Command::new(stock_git())
+                        .current_dir(&r.root)
+                        .args(["rev-parse", "HEAD^{tree}"])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap();
+                let head_hex = String::from_utf8(
+                    Command::new(stock_git())
+                        .current_dir(&r.root)
+                        .args(["rev-parse", "HEAD"])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap();
+                let ghost_hex = String::from_utf8(
+                    Command::new(stock_git())
+                        .current_dir(&r.root)
+                        .args([
+                            "commit-tree",
+                            tree_hex.trim(),
+                            "-p",
+                            head_hex.trim(),
+                            "-m",
+                            "ephemeral loose commit",
+                        ])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap();
+                let ghost = ghost_hex.trim();
+                git_in_ok(&r.root, &["update-ref", "refs/heads/ghost_br", ghost]);
+                git_in_ok(&r.root, &["update-ref", "refs/tags/ghost_tag", ghost]);
+                let _ = Command::new(zgit_bin())
+                    .current_dir(&r.root)
+                    .env("ZGIT_CACHE_DIR", &r.cache)
+                    .env("ZGIT_NO_STATS", "1")
+                    .env("ZGIT_NO_UPDATE_CHECK", "1")
+                    .args(["--rebuild-index"])
+                    .output()
+                    .unwrap();
+                let loose_p = r.root.join(".git/objects").join(&ghost[..2]).join(&ghost[2..]);
+                #[cfg(unix)]
+                if let Ok(m) = fs::metadata(&loose_p) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = m.permissions();
+                    perms.set_mode(0o644);
+                    let _ = fs::set_permissions(&loose_p, perms);
+                }
+                fs::remove_file(&loose_p).unwrap();
+                for args in [
+                    &["merge-base", "ghost_br", "main"][..],
+                    &["tag", "--contains", "HEAD~1"][..],
+                    &["branch", "--contains", "HEAD~1"][..],
+                    &["log", "-n", "1", "--oneline", "--all"][..],
+                ] {
+                    assert_dir_parity(&r.root, &r.cache, args, &[]);
+                }
+                git_in_ok(&r.root, &["update-ref", "-d", "refs/heads/ghost_br"]);
+                git_in_ok(&r.root, &["update-ref", "-d", "refs/tags/ghost_tag"]);
+                let _ = Command::new(zgit_bin())
+                    .current_dir(&r.root)
+                    .env("ZGIT_CACHE_DIR", &r.cache)
+                    .env("ZGIT_NO_STATS", "1")
+                    .env("ZGIT_NO_UPDATE_CHECK", "1")
+                    .args(["--rebuild-index"])
+                    .output()
+                    .unwrap();
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

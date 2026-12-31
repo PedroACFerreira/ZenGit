@@ -761,8 +761,15 @@ pub(super) fn for_each_other_worktree_head(
     }
     if let Ok(wrd) = fs::read_dir(repo.common_git_dir.join("worktrees")) {
         for wt_gd in wrd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            if !wt_gd.join("gitdir").is_file() {
+                continue;
+            }
             if strict_all
                 && (repo.cfg.is_reftable
+                    || wt_gd
+                        .join("HEAD")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_symlink())
                     || ["refs/bisect", "refs/rewritten", "refs/worktree"]
                         .iter()
                         .any(|s| wt_gd.join(s).exists()))
@@ -886,7 +893,19 @@ impl RepoContext {
         if !pr.valid {
             return None;
         }
-        let (fully_peeled, mut odb_slot) = (pr.fully_peeled, None);
+        let (fully_peeled, mut odb_slot) = (
+            pr.fully_peeled,
+            if strict_symrefs {
+                Some(Some(GitOdb::open_fast(&self.common_git_dir)?))
+            } else {
+                None
+            },
+        );
+        if let Some(Some(odb)) = odb_slot.as_ref()
+            && !scan.out.values().all(|o| odb.object_exists_fast(o))
+        {
+            return None;
+        }
         let ok = pr.for_each_with_prefix(prefix.as_bytes(), |k, oid, peeled| {
             let Ok(s) = std::str::from_utf8(k) else { return false };
             if !is_valid_git_ref_name(s) {
@@ -901,6 +920,13 @@ impl RepoContext {
                     None if fully_peeled || !k.starts_with(b"refs/tags/") => oid,
                     None => peel_tag_oid_with_odb(&self.common_git_dir, &oid, &mut odb_slot),
                 };
+                if strict_symrefs
+                    && let Some(Some(odb)) = odb_slot.as_ref()
+                    && (!odb.object_exists_fast(&oid)
+                        || (target != oid && !odb.object_exists_fast(&target)))
+                {
+                    return false;
+                }
                 scan.out.insert(s.to_string(), target);
             }
             true

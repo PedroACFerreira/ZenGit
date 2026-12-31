@@ -6,7 +6,7 @@ use std::{collections::BinaryHeap, ffi::OsString};
 use crate::{
     log_engine::FilterSpec,
     needle::NeedlePlan,
-    odb::{GitOdb, Oid20, ZERO_OID, parse_hex_oid},
+    odb::{GitOdb, Oid20, ZERO_OID},
 };
 
 use super::{
@@ -287,7 +287,8 @@ impl MappedIndex {
             return None;
         }
         let refs = repo.list_refs_under_prefix(prefix)?;
-        let (mut out, mut odb_opt) = (Vec::with_capacity(refs.len() + 2), None::<GitOdb>);
+        let odb = GitOdb::open_with_verified_fp(&repo.common_git_dir, Some(self.cg_fp))?;
+        let mut out = Vec::with_capacity(refs.len() + 2);
         for (name, oid) in refs {
             if flag == b"--all"
                 && ["refs/bisect/", "refs/rewritten/", "refs/worktree/"]
@@ -296,16 +297,17 @@ impl MappedIndex {
             {
                 return None;
             }
+            if !odb.object_exists_fast(&oid) {
+                return None;
+            }
             if let Some(cid) = self.lookup_oid(&oid) {
                 out.push(cid);
                 continue;
             }
-            let odb = match &odb_opt {
-                Some(o) => o,
-                None => odb_opt
-                    .insert(GitOdb::open_with_verified_fp(&repo.common_git_dir, Some(self.cg_fp))?),
-            };
             let peeled = odb.peel_any_tag(&oid)?;
+            if !odb.object_exists_fast(&peeled) {
+                return None;
+            }
             if let Some(cid) = self.lookup_oid(&peeled) {
                 out.push(cid);
             } else if odb.read_commit(&peeled).is_some() {
@@ -314,9 +316,13 @@ impl MappedIndex {
         }
         if flag == b"--all" {
             if let Some(h) = repo.head_oid.filter(|&o| o != ZERO_OID) {
+                if !odb.object_exists_fast(&h) {
+                    return None;
+                }
                 out.push(self.lookup_oid(&h)?);
             }
             for_each_other_worktree_head(repo, true, |hd| {
+                odb.object_exists_fast(&hd).then_some(())?;
                 out.push(self.lookup_oid(&hd)?);
                 Some(())
             })?;
@@ -646,33 +652,33 @@ impl MappedIndex {
         if name.is_empty() || name.contains("..") || name.contains('\\') {
             return None;
         }
-        let oid = if !repo.cfg.is_reftable
+        let odb = GitOdb::open_fast(&repo.common_git_dir)?;
+        let raw_oid = if !repo.cfg.is_reftable
             && matches!(name, "HEAD" | "@")
             && !repo.has_ambiguous_head_ref()
         {
             repo.head_oid.filter(|&o| o != ZERO_OID)?
         } else {
-            let hex_seed = if name.len() == 40
-                && let Some(oid40) = parse_hex_oid(name.as_bytes())
-            {
-                let odb = GitOdb::open_fast(&repo.common_git_dir)?;
-                if self.lookup_oid(&oid40).is_some() && odb.object_exists_fast(&oid40) {
-                    Some(oid40)
+            let hex_seed =
+                if (4..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let found = odb.lookup_unique_prefix_oid(name.as_bytes()).ok()?;
+                    if name.len() == 40 && found.is_none() {
+                        return None;
+                    }
+                    found
                 } else {
-                    let u = odb.lookup_unique_prefix_oid(name.as_bytes()).ok()??;
-                    Some(odb.peel_any_tag(&u).unwrap_or(u))
-                }
-            } else if (4..40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let odb = GitOdb::open_fast(&repo.common_git_dir)?;
-                odb.lookup_unique_prefix_oid(name.as_bytes())
-                    .ok()?
-                    .map(|u| odb.peel_any_tag(&u).unwrap_or(u))
-            } else {
-                None
-            };
-            resolve_unique_dwim(repo, name, hex_seed, true)?
+                    None
+                };
+            resolve_unique_dwim(repo, name, hex_seed, false)?
         };
-        self.lookup_oid(&oid)
+        if !odb.object_exists_fast(&raw_oid) {
+            return None;
+        }
+        if let Some(cid) = self.lookup_oid(&raw_oid) {
+            return Some(cid);
+        }
+        let peeled = odb.peel_any_tag(&raw_oid)?;
+        odb.object_exists_fast(&peeled).then(|| self.lookup_oid(&peeled)).flatten()
     }
 
     pub fn filter_walked_oids(
