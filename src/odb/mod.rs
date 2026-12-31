@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 
@@ -39,7 +39,7 @@ const MAX_TLS_TREE_CACHE_BYTES: usize = 1536 * 1024;
 const MAX_DELTA_DEPTH: usize = 2048;
 const MAX_TREE_DEPTH: usize = 1024;
 
-static NEXT_ODB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ODB_ID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjKind {
@@ -79,7 +79,7 @@ impl PackEntry {
 }
 
 pub struct GitOdb {
-    odb_id: u64,
+    odb_id: usize,
     object_dirs: Vec<PathBuf>,
     packs: Vec<PackEntry>,
     midxes: Vec<graph::MultiPackIdx>,
@@ -167,7 +167,7 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone, const CAP: usize> GenCache<K, V, 
 }
 
 struct ThreadCache {
-    odb_id: u64,
+    odb_id: usize,
     packs: GenCache<(usize, u64), CachedObj, MAX_TLS_PACK_CACHE_BYTES>,
     trees: GenCache<Oid20, Arc<Vec<u8>>, MAX_TLS_TREE_CACHE_BYTES>,
     decomp: Decompress,
@@ -186,7 +186,7 @@ impl Default for ThreadCache {
 
 impl ThreadCache {
     #[inline]
-    fn bind(&mut self, id: u64) {
+    fn bind(&mut self, id: usize) {
         if self.odb_id != id {
             self.packs.clear();
             self.trees.clear();
@@ -200,7 +200,7 @@ thread_local! {
 }
 
 #[inline]
-fn cache_get_pack(id: u64, k: (usize, u64)) -> Option<CachedObj> {
+fn cache_get_pack(id: usize, k: (usize, u64)) -> Option<CachedObj> {
     TLS_CACHE.with(|c| {
         let mut tc = c.borrow_mut();
         tc.bind(id);
@@ -209,7 +209,7 @@ fn cache_get_pack(id: u64, k: (usize, u64)) -> Option<CachedObj> {
 }
 
 #[inline]
-fn cache_put_pack(id: u64, k: (usize, u64), obj: CachedObj) {
+fn cache_put_pack(id: usize, k: (usize, u64), obj: CachedObj) {
     let len = obj.1.len();
     TLS_CACHE.with(|c| {
         let mut tc = c.borrow_mut();
@@ -1036,7 +1036,7 @@ fn inflate_prefix(src: &[u8], dst: &mut [u8], min_out: u64) -> Option<usize> {
     })
 }
 
-fn inflate_exact(odb_id: u64, input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+fn inflate_exact(odb_id: usize, input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
     if expected_size > MAX_OBJECT_BYTES {
         return None;
     }

@@ -256,20 +256,28 @@ trap 'cleanup_installer_temps; exit 130' INT
 trap 'cleanup_installer_temps; exit 143' TERM
 
 http_download() {
-  local url="$1" dest="$2" max_s="${3:-180}" tls=() wtls=()
+  local url="$1" dest="$2" max_s="${3:-180}" tls=() wtls=() is_https=0 wget_ok=1 wget_help=""
   # Force HTTPS + TLS 1.2+ for network fetches; leave `file://` (and other local schemes) usable.
   case "$url" in
     https://*)
+      is_https=1
       tls=(--proto '=https' --tlsv1.2)
-      if command -v wget >/dev/null 2>&1 && wget --help 2>&1 | "$SYS_GREP" -q -- '--https-only'; then
-        wtls=(--https-only)
-      fi
       ;;
   esac
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL ${tls[@]+"${tls[@]}"} --connect-timeout 15 --max-time "$max_s" "$url" -o "$dest" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q ${wtls[@]+"${wtls[@]}"} --timeout=15 --tries=2 -O "$dest" "$url" 2>/dev/null
+    if [[ "$is_https" -eq 1 ]]; then
+      wget_help="$(wget --help 2>&1 || true)"
+      case "$wget_help" in
+        *--https-only*) wtls+=(--https-only) ;;
+        *) wget_ok=0 ;;
+      esac
+      case "$wget_help" in
+        *--secure-protocol*) wtls+=(--secure-protocol=TLSv1_2) ;;
+      esac
+    fi
+    [[ "$wget_ok" -eq 1 ]] && wget -q ${wtls[@]+"${wtls[@]}"} --timeout=15 --tries=2 -O "$dest" "$url" 2>/dev/null
   elif command -v fetch >/dev/null 2>&1; then
     fetch -q -T 15 -o "$dest" "$url" 2>/dev/null
   elif [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; then

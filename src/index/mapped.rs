@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering},
     },
     time::{Duration, SystemTime},
 };
@@ -89,8 +89,8 @@ pub struct MappedIndex {
     btags_off: usize,
     num_core_blocks: usize,
     num_blocks: usize,
-    verified_core_blocks: Box<[AtomicU64]>,
-    verified_blocks: Vec<AtomicU64>,
+    verified_core_blocks: Box<[AtomicU32]>,
+    verified_blocks: Vec<AtomicU32>,
     ctags_state: AtomicU8,
     core_state: AtomicU8,
     btags_state: AtomicU8,
@@ -210,10 +210,10 @@ impl MappedIndex {
             btags_off,
             num_core_blocks,
             num_blocks,
-            verified_core_blocks: (0..num_core_blocks.div_ceil(64))
-                .map(|_| AtomicU64::new(0))
+            verified_core_blocks: (0..num_core_blocks.div_ceil(32))
+                .map(|_| AtomicU32::new(0))
                 .collect(),
-            verified_blocks: (0..num_blocks.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            verified_blocks: (0..num_blocks.div_ceil(32)).map(|_| AtomicU32::new(0)).collect(),
             ctags_state: AtomicU8::new(0),
             core_state: AtomicU8::new(0),
             btags_state: AtomicU8::new(0),
@@ -290,13 +290,13 @@ impl MappedIndex {
             self.corrupt_block.store(true, AtomicOrdering::Release);
             return false;
         }
-        self.verified_core_blocks[blk >> 6].fetch_or(1u64 << (blk & 63), AtomicOrdering::Release);
+        self.verified_core_blocks[blk >> 5].fetch_or(1u32 << (blk & 31), AtomicOrdering::Release);
         true
     }
 
     #[inline]
     fn core_block_is_verified(&self, blk: usize) -> bool {
-        (self.verified_core_blocks[blk >> 6].load(AtomicOrdering::Acquire) & (1u64 << (blk & 63)))
+        (self.verified_core_blocks[blk >> 5].load(AtomicOrdering::Acquire) & (1u32 << (blk & 31)))
             != 0
             || self.verify_core_block_slow(blk)
     }
@@ -395,13 +395,13 @@ impl MappedIndex {
             self.corrupt_block.store(true, AtomicOrdering::Release);
             return false;
         }
-        self.verified_blocks[blk >> 6].fetch_or(1u64 << (blk & 63), AtomicOrdering::Release);
+        self.verified_blocks[blk >> 5].fetch_or(1u32 << (blk & 31), AtomicOrdering::Release);
         true
     }
 
     #[inline]
     fn block_is_verified(&self, blk: usize) -> bool {
-        (self.verified_blocks[blk >> 6].load(AtomicOrdering::Acquire) & (1u64 << (blk & 63))) != 0
+        (self.verified_blocks[blk >> 5].load(AtomicOrdering::Acquire) & (1u32 << (blk & 31))) != 0
             || self.verify_block_slow(blk)
     }
 

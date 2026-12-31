@@ -82,7 +82,7 @@ pub fn mix_config_bytes(h: &mut u64, tag: &[u8], val: &[u8]) {
 
 #[inline]
 pub(crate) fn parse_git_int_config(raw: &[u8]) -> Result<i64, ()> {
-    let s = raw.trim_ascii();
+    let s = raw.trim_ascii_start();
     let (digits, mult) = match (*s.last().ok_or(())?).to_ascii_lowercase() {
         b'k' => (&s[..s.len() - 1], 1024i64),
         b'm' => (&s[..s.len() - 1], 1024i64 * 1024),
@@ -364,7 +364,8 @@ impl ConfigFacts {
                     !val_raw.starts_with(b"~") || val_raw == b"~" || val_raw.starts_with(b"~/"),
                 ),
                 b"whitespace" => {
-                    let (mut tab_in, mut non_tab) = (false, false);
+                    const WS_RULES: &str = "blank-at-eol space-before-tab indent-with-non-tab tab-in-indent blank-at-eof cr-at-eol trailing-space";
+                    let (mut tab_in, mut non_tab, mut ok) = (false, false, true);
                     for p in
                         val.split(|&c| c == b',').map(|s| s.trim_ascii()).filter(|s| !s.is_empty())
                     {
@@ -374,12 +375,21 @@ impl ConfigFacts {
                                 non_tab = !p.starts_with(b"-")
                             }
                             _ if p.starts_with(b"tabwidth=") => {
-                                self.require(i32_in(&p[9..], 1, 64))
+                                let tw = &p[9..];
+                                ok &= !tw.is_empty()
+                                    && tw.iter().all(u8::is_ascii_digit)
+                                    && std::str::from_utf8(tw)
+                                        .ok()
+                                        .and_then(|s| s.parse::<u32>().ok())
+                                        .is_some_and(|n| (1..=63).contains(&n));
                             }
-                            _ => {}
+                            _ => {
+                                let base = p.strip_prefix(b"-").unwrap_or(p);
+                                ok &= in_words(base, WS_RULES);
+                            }
                         }
                     }
-                    self.require(!(tab_in && non_tab));
+                    self.require(ok && !(tab_in && non_tab));
                 }
                 b"abbrev" => self.require(
                     in_words(val, "auto false no off")
@@ -405,8 +415,13 @@ impl ConfigFacts {
                 b"readchangedpaths" | b"writechangedpaths" => self.require(is_valid_git_bool(val)),
                 _ => {}
             },
-            b"index" if !has_sub && key == b"version" => {
-                self.require(matches!(val, b"2" | b"3" | b"4"))
+            b"index" if !has_sub => match key {
+                b"version" => self.require(matches!(val, b"2" | b"3" | b"4")),
+                b"sparse" | b"skiphash" => self.require(is_valid_git_bool(val)),
+                _ => {}
+            },
+            b"fetch" if !has_sub && key == b"writecommitgraph" => {
+                self.require(is_valid_git_bool(val))
             }
             b"user" if !has_sub && key == b"useconfigonly" => self.require(is_valid_git_bool(val)),
             b"push" if !has_sub && key == b"default" => {
@@ -429,6 +444,7 @@ impl ConfigFacts {
                     self.require(parse_git_int_config(val_raw).is_ok_and(|n| n >= 0))
                 }
                 b"compression" => self.require(i32_in(val_raw, -1, 9)),
+                b"usesparse" | b"readreverseindex" => self.require(is_valid_git_bool(val)),
                 _ => {}
             },
             b"sparse" if !has_sub && key == b"expectfilesoutsideofpatterns" => {
@@ -460,7 +476,7 @@ impl ConfigFacts {
                     self.apply_color_slot(bit, val);
                 }
             }
-            b"color" if has_sub => self.require(is_valid_git_color_spec(val)),
+            b"color" if has_sub => self.require(is_valid_git_color_spec(val_raw)),
             b"log" if key == b"follow" => self.require(is_valid_git_bool(val) && !is_truthy(val)),
             b"log" if key == b"diffmerges" => {
                 if !in_words(val_raw, DIFF_MERGES_VALS) {
@@ -578,13 +594,12 @@ impl ConfigFacts {
                             "no default plain blocks zebra dimmed-zebra dimmed_zebra",
                         ),
                 ),
-                b"wserrorhighlight" => self.require(val_raw.split(|&c| c == b',').all(|p| {
-                    p.is_empty()
-                        || in_words(
-                            p.strip_prefix(b"-").unwrap_or(p),
-                            "context old new all default none",
-                        )
-                })),
+                b"wserrorhighlight" => self.require(
+                    val_raw.is_empty()
+                        || val_raw
+                            .split(|&c| c == b',')
+                            .all(|p| in_words(p, "context old new all default none")),
+                ),
                 k if in_words(k, DIFF_BOOL_KEYS) => {
                     self.require(is_valid_git_bool(val) && !(k == b"relative" && is_truthy(val)))
                 }
@@ -607,14 +622,16 @@ impl ConfigFacts {
                     }
                     self.require(ok && !(saw_ind && saw_ws));
                 }
-                b"dirstat" => self.require(val_raw.split(|&c| c == b',').all(|part| {
-                    let p = part.trim_ascii();
-                    in_words(p, "changes lines files cumulative noncumulative")
-                        || (!p.is_empty()
-                            && p[0].is_ascii_digit()
-                            && p.iter().all(|&b| b.is_ascii_digit() || b == b'.')
-                            && p.iter().filter(|&&b| b == b'.').count() <= 1)
-                })),
+                b"dirstat" => self.require(
+                    val_raw.is_empty()
+                        || val_raw.split(|&c| c == b',').all(|p| {
+                            in_words(p, "changes lines files cumulative noncumulative")
+                                || (!p.is_empty()
+                                    && p[0].is_ascii_digit()
+                                    && p.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+                                    && p.iter().filter(|&&b| b == b'.').count() <= 1)
+                        }),
+                ),
                 b"renames" => {
                     let copies = matches!(val, b"copies" | b"copy");
                     if !is_valid_git_bool(val) && !copies {
@@ -793,18 +810,20 @@ fn parse_git_column_enable(val_raw: &[u8]) -> Result<Option<bool>, ()> {
     Ok(enable)
 }
 
-fn is_valid_git_color_spec(val: &[u8]) -> bool {
+fn is_valid_git_color_spec(val_raw: &[u8]) -> bool {
     const ATTRS: &str = "bold dim ul blink reverse italic strike nobold no-bold nodim no-dim noul no-ul noblink no-blink noreverse no-reverse noitalic no-italic nostrike no-strike reset";
     const COLORS: &str = "normal default black red green yellow blue magenta cyan white";
     let mut color_slots = 0usize;
-    for tok in val.trim_ascii().split(u8::is_ascii_whitespace).filter(|t| !t.is_empty()) {
+    for tok in val_raw.trim_ascii().split(u8::is_ascii_whitespace).filter(|t| !t.is_empty()) {
+        // Attribute names are case-sensitive in Git's `color.c:parse_attr`; color names are not.
         if in_words(tok, ATTRS) {
             continue;
         }
-        let base_c = tok.strip_prefix(b"bright").unwrap_or(tok);
+        let lc: Vec<u8> = tok.iter().map(u8::to_ascii_lowercase).collect();
+        let base_c = lc.strip_prefix(b"bright").unwrap_or(&lc);
         let is_named = in_words(base_c, COLORS)
-            && !(tok.starts_with(b"bright") && matches!(base_c, b"normal" | b"default"));
-        let is_hex = tok.len() == 7 && tok[0] == b'#' && tok[1..].iter().all(u8::is_ascii_hexdigit);
+            && !(lc.starts_with(b"bright") && matches!(base_c, b"normal" | b"default"));
+        let is_hex = lc.len() == 7 && lc[0] == b'#' && lc[1..].iter().all(u8::is_ascii_hexdigit);
         let is_256 = std::str::from_utf8(tok)
             .ok()
             .and_then(|s| s.parse::<i16>().ok())

@@ -5,20 +5,26 @@ use std::{
     env,
     ffi::OsString,
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs,
     io::Write as _,
     path::{Path, PathBuf},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering, fence},
+        atomic::{AtomicBool, Ordering, fence},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_has_atomic = "64")]
+use std::{fs::OpenOptions, sync::atomic::AtomicU64};
+
+#[cfg(target_has_atomic = "64")]
 use memmap2::MmapRaw;
 
+#[cfg(target_has_atomic = "64")]
+use crate::auth::mix64;
 use crate::{
-    auth::{cache_secret_for_file, mix64, siphash24_keyed},
+    auth::{cache_secret_for_file, siphash24_keyed},
     sys::{
         atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u64,
         open_private_ro, open_private_temp,
@@ -127,11 +133,15 @@ pub enum StatsAction {
     Reset,
 }
 
+#[cfg(target_has_atomic = "64")]
 struct SharedStats {
     mmap: MmapRaw,
     /// Byte offset of this process's counter shard.
     shard_off: usize,
 }
+
+#[cfg(not(target_has_atomic = "64"))]
+enum SharedStats {}
 
 static ACTIVE_STATS: OnceLock<Option<SharedStats>> = OnceLock::new();
 static ALREADY_RECORDED: AtomicBool = AtomicBool::new(false);
@@ -154,6 +164,7 @@ fn now_epoch_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+#[cfg(target_has_atomic = "64")]
 fn open_stats_rw(path: &Path, heal_mode: bool) -> Option<(fs::File, MmapRaw)> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
@@ -183,6 +194,7 @@ fn open_stats_rw(path: &Path, heal_mode: bool) -> Option<(fs::File, MmapRaw)> {
     Some((file, mmap))
 }
 
+#[cfg(target_has_atomic = "64")]
 fn open_active_stats() -> Option<SharedStats> {
     if env::var_os("ZGIT_NO_STATS").is_some() {
         return None;
@@ -197,11 +209,18 @@ fn open_active_stats() -> Option<SharedStats> {
     (&w0 == STATS_MAGIC && ver_ok).then_some(SharedStats { mmap, shard_off })
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+fn open_active_stats() -> Option<SharedStats> {
+    let _ = CURSOR_OFF;
+    None
+}
+
 #[inline]
 fn stats_handle() -> Option<&'static SharedStats> {
     ACTIVE_STATS.get_or_init(open_active_stats).as_ref()
 }
 
+#[cfg(target_has_atomic = "64")]
 impl SharedStats {
     #[inline]
     fn add(&self, idx: usize, val: u64) -> u64 {
@@ -261,6 +280,22 @@ impl SharedStats {
             dst.store(word, Ordering::Relaxed);
         }
         let _ = seq_atom.compare_exchange(odd, odd + 1, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl SharedStats {
+    fn add(&self, _idx: usize, _val: u64) -> u64 {
+        let _ = ROUTE_EXEC_HANDOFF_BIT;
+        match *self {}
+    }
+
+    fn bump_shape(&self, _sh: &ParsedShape, _route_counter: usize) -> u64 {
+        match *self {}
+    }
+
+    fn push_shape(&self, _sh: &ParsedShape, _rkind: u16, _dur_us: u64, _code: i32) {
+        match *self {}
     }
 }
 
@@ -747,6 +782,7 @@ fn route_label(kind: u16) -> &'static str {
 }
 
 enum StatsBacking {
+    #[cfg(target_has_atomic = "64")]
     Shared(MmapRaw),
     Snapshot(Vec<u64>),
 }
@@ -756,8 +792,12 @@ impl StatsBacking {
     fn load_u64(&self, off: usize, ord: Ordering) -> u64 {
         debug_assert!((off & 7) == 0 && off + 8 <= STATS_FILE_LEN);
         match self {
+            #[cfg(target_has_atomic = "64")]
             Self::Shared(m) => unsafe { &*(m.as_mut_ptr().add(off) as *const AtomicU64) }.load(ord),
-            Self::Snapshot(w) => w[off / 8],
+            Self::Snapshot(w) => {
+                let _ = ord;
+                w[off / 8]
+            }
         }
     }
 }
@@ -765,18 +805,22 @@ impl StatsBacking {
 fn open_stats_backing(path: &Path) -> Result<StatsBacking, &'static str> {
     const ERR_OWNER: &str = "zgit: stats file owner mismatch or untrusted handle; refusing to read";
     const ERR_INVALID: &str = "zgit: invalid stats file (run `zgit --stats --reset`)";
-    let backing = if let Some((_, mmap)) = open_stats_rw(path, false) {
-        StatsBacking::Shared(mmap)
-    } else {
-        let mut file = open_private_ro(path).ok_or(ERR_OWNER)?;
-        if !file.metadata().is_ok_and(|m| m.len() == STATS_FILE_LEN as u64) {
-            return Err(ERR_INVALID);
-        }
-        let mut raw = vec![0u8; STATS_FILE_LEN];
-        std::io::Read::read_exact(&mut file, &mut raw).map_err(|_| ERR_INVALID)?;
-        let words = raw.as_chunks::<8>().0.iter().copied().map(u64::from_ne_bytes).collect();
-        StatsBacking::Snapshot(words)
-    };
+    #[cfg(target_has_atomic = "64")]
+    if let Some((_, mmap)) = open_stats_rw(path, false) {
+        let backing = StatsBacking::Shared(mmap);
+        let w1 = backing.load_u64(8, Ordering::Relaxed).to_ne_bytes();
+        let ok_hdr = &backing.load_u64(0, Ordering::Relaxed).to_ne_bytes() == STATS_MAGIC
+            && u32::from_ne_bytes(w1[0..4].try_into().unwrap()) == STATS_VERSION;
+        return ok_hdr.then_some(backing).ok_or(ERR_INVALID);
+    }
+    let mut file = open_private_ro(path).ok_or(ERR_OWNER)?;
+    if !file.metadata().is_ok_and(|m| m.len() == STATS_FILE_LEN as u64) {
+        return Err(ERR_INVALID);
+    }
+    let mut raw = vec![0u8; STATS_FILE_LEN];
+    std::io::Read::read_exact(&mut file, &mut raw).map_err(|_| ERR_INVALID)?;
+    let words = raw.as_chunks::<8>().0.iter().copied().map(u64::from_ne_bytes).collect();
+    let backing = StatsBacking::Snapshot(words);
     let w1 = backing.load_u64(8, Ordering::Relaxed).to_ne_bytes();
     let ok_hdr = &backing.load_u64(0, Ordering::Relaxed).to_ne_bytes() == STATS_MAGIC
         && u32::from_ne_bytes(w1[0..4].try_into().unwrap()) == STATS_VERSION;

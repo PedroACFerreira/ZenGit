@@ -2278,6 +2278,54 @@ fn round3_whole_repo_audit_regressions() {
             );
             let _ = fs::remove_file(r.root.join("rel_global.cfg"));
 
+            // Round 16: symlinked `$PWD` with `includeIf.gitdir:`, trailing-space numeric config,
+            // strict `core.whitespace`/`diff.wsErrorHighlight`/`diff.dirstat`/`color.*` attribute
+            // case sensitivity, and `index`/`pack`/`fetch` boolean config validation.
+            #[cfg(unix)]
+            {
+                let sym_parent = r.cache.join("sym_work");
+                fs::create_dir_all(&sym_parent).unwrap();
+                let sym_repo = sym_parent.join("proj");
+                std::os::unix::fs::symlink(&r.root, &sym_repo).unwrap();
+                let sym_inc = r.cache.join("sym_abbrev_inc.cfg");
+                fs::write(&sym_inc, b"[core]\n\tabbrev = 19\n").unwrap();
+                let cond_key = format!("includeIf.gitdir:{}/.path", sym_parent.display());
+                git_in_ok(&r.root, &["config", &cond_key, sym_inc.to_str().unwrap()]);
+                assert_dir_parity(
+                    &sym_repo,
+                    &r.cache,
+                    &["rev-parse", "--short", "HEAD"],
+                    &[("PWD", sym_repo.to_str().unwrap())],
+                );
+                assert_dir_parity(
+                    &sym_repo,
+                    &r.cache,
+                    &["log", "-1", "--oneline"],
+                    &[("PWD", sym_repo.to_str().unwrap())],
+                );
+                git_in_ok(&r.root, &["config", "--unset", &cond_key]);
+                let _ = fs::remove_file(&sym_inc);
+                let _ = fs::remove_dir_all(&sym_parent);
+            }
+            for bad_spec in [
+                "core.abbrev=12 ",
+                "core.whitespace=tabwidth=64",
+                "core.whitespace=tabwidth=0x10",
+                "core.whitespace=tab-in,indent",
+                "diff.wsErrorHighlight=-old",
+                "diff.wsErrorHighlight=old,,new",
+                "diff.dirstat= lines",
+                "color.diff.meta=BOLD",
+                "color.diff.meta=RED",
+                "index.sparse=bogus",
+                "index.skipHash=bogus",
+                "pack.useSparse=bogus",
+                "pack.readReverseIndex=bogus",
+                "fetch.writeCommitGraph=bogus",
+            ] {
+                assert_dir_parity(&r.root, &r.cache, &["-c", bad_spec, "log", "-1"], &[]);
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

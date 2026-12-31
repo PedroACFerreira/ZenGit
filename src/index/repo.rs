@@ -260,7 +260,11 @@ impl RepoContext {
                 .into_iter()
                 .any(|k| {
                     env::var_os(k).is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute())
-                });
+                })
+            || (cfg!(unix)
+                && env::var_os("HOME").is_some_and(|v| v.is_empty())
+                && (Path::new("/.gitconfig").exists()
+                    || Path::new("/.config/git/config").exists()));
         if has_any_env(&["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
             (cfg.index_off, cfg.passthrough_only) = (true, true);
         }
@@ -318,7 +322,10 @@ impl RepoContext {
 
         let common_raw = resolve_common_dir(&git_dir);
         let same_common = common_raw == git_dir;
-        let git_canon = strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or(git_dir));
+        let has_symlink_pwd = cwd_overrides.is_empty() && pwd_is_symlink_alias(&canon_base);
+        let git_canon =
+            strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone()));
+        let has_symlink_gitdir = has_symlink_pwd || git_dir != git_canon;
         let common_canon = if same_common || common_raw == git_canon {
             git_canon.clone()
         } else {
@@ -338,7 +345,14 @@ impl RepoContext {
         for p in cfg_paths {
             // Git reads `extensions.worktreeConfig` from the repository's own config file only.
             cfg.worktree_config &= p != repo_cfg_path;
-            need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, &mut extra_cfg, 0);
+            need_git_cfg |= scan_git_config_file(
+                &p,
+                &git_canon,
+                has_symlink_gitdir,
+                &mut cfg,
+                &mut extra_cfg,
+                0,
+            );
         }
         let repo_wt_cfg = cfg.worktree_config;
         if git_canon != common_canon && !repo_wt_cfg {
@@ -351,6 +365,7 @@ impl RepoContext {
             need_git_cfg |= scan_git_config_file(
                 &git_canon.join("config.worktree"),
                 &git_canon,
+                has_symlink_gitdir,
                 &mut cfg,
                 &mut extra_cfg,
                 0,
@@ -407,7 +422,7 @@ impl RepoContext {
             if !query_git_config_list(
                 git_bin,
                 global_args,
-                &canon_base,
+                (!cwd_overrides.is_empty()).then_some(canon_base.as_path()),
                 &mut sub_cfg,
                 &mut sub_extra,
             ) || (cfg!(windows) && sub_cfg.repo_fmt_ver.is_none())
@@ -1884,12 +1899,30 @@ fn resolve_included_config_path(base_file: &Path, val_clean: &[u8]) -> Option<Pa
         .and_then(|p| if p.is_absolute() { Some(p) } else { Some(base_file.parent()?.join(p)) })
 }
 
+#[cfg(unix)]
+fn pwd_is_symlink_alias(canon_base: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(pwd_os) = env::var_os("PWD").filter(|p| !p.is_empty()) else { return false };
+    let pwd = Path::new(&pwd_os);
+    if !pwd.is_absolute() || pwd == canon_base {
+        return false;
+    }
+    let (Ok(mp), Ok(mc)) = (fs::metadata(pwd), fs::metadata(canon_base)) else { return false };
+    mp.dev() == mc.dev() && mp.ino() == mc.ino()
+}
+
+#[cfg(not(unix))]
+fn pwd_is_symlink_alias(_canon_base: &Path) -> bool {
+    false
+}
+
 fn eval_simple_include_if_gitdir(
     base_file: &Path,
     git_dir_canon: &Path,
+    has_symlink_gitdir: bool,
     cond: &[u8],
 ) -> Option<bool> {
-    if cfg!(windows) {
+    if cfg!(windows) || has_symlink_gitdir {
         return None;
     }
     let (icase, raw_pat) = match cond.strip_prefix(b"gitdir:") {
@@ -1939,6 +1972,7 @@ fn eval_simple_include_if_gitdir(
 fn scan_git_config_file(
     path: &Path,
     git_dir_canon: &Path,
+    has_symlink_gitdir: bool,
     cfg: &mut ConfigFacts,
     extra: &mut ExtraConfigFacts,
     depth: u8,
@@ -2014,9 +2048,9 @@ fn scan_git_config_file(
                 section.extend(sec_raw.iter().map(u8::to_ascii_lowercase));
                 subsec = sub;
                 if section == b"includeif" {
-                    include_if_active = subsec
-                        .as_deref()
-                        .and_then(|cond| eval_simple_include_if_gitdir(path, git_dir_canon, cond));
+                    include_if_active = subsec.as_deref().and_then(|cond| {
+                        eval_simple_include_if_gitdir(path, git_dir_canon, has_symlink_gitdir, cond)
+                    });
                     need_git_cfg |= include_if_active.is_none();
                 } else {
                     include_if_active = None;
@@ -2052,7 +2086,14 @@ fn scan_git_config_file(
                         (b"include", _, b"path", Some(v))
                         | (b"includeif", Some(true), b"path", Some(v)) => {
                             need_git_cfg |= resolve_included_config_path(path, v).is_none_or(|p| {
-                                scan_git_config_file(&p, git_dir_canon, cfg, extra, depth + 1)
+                                scan_git_config_file(
+                                    &p,
+                                    git_dir_canon,
+                                    has_symlink_gitdir,
+                                    cfg,
+                                    extra,
+                                    depth + 1,
+                                )
                             });
                         }
                         (b"includeif", None, _, _) => need_git_cfg = true,
@@ -2101,7 +2142,7 @@ pub(super) fn apply_git_context(cmd: &mut Command, global_args: &[OsString], wor
     crate::guard::scrub_internal_zgit_env(cmd);
     if !global_args.iter().any(|a| {
         let b = a.as_encoded_bytes();
-        b == b"-C" || b == b"--git-dir" || b.starts_with(b"--git-dir=")
+        b.starts_with(b"-C") || b == b"--git-dir" || b.starts_with(b"--git-dir=")
     }) {
         cmd.arg("-C").arg(strip_win_verbatim(work_base.to_path_buf()));
     }
@@ -2111,12 +2152,18 @@ pub(super) fn apply_git_context(cmd: &mut Command, global_args: &[OsString], wor
 fn query_git_config_list(
     git_bin: &Path,
     global_args: &[OsString],
-    work_base: &Path,
+    work_base: Option<&Path>,
     cfg: &mut ConfigFacts,
     extra: &mut ExtraConfigFacts,
 ) -> bool {
     let mut cmd = Command::new(git_bin);
-    apply_git_context(&mut cmd, global_args, work_base);
+    match work_base {
+        Some(wb) => apply_git_context(&mut cmd, global_args, wb),
+        None => {
+            crate::guard::scrub_internal_zgit_env(&mut cmd);
+            cmd.args(global_args);
+        }
+    }
     crate::guard::configure_child_pre_exec(&mut cmd, false, false);
     let Some(out) = cmd
         .args(["config", "--includes", "-z", "--list"])

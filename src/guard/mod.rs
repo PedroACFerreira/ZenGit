@@ -13,12 +13,43 @@ use std::{
     io::{self, Write},
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-    },
+    sync::{Mutex, OnceLock, atomic::Ordering as AtomicOrdering},
     time::{Duration, Instant},
 };
+
+#[cfg(target_has_atomic = "64")]
+type RawCounter = std::sync::atomic::AtomicU64;
+#[cfg(not(target_has_atomic = "64"))]
+type RawCounter = std::sync::atomic::AtomicUsize;
+
+pub(super) struct AtomicCounter(RawCounter);
+
+impl AtomicCounter {
+    pub(super) const fn new(v: usize) -> Self {
+        #[cfg(target_has_atomic = "64")]
+        {
+            Self(RawCounter::new(v as u64))
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            Self(RawCounter::new(v))
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn load(&self, ord: AtomicOrdering) -> u64 {
+        self.0.load(ord) as u64
+    }
+
+    #[inline]
+    pub(super) fn fetch_add(&self, n: usize, ord: AtomicOrdering) {
+        #[cfg(target_has_atomic = "64")]
+        self.0.fetch_add(n as u64, ord);
+        #[cfg(not(target_has_atomic = "64"))]
+        self.0.fetch_add(n, ord);
+    }
+}
 
 #[cfg(unix)]
 use std::{
@@ -45,7 +76,7 @@ pub(super) static FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 #[cfg(unix)]
 pub(super) static ACTIVE_LEADER_PGID: AtomicI32 = AtomicI32::new(0);
 #[cfg(unix)]
-pub(super) static STDOUT_BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+pub(super) static STDOUT_BYTES_WRITTEN: AtomicCounter = AtomicCounter::new(0);
 
 static UNCONFIRMED_LAUNCHER_SEEN: OnceLock<Option<OsString>> = OnceLock::new();
 
@@ -58,7 +89,7 @@ extern "C" fn record_signal(sig: libc::c_int) {
     FORWARDED_SIGNAL.store(sig, AtomicOrdering::Release);
 }
 
-static CHILD_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+static CHILD_SPAWN_COUNT: AtomicCounter = AtomicCounter::new(0);
 
 /// Children this process has started. Unchanged across a call means the call ran no `git`.
 pub fn child_spawn_count() -> u64 {
@@ -243,7 +274,7 @@ pub(crate) fn set_raw_fd_nonblock(fd: libc::c_int, on: bool) {
 pub(crate) fn note_stdout_bytes_written(n: usize) {
     #[cfg(unix)]
     if n > 0 {
-        STDOUT_BYTES_WRITTEN.fetch_add(n as u64, AtomicOrdering::Relaxed);
+        STDOUT_BYTES_WRITTEN.fetch_add(n, AtomicOrdering::Relaxed);
     }
     #[cfg(not(unix))]
     let _ = n;
