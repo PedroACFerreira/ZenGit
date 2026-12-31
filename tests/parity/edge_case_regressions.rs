@@ -2764,6 +2764,29 @@ base
                 ] {
                     assert_dir_parity(&sub_r.root, &sub_r.cache, args, &[]);
                 }
+
+                // Round 29: two post-`--` paths with zero revisions can trigger Git's implicit
+                // `--no-index` diff when a path escapes the worktree (directly or via symlink).
+                let ext_dir = sub_r.cache.join("r29_outside_diff");
+                fs::create_dir_all(&ext_dir).unwrap();
+                let ext_a = ext_dir.join("a.txt");
+                let ext_b = ext_dir.join("b.txt");
+                fs::write(&ext_a, "v1\n").unwrap();
+                fs::write(&ext_b, "v2\n").unwrap();
+                let (sa, sb) = (ext_a.to_str().unwrap(), ext_b.to_str().unwrap());
+                assert_dir_parity(&sub_r.root, &sub_r.cache, &["diff", "--", sa, sb], &[]);
+                fs::write(&ext_a, "v3\n").unwrap();
+                assert_dir_parity(&sub_r.root, &sub_r.cache, &["diff", "--", sa, sb], &[]);
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&ext_dir, sub_r.root.join("ext_link")).unwrap();
+                    assert_dir_parity(
+                        &sub_r.root,
+                        &sub_r.cache,
+                        &["diff", "--", "ext_link/a.txt", "f.txt"],
+                        &[],
+                    );
+                }
             }
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);

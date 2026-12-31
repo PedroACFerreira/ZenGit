@@ -793,7 +793,10 @@ fn stamp_scope(args: &[OsString], wt: &Path, start_dir: &Path) -> Option<StampSp
                     (StagedDiff, build_probes(&revs)?, Vec::new())
                 }
                 (false, []) => {
-                    (!has_gitmodules).then_some(())?;
+                    // Two post-`--` paths with zero revisions can trigger Git's implicit
+                    // `--no-index` diff when either path escapes the worktree, reading files
+                    // outside `TrackedWorktreeOnly`'s stamp domain.
+                    (!has_gitmodules && post_dd.len() != 2).then_some(())?;
                     (TrackedWorktreeOnly, Vec::new(), Vec::new())
                 }
                 (false, [r]) if *r == b"HEAD" => {

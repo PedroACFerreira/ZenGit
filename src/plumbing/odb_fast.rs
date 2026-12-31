@@ -1852,6 +1852,11 @@ fn try_accel_empty_diff(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
     }
 
     if !is_cached && revs.is_empty() {
+        // Two post-`--` paths with zero revisions can enter Git's implicit `--no-index` mode
+        // when a symlink directory inside the worktree resolves outside the repository.
+        if post_dd.len() == 2 {
+            return None;
+        }
         return repo
             .dircache_worktree_matches_index(git_bin, MAX_STAT_ENTRIES)
             .then(|| emit_accel_raw_or_fallback(b""))?;
