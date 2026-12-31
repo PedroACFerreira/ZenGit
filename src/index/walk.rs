@@ -646,7 +646,10 @@ impl MappedIndex {
         if name.is_empty() || name.contains("..") || name.contains('\\') {
             return None;
         }
-        let oid = if matches!(name, "HEAD" | "@") && !repo.has_ambiguous_head_ref() {
+        let oid = if !repo.cfg.is_reftable
+            && matches!(name, "HEAD" | "@")
+            && !repo.has_ambiguous_head_ref()
+        {
             repo.head_oid.filter(|&o| o != ZERO_OID)?
         } else {
             let hex_seed = if name.len() == 40

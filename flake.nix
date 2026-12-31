@@ -21,8 +21,8 @@
             cargoLock.lockFile = ./Cargo.lock;
             doCheck = true;
             # Unit tests only: the differential parity suites need a system `git`, `python3` and
-            # `setsid` fixtures, so restrict `nix flake check` to `--lib`.
-            cargoTestFlags = [ "--lib" ];
+            # `setsid` fixtures, so restrict `nix flake check` to `--bins`.
+            cargoTestFlags = [ "--bins" ];
             meta = with pkgs.lib; {
               description = "A drop-in git that remembers your repo's history. Millisecond git log -S and -G, with output identical to stock git.";
               homepage = "https://github.com/PedroACFerreira/ZenGit";

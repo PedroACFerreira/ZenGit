@@ -706,9 +706,6 @@ pub(super) fn resolve_unique_dwim(
     peel_tags: bool,
 ) -> Option<Oid20> {
     if repo.cfg.is_reftable {
-        if name == "HEAD" && !repo.has_ambiguous_head_ref() {
-            return repo.head_oid.filter(|&o| o != ZERO_OID);
-        }
         return repo.packed_refs.resolve_reftable_dwim(name, peel_tags);
     }
     let mut ambig_err = false;
@@ -933,7 +930,10 @@ impl RepoContext {
         let base = (!core_spec[..split_pos].is_empty()).then_some(&core_spec[..split_pos])?;
         let mut suffix = &sb[split_pos..];
 
-        let start_oid = if matches!(base, "HEAD" | "@") && !self.has_ambiguous_head_ref() {
+        let start_oid = if !self.cfg.is_reftable
+            && matches!(base, "HEAD" | "@")
+            && !self.has_ambiguous_head_ref()
+        {
             self.head_oid.filter(|&o| o != ZERO_OID)?
         } else {
             let hex_seed =

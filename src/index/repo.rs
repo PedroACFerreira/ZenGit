@@ -164,7 +164,6 @@ impl ExtraConfigFacts {
 
 #[derive(Clone, Debug)]
 pub struct RepoContext {
-    pub orig_cwd: Option<PathBuf>,
     pub work_base: PathBuf,
     pub worktree_root: Option<PathBuf>,
     pub git_dir: PathBuf,
@@ -242,8 +241,7 @@ impl RepoContext {
                 b == b"--work-tree" || b.starts_with(b"--work-tree=")
             });
 
-        let orig_cwd = env::current_dir().ok();
-        let mut base = orig_cwd.clone()?;
+        let mut base = env::current_dir().ok()?;
         for step in cwd_overrides.iter().filter(|s| !s.is_empty()) {
             let p = Path::new(step);
             base = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
@@ -398,7 +396,6 @@ impl RepoContext {
         };
 
         Some(Self {
-            orig_cwd,
             work_base: canon_base,
             worktree_root,
             git_dir: git_canon,
@@ -655,6 +652,9 @@ impl RepoContext {
         &self,
         on_entry: impl FnMut(&[u8], u32, u16, u16, Oid20) -> bool,
     ) -> Option<bool> {
+        if self.cfg.has_custom_worktree {
+            return None;
+        }
         let idx_path = env::var_os("GIT_INDEX_FILE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -662,11 +662,12 @@ impl RepoContext {
                 if pb.is_absolute() {
                     pb
                 } else {
-                    self.orig_cwd
-                        .clone()
-                        .or_else(|| env::current_dir().ok())
-                        .unwrap_or_else(|| self.work_base.clone())
-                        .join(pb)
+                    let base = if self.cfg.is_bare {
+                        &self.work_base
+                    } else {
+                        self.worktree_root.as_deref().unwrap_or(&self.work_base)
+                    };
+                    base.join(pb)
                 }
             })
             .unwrap_or_else(|| self.git_dir.join("index"));

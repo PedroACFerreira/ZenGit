@@ -143,8 +143,11 @@ resolve_safe_abs_dir() {
 resolve_safe_abs_dir strict "--prefix" "$PREFIX" 1; PREFIX="$_SAFE_DIR"
 if resolve_safe_abs_dir soft "TMPDIR" "${TMPDIR:-}" 0; then
   SCRATCH_DIR="$_SAFE_DIR"
+elif resolve_safe_abs_dir soft "XDG_CACHE_HOME" "${XDG_CACHE_HOME:-}" 0; then
+  SCRATCH_DIR="$_SAFE_DIR/zgit/build-tmp"
 else
-  SCRATCH_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zgit/build-tmp"
+  resolve_safe_abs_dir strict "HOME/.cache" "${HOME}/.cache/zgit/build-tmp" 0
+  SCRATCH_DIR="$_SAFE_DIR"
 fi
 
 SYS_GREP="/usr/bin/grep"; [[ -x "$SYS_GREP" ]] || SYS_GREP="/bin/grep"; [[ -x "$SYS_GREP" ]] || SYS_GREP="grep"
