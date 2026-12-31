@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     env,
     ffi::OsString,
     fs,
@@ -327,10 +327,8 @@ impl RepoContext {
                 0,
             );
         }
-        let (file_is_bare, file_bare_mask, file_saw_include) =
-            (cfg.is_bare, cfg.set_mask & crate::cli::CFG_SET_BARE, cfg.saw_include);
-        let mut env_or_cli_bare =
-            (cli_cfg.set_mask & crate::cli::CFG_SET_BARE) != 0 || has_cfg_params;
+        let (file_is_bare, file_bare_mask) = (cfg.is_bare, cfg.set_mask & crate::cli::CFG_SET_BARE);
+        let mut env_bare = false;
         if let Some(cnt_os) = env::var_os("GIT_CONFIG_COUNT") {
             let parsed_cnt = cnt_os
                 .to_str()
@@ -346,7 +344,7 @@ impl RepoContext {
                         cfg.passthrough_only = true;
                         break;
                     };
-                    env_or_cli_bare |= k.as_encoded_bytes().eq_ignore_ascii_case(b"core.bare");
+                    env_bare |= k.as_encoded_bytes().eq_ignore_ascii_case(b"core.bare");
                     cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
                     extra_cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
                 }
@@ -355,7 +353,7 @@ impl RepoContext {
                 cfg.passthrough_only = true;
             }
         }
-        cfg.passthrough_only |= has_missing_alternates(&common_canon);
+        cfg.passthrough_only |= env_bare || has_missing_alternates(&common_canon);
         if hydrate_odb {
             let broken = |p: PathBuf| p.symlink_metadata().is_ok() && p.metadata().is_err();
             cfg.passthrough_only |= worktree_root
@@ -387,16 +385,19 @@ impl RepoContext {
             {
                 return None;
             }
+            let sub_bare_differs = sub_cfg.is_bare != file_is_bare
+                || (sub_cfg.set_mask & crate::cli::CFG_SET_BARE) != file_bare_mask;
+            if sub_bare_differs
+                && !(missing_win_sys_etc && (git_canon == common_canon || repo_wt_cfg))
+            {
+                cfg.passthrough_only = true;
+            }
             cfg.merge_from(&sub_cfg);
             extra_cfg = sub_extra;
         }
         cfg.merge_from(cli_cfg);
         cfg.worktree_config = repo_wt_cfg;
-        if file_saw_include && (git_canon == common_canon || repo_wt_cfg) {
-            if env_or_cli_bare {
-                cfg.passthrough_only = true;
-            }
-        } else {
+        if !(missing_win_sys_etc && (git_canon == common_canon || repo_wt_cfg)) {
             cfg.is_bare = file_is_bare;
             cfg.set_mask = (cfg.set_mask & !crate::cli::CFG_SET_BARE) | file_bare_mask;
         }
@@ -639,13 +640,12 @@ impl RepoContext {
     }
 
     pub fn for_each_nested_gitattributes_bounded(&self, mut visit: impl FnMut(&Path)) {
-        const SKIP_DIRS: [&[u8]; 7] =
-            [b".git", b"node_modules", b"target", b".venv", b"vendor", b"dist", b"build"];
+        const SKIP_DESCEND: [&[u8]; 4] = [b".git", b"node_modules", b"target", b".venv"];
         let Some(wt_root) = self.effective_worktree_dir() else { return };
         let mut q: VecDeque<(PathBuf, u8)> = VecDeque::from([(wt_root.to_path_buf(), 0)]);
         let (mut dirs_scanned, mut entries_scanned) = (0usize, 0usize);
         while let Some((dir, depth)) = q.pop_front() {
-            if dirs_scanned >= 64 {
+            if dirs_scanned >= 256 {
                 break;
             }
             if depth > 0 {
@@ -654,21 +654,29 @@ impl RepoContext {
                     visit(&cand);
                 }
             }
-            if depth >= 4 || entries_scanned >= 512 {
+            if depth >= 16 || entries_scanned >= 2048 {
                 continue;
             }
             dirs_scanned += 1;
             let Ok(rd) = fs::read_dir(&dir) else { continue };
             for ent in rd.flatten() {
                 entries_scanned += 1;
-                if entries_scanned > 512 {
+                if entries_scanned > 2048 {
                     break;
                 }
-                if !SKIP_DIRS.contains(&ent.file_name().as_encoded_bytes())
-                    && ent.file_type().is_ok_and(|ft| ft.is_dir())
-                    && q.len() < 128
-                {
-                    q.push_back((ent.path(), depth + 1));
+                let fname = ent.file_name();
+                let fb = fname.as_encoded_bytes();
+                if fb == b".git" || !ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let child = ent.path();
+                if SKIP_DESCEND.contains(&fb) {
+                    let cand = child.join(".gitattributes");
+                    if cand.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        visit(&cand);
+                    }
+                } else if q.len() < 256 {
+                    q.push_back((child, depth + 1));
                 }
             }
         }
@@ -772,6 +780,24 @@ impl RepoContext {
             return true;
         }
         let mut nested_live = false;
+        if let Some(wt) = self.effective_worktree_dir() {
+            let mut seen_dirs: HashSet<Vec<u8>> = HashSet::new();
+            let dircache_hit = self.scan_dircache(|p, _, _, _, _| {
+                for (i, &b) in p.iter().enumerate() {
+                    if b == b'/'
+                        && seen_dirs.insert(p[..i].to_vec())
+                        && path_from_os_bytes(&p[..i])
+                            .is_some_and(|rel| check(&wt.join(rel).join(".gitattributes")))
+                    {
+                        return true;
+                    }
+                }
+                false
+            });
+            if dircache_hit != Some(false) {
+                return true;
+            }
+        }
         self.for_each_nested_gitattributes_bounded(|c| nested_live |= !nested_live && check(c));
         nested_live
     }
@@ -1854,9 +1880,20 @@ fn scan_git_config_file(
                     }
                 } else {
                     // Git's repository-format reader does not follow includes.
-                    cfg.passthrough_only |= depth > 0 && sec_s == b"extensions";
-                    cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
-                    extra.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
+                    if depth > 0
+                        && (sec_s == b"extensions"
+                            || (sec_s == b"core"
+                                && subsec.is_none()
+                                && matches!(
+                                    key_s,
+                                    b"bare" | b"repositoryformatversion" | b"worktree"
+                                )))
+                    {
+                        cfg.passthrough_only = true;
+                    } else {
+                        cfg.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
+                        extra.apply_entry_opt(&section, subsec.as_deref(), &key_buf, val_s);
+                    }
                 }
             } else {
                 cfg.passthrough_only = true;

@@ -2031,6 +2031,45 @@ fn round3_whole_repo_audit_regressions() {
             assert_dir_parity(&bare_wt, &r.cache, q, &[]);
         }
 
+        // 10. Round 10: included `[core] bare=false` vs repo `core.bare=true`, `GIT_CONFIG_COUNT`
+        //     `core.bare=true` inside `.git`, and untracked `build/` + deep `a/b/c/d/e/.gitattributes`.
+        assert_dir_parity(
+            &r.root.join(".git"),
+            &r.cache,
+            &["rev-parse", "--is-bare-repository"],
+            &[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.bare"),
+                ("GIT_CONFIG_VALUE_0", "true"),
+            ],
+        );
+        fs::write(r.root.join(".git/inc_bare"), b"[core]\n\tbare = false\n").unwrap();
+        git_in_ok(&r.root, &["config", "core.bare", "true"]);
+        git_in_ok(&r.root, &["config", "include.path", "inc_bare"]);
+        for q in [
+            &["rev-parse", "--show-toplevel"][..],
+            &["rev-parse", "--is-inside-work-tree"],
+            &["diff"],
+        ] {
+            assert_dir_parity(&r.root, &r.cache, q, &[]);
+        }
+        git_in_ok(&r.root, &["config", "--unset", "include.path"]);
+        git_in_ok(&r.root, &["config", "core.bare", "false"]);
+        let _ = fs::remove_file(r.root.join(".git/inc_bare"));
+
+        r.write_file("build/b.txt", b"build_lower_tok\n");
+        r.write_file("a/b/c/d/e/deep.txt", b"deep_lower_tok\n");
+        r.commit_all("r10_build_and_deep");
+        r.rebuild();
+        git_in_ok(&r.root, &["config", "diff.astextplain.textconv", "tr a-z A-Z <"]);
+        r.write_file("build/.gitattributes", b"*.txt diff=astextplain\n");
+        r.par(&["log", "-1", "--format=%H", "-S", "BUILD_LOWER_TOK"]);
+        let _ = fs::remove_file(r.root.join("build/.gitattributes"));
+        r.write_file("a/b/c/d/e/.gitattributes", b"*.txt diff=astextplain\n");
+        r.par(&["log", "-1", "--format=%H", "-S", "DEEP_LOWER_TOK"]);
+        let _ = fs::remove_file(r.root.join("a/b/c/d/e/.gitattributes"));
+        git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }

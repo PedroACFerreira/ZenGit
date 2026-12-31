@@ -410,12 +410,17 @@ fn boot_session_nonce() -> u64 {
                 return (fnv1a_128(&raw) as u64) | 1;
             }
         }
-        #[cfg(any(
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
+        #[cfg(target_os = "netbsd")]
+        unsafe {
+            let mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+            let (mut ts, mut len) =
+                (std::mem::zeroed::<libc::timespec>(), size_of::<libc::timespec>());
+            let out = std::ptr::from_mut(&mut ts).cast();
+            if libc::sysctl(mib.as_ptr(), 2, out, &mut len, std::ptr::null_mut(), 0) == 0 {
+                return (fnv1a_128(format!("{}.{}", ts.tv_sec, ts.tv_nsec).as_bytes()) as u64) | 1;
+            }
+        }
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
         unsafe {
             let mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
             let (mut tv, mut len) =
