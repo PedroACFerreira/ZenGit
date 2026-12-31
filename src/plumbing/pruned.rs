@@ -167,7 +167,7 @@ pub(super) fn try_accel_ref_filter(
         if let Some(op) = two_tok_op {
             filter_op.is_none().then_some(())?;
             match sp.rest.get(i + 1).map(|a| a.as_encoded_bytes()) {
-                None | Some(b"--") => {
+                None => {
                     filter_op = Some((op, "HEAD"));
                     i += 1;
                 }

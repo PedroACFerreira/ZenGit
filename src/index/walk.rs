@@ -653,12 +653,16 @@ impl MappedIndex {
             repo.head_oid.filter(|&o| o != ZERO_OID)?
         } else {
             let hex_seed = if name.len() == 40
-                && let Some(oid40) =
-                    parse_hex_oid(name.as_bytes()).filter(|o| self.lookup_oid(o).is_some())
+                && let Some(oid40) = parse_hex_oid(name.as_bytes())
             {
-                GitOdb::open_fast(&repo.common_git_dir)?.object_exists_fast(&oid40).then_some(oid40)
-            } else if (4..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+                let odb = GitOdb::open_fast(&repo.common_git_dir)?;
+                if self.lookup_oid(&oid40).is_some() && odb.object_exists_fast(&oid40) {
+                    Some(oid40)
+                } else {
+                    let u = odb.lookup_unique_prefix_oid(name.as_bytes()).ok()??;
+                    Some(odb.peel_any_tag(&u).unwrap_or(u))
+                }
+            } else if (4..40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let odb = GitOdb::open_fast(&repo.common_git_dir)?;
                 odb.lookup_unique_prefix_oid(name.as_bytes())
                     .ok()?

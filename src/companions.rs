@@ -366,7 +366,9 @@ pub fn discover_git_repos_via_zenfind(canon_base: &Path, out: &mut Vec<PathBuf>)
 }
 
 fn is_ephemeral_scratch_path(p: &Path, st: Option<&Path>, tc: Option<&Path>) -> bool {
-    if st.is_some_and(|s| p.starts_with(s)) || tc.is_some_and(|c| p.starts_with(c)) {
+    if st.is_some_and(|s| crate::sys::path_starts_with(p, s))
+        || tc.is_some_and(|c| crate::sys::path_starts_with(p, c))
+    {
         return true;
     }
     let b = p.as_os_str().as_encoded_bytes();
@@ -389,7 +391,7 @@ pub fn cowarm_zengrep_repos(repo_dirs: &[PathBuf]) -> Option<usize> {
     let (raw_tmp, home_dir) = (env::temp_dir(), user_home_dir());
     let st = (raw_tmp.is_absolute()
         && raw_tmp.components().count() >= 4
-        && home_dir.as_deref() != Some(raw_tmp.as_path()))
+        && !home_dir.as_deref().is_some_and(|h| crate::sys::path_eq(h, raw_tmp.as_path())))
     .then_some(raw_tmp);
     let tc = st.as_ref().and_then(|p| fs::canonicalize(p).ok()).map(crate::sys::strip_win_verbatim);
     let eligible: Vec<&Path> = repo_dirs

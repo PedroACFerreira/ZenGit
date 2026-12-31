@@ -534,12 +534,12 @@ fn resolve_ref_at(
     env: &RefResolveEnv<'_>,
     ref_name: &str,
     depth: usize,
-) -> Result<Option<Oid20>, ()> {
+) -> Result<Option<Oid20>, bool> {
     if depth >= 5 {
-        return Err(());
+        return Err(false);
     }
     if !is_valid_git_ref_name(ref_name) {
-        return Ok(None);
+        return if depth == 0 { Ok(None) } else { Err(false) };
     }
     if depth == 0
         && ref_name == "HEAD"
@@ -552,33 +552,42 @@ fn resolve_ref_at(
         return if ref_name == "HEAD" && depth == 0 {
             Ok(None)
         } else if !ref_name.starts_with("refs/") {
-            Err(())
+            Err(false)
         } else {
-            resolve_packed_only(env, ref_name)
+            resolve_packed_only(env, ref_name).map_err(|()| false)
         };
     }
     let base = if per_wt || env.git_dir == env.common { env.git_dir } else { env.common };
-    match fs::read_to_string(base.join(ref_name)) {
-        Ok(txt) => {
-            let t = txt.trim_ascii_end();
-            if let Some(rest) = t.strip_prefix("ref:") {
-                return resolve_ref_at(env, rest.trim_ascii(), depth + 1)?.map(Some).ok_or(());
+    let p = base.join(ref_name);
+    match p.symlink_metadata() {
+        Ok(sm) if sm.file_type().is_symlink() => return Err(false),
+        Ok(sm) if sm.file_type().is_dir() => {}
+        Ok(_) => match fs::read_to_string(&p) {
+            Ok(txt) => {
+                let t = txt.trim_ascii_end();
+                if let Some(rest) = t.strip_prefix("ref:") {
+                    return resolve_ref_at(env, rest.trim_ascii(), depth + 1)?
+                        .map(Some)
+                        .ok_or(true);
+                }
+                let oid = parse_hex_oid(t.as_bytes()).ok_or(false)?;
+                return Ok(Some(if env.peel_tags && ref_name.starts_with("refs/tags/") {
+                    peel_loose_tag_oid(env.common, &oid)
+                } else {
+                    oid
+                }));
             }
-            let oid = parse_hex_oid(t.as_bytes()).ok_or(())?;
-            return Ok(Some(if env.peel_tags && ref_name.starts_with("refs/tags/") {
-                peel_loose_tag_oid(env.common, &oid)
-            } else {
-                oid
-            }));
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(false),
+        },
         Err(e) => {
-            use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
-            if !matches!(e.kind(), NotFound | NotADirectory | IsADirectory) {
-                return Err(());
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            if !matches!(e.kind(), NotFound | NotADirectory) {
+                return Err(false);
             }
         }
     }
-    if per_wt { Ok(None) } else { resolve_packed_only(env, ref_name) }
+    if per_wt { Ok(None) } else { resolve_packed_only(env, ref_name).map_err(|()| false) }
 }
 
 fn resolve_packed_only(env: &RefResolveEnv<'_>, ref_name: &str) -> Result<Option<Oid20>, ()> {
@@ -616,11 +625,11 @@ pub(super) fn resolve_worktree_head_raw(
 }
 
 #[inline]
-fn resolve_ref_repo(
+fn resolve_ref_repo_detail(
     repo: &RepoContext,
     ref_name: &str,
     peel_tags: bool,
-) -> Result<Option<Oid20>, ()> {
+) -> Result<Option<Oid20>, bool> {
     if ref_name == "HEAD" {
         return Ok(repo.head_oid);
     }
@@ -633,6 +642,15 @@ fn resolve_ref_repo(
         peel_tags,
     };
     resolve_ref_at(&env, ref_name, 0)
+}
+
+#[inline]
+fn resolve_ref_repo(
+    repo: &RepoContext,
+    ref_name: &str,
+    peel_tags: bool,
+) -> Result<Option<Oid20>, ()> {
+    resolve_ref_repo_detail(repo, ref_name, peel_tags).map_err(|_| ())
 }
 
 /// Evaluates Git's DWIM rule 0 (`"%.*s"`) and rules 1..5 (`refs/*`, `refs/tags/*`, `refs/heads/*`,
@@ -809,15 +827,14 @@ impl LooseScan<'_> {
                 if only_per_wt.is_some_and(|want| is_per_worktree_ref(&full_ref) != want) {
                     continue;
                 }
-                if let Ok(Some(oid)) = resolve_ref_repo(self.repo, &full_ref, true) {
-                    self.out.insert(full_ref, oid);
-                } else if !self.strict_symrefs
-                    && fs::read_to_string(ent.path())
-                        .is_ok_and(|t| t.trim_start().starts_with("ref:"))
-                {
-                    self.suppressed.insert(full_ref);
-                } else {
-                    return None;
+                match resolve_ref_repo_detail(self.repo, &full_ref, true) {
+                    Ok(Some(oid)) => {
+                        self.out.insert(full_ref, oid);
+                    }
+                    Err(true) if !self.strict_symrefs => {
+                        self.suppressed.insert(full_ref);
+                    }
+                    _ => return None,
                 }
             } else {
                 return None;
@@ -937,7 +954,11 @@ impl RepoContext {
         } else {
             let hex_seed =
                 if (4..=40).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    odb.lookup_unique_prefix_oid(base.as_bytes()).ok()?
+                    let found = odb.lookup_unique_prefix_oid(base.as_bytes()).ok()?;
+                    if base.len() == 40 && found.is_none() {
+                        return None;
+                    }
+                    found
                 } else {
                     None
                 };

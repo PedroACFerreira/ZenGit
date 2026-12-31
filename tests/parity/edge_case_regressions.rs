@@ -2506,6 +2506,53 @@ fn round3_whole_repo_audit_regressions() {
                 let _ = fs::remove_dir_all(&git_sub);
             }
 
+            // Round 23: missing 40-hex OID colliding with a same-named branch, symlink-backed
+            // loose refs, and `tag`/`branch`/`for-each-ref` `--merged`/`--contains` followed by `--`.
+            {
+                let hex40 = "1234567890123456789012345678901234567890";
+                git_in_ok(&r.root, &["update-ref", &format!("refs/heads/{hex40}"), "HEAD"]);
+                for args in [
+                    &["rev-parse", hex40][..],
+                    &["cat-file", "-e", hex40][..],
+                    &["cat-file", "-t", hex40][..],
+                    &["log", "-n", "1", "--oneline", hex40][..],
+                ] {
+                    assert_dir_parity(&r.root, &r.cache, args, &[]);
+                }
+                git_in_ok(&r.root, &["update-ref", "-d", &format!("refs/heads/{hex40}")]);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                git_in_ok(&r.root, &["update-ref", "refs/heads/sym_probe", "HEAD~1"]);
+                git_in_ok(&r.root, &["pack-refs", "--all"]);
+                let sym_p = r.root.join(".git/refs/heads/sym_probe");
+                let _ = fs::remove_file(&sym_p);
+                symlink("refs/heads/main", &sym_p).unwrap();
+                for args in [
+                    &["show-ref", "--verify", "-q", "refs/heads/sym_probe"][..],
+                    &["show-ref", "--verify", "refs/heads/sym_probe"][..],
+                    &["rev-parse", "sym_probe"][..],
+                    &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"][..],
+                ] {
+                    assert_dir_parity(&r.root, &r.cache, args, &[]);
+                }
+                let _ = fs::remove_file(&sym_p);
+                git_in_ok(&r.root, &["update-ref", "-d", "refs/heads/sym_probe"]);
+            }
+            for args in [
+                &["tag", "--merged", "--"][..],
+                &["tag", "--no-merged", "--"][..],
+                &["tag", "--contains", "--"][..],
+                &["tag", "--no-contains", "--"][..],
+                &["branch", "--merged", "--"][..],
+                &["branch", "--contains", "--"][..],
+                &["for-each-ref", "--format=%(refname)", "--merged", "--", "refs/heads/"][..],
+                &["for-each-ref", "--format=%(refname)", "--contains", "--", "refs/heads/"][..],
+            ] {
+                assert_dir_parity(&r.root, &r.cache, args, &[]);
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);
