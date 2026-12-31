@@ -130,9 +130,6 @@ fn split_readonly_subcmd(args: &[OsString]) -> Option<ReadonlySplit<'_>> {
             global_args.extend([args[idx].clone(), kv.clone()]);
             idx += 2;
         } else if flag_in(b, "--no-pager --no-optional-locks -P --paginate -p --bare") {
-            if b == b"--bare" {
-                cli_cfg.set_bare(true);
-            }
             global_args.push(args[idx].clone());
             idx += 1;
         } else {

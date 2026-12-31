@@ -174,7 +174,6 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
                 idx += 2;
             }
             b"--bare" => {
-                cli_cfg.set_bare(true);
                 global_args.push(argv[idx].clone());
                 idx += 1;
             }

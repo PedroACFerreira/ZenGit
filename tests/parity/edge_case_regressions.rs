@@ -1978,7 +1978,49 @@ fn round3_whole_repo_audit_regressions() {
             &[("GIT_DIR", ".git")],
         );
         let _ = fs::remove_file(r.root.join(".gitattributes"));
+        r.write_file("sub/.gitattributes", b"*.txt diff=astextplain\n");
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["--git-dir=.git", "log", "-3", "--format=%H", "-S", "L39"],
+            &[],
+        );
+        assert_dir_parity(&r.root, &r.cache, &["log", "-3", "--format=%H", "-S", "L39"], &[]);
+        let _ = fs::remove_file(r.root.join("sub/.gitattributes"));
         git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
+
+        // 9. Round 9: `GIT_DIR=<bare>/worktrees/<wt>`, `-c extensions.worktreeConfig=true`,
+        //    `-c core.bare=true`, and `--bare --git-dir=.git` with untracked `.mailmap`.
+        let wt_gitdir = inner_bare.join("worktrees/r7_bare_linked_wt");
+        assert_dir_parity(
+            &bare_wt,
+            &r.cache,
+            &["log", "-3", "--format=%H", "--author=Mapped"],
+            &[("GIT_DIR", wt_gitdir.to_str().unwrap())],
+        );
+        assert_dir_parity(
+            &bare_wt,
+            &r.cache,
+            &[
+                "-c",
+                "extensions.worktreeConfig=true",
+                "log",
+                "-3",
+                "--format=%H",
+                "--author=Mapped",
+            ],
+            &[],
+        );
+        r.write_file(".mailmap", b"Mapped Zen <mapped@zengit.dev> ZenGit Test <test@zengit.dev>\n");
+        for q in [
+            &["-c", "core.bare=true", "log", "-3", "--format=%H", "--author=Mapped"][..],
+            &["--bare", "--git-dir=.git", "log", "-3", "--format=%H", "--author=Mapped"],
+            &["-c", "core.bare=true", "rev-parse", "--is-bare-repository"],
+            &["--bare", "--git-dir=.git", "rev-parse", "--is-bare-repository"],
+        ] {
+            assert_dir_parity(&r.root, &r.cache, q, &[]);
+        }
+        let _ = fs::remove_file(r.root.join(".mailmap"));
 
         git_in_ok(&inner_bare, &["config", "extensions.worktreeConfig", "true"]);
         for q in [

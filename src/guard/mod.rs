@@ -430,7 +430,7 @@ pub(super) fn stdout_is_pipe_or_socket() -> bool {
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         libc::fstat(libc::STDOUT_FILENO, &mut st) == 0
-            && matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
+            && matches!((st.st_mode as libc::mode_t) & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
     }
 }
 
@@ -1160,7 +1160,7 @@ pub(crate) fn stdout_and_stderr_share_target() -> bool {
             && libc::fstat(libc::STDERR_FILENO, &mut s2) == 0;
         ok && s1.st_dev == s2.st_dev
             && s1.st_ino == s2.st_ino
-            && (s1.st_mode & libc::S_IFMT) != libc::S_IFCHR
+            && ((s1.st_mode as libc::mode_t) & libc::S_IFMT) != libc::S_IFCHR
     }
     #[cfg(not(unix))]
     false

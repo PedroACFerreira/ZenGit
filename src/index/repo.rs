@@ -298,18 +298,27 @@ impl RepoContext {
 
         cfg.index_off |= hydrate_odb && history_overridden_loose(&common_canon);
 
+        if dash_bare {
+            cfg.set_bare(true);
+        }
         let (cfg_paths, missing_win_sys_etc) = candidate_config_paths(git_bin, &common_canon);
         let mut extra_cfg = ExtraConfigFacts::default();
-        let mut need_git_cfg = cli_cfg.saw_include
-            || env::var_os("GIT_CONFIG_PARAMETERS").is_some()
-            || missing_win_sys_etc;
+        let has_cfg_params = env::var_os("GIT_CONFIG_PARAMETERS").is_some();
+        let mut need_git_cfg = cli_cfg.saw_include || has_cfg_params || missing_win_sys_etc;
         let repo_cfg_path = common_canon.join("config");
         for p in cfg_paths {
             // Git reads `extensions.worktreeConfig` from the repository's own config file only.
             cfg.worktree_config &= p != repo_cfg_path;
             need_git_cfg |= scan_git_config_file(&p, &git_canon, &mut cfg, &mut extra_cfg, 0);
         }
-        if cfg.worktree_config {
+        let repo_wt_cfg = cfg.worktree_config;
+        if git_canon != common_canon && !repo_wt_cfg {
+            cfg.is_bare = dash_bare;
+            if !dash_bare {
+                cfg.set_mask &= !crate::cli::CFG_SET_BARE;
+            }
+        }
+        if repo_wt_cfg {
             need_git_cfg |= scan_git_config_file(
                 &git_canon.join("config.worktree"),
                 &git_canon,
@@ -318,6 +327,10 @@ impl RepoContext {
                 0,
             );
         }
+        let (file_is_bare, file_bare_mask, file_saw_include) =
+            (cfg.is_bare, cfg.set_mask & crate::cli::CFG_SET_BARE, cfg.saw_include);
+        let mut env_or_cli_bare =
+            (cli_cfg.set_mask & crate::cli::CFG_SET_BARE) != 0 || has_cfg_params;
         if let Some(cnt_os) = env::var_os("GIT_CONFIG_COUNT") {
             let parsed_cnt = cnt_os
                 .to_str()
@@ -333,6 +346,7 @@ impl RepoContext {
                         cfg.passthrough_only = true;
                         break;
                     };
+                    env_or_cli_bare |= k.as_encoded_bytes().eq_ignore_ascii_case(b"core.bare");
                     cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
                     extra_cfg.apply_dotted_opt(k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
                 }
@@ -377,12 +391,14 @@ impl RepoContext {
             extra_cfg = sub_extra;
         }
         cfg.merge_from(cli_cfg);
-        if !dash_bare
-            && !cfg.worktree_config
-            && git_canon != common_canon
-            && worktree_root.is_some()
-        {
-            cfg.is_bare = false;
+        cfg.worktree_config = repo_wt_cfg;
+        if file_saw_include && (git_canon == common_canon || repo_wt_cfg) {
+            if env_or_cli_bare {
+                cfg.passthrough_only = true;
+            }
+        } else {
+            cfg.is_bare = file_is_bare;
+            cfg.set_mask = (cfg.set_mask & !crate::cli::CFG_SET_BARE) | file_bare_mask;
         }
         let mut gi = 0usize;
         while gi < global_args.len() {
@@ -625,8 +641,8 @@ impl RepoContext {
     pub fn for_each_nested_gitattributes_bounded(&self, mut visit: impl FnMut(&Path)) {
         const SKIP_DIRS: [&[u8]; 7] =
             [b".git", b"node_modules", b"target", b".venv", b"vendor", b"dist", b"build"];
-        let Some(ref wt_root) = self.worktree_root else { return };
-        let mut q: VecDeque<(PathBuf, u8)> = VecDeque::from([(wt_root.clone(), 0)]);
+        let Some(wt_root) = self.effective_worktree_dir() else { return };
+        let mut q: VecDeque<(PathBuf, u8)> = VecDeque::from([(wt_root.to_path_buf(), 0)]);
         let (mut dirs_scanned, mut entries_scanned) = (0usize, 0usize);
         while let Some((dir, depth)) = q.pop_front() {
             if dirs_scanned >= 64 {
@@ -747,11 +763,17 @@ impl RepoContext {
         {
             return true;
         }
-        self.global_attributes_path().is_some_and(|p| check(&p))
+        if self.global_attributes_path().is_some_and(|p| check(&p))
             || self.any_dircache_gitattributes(|wt_file| {
                 read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
                     .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
             })
+        {
+            return true;
+        }
+        let mut nested_live = false;
+        self.for_each_nested_gitattributes_bounded(|c| nested_live |= !nested_live && check(c));
+        nested_live
     }
 
     fn global_attributes_path(&self) -> Option<PathBuf> {
@@ -1087,17 +1109,18 @@ impl RepoContext {
 
     pub fn has_mailmap_file(&self) -> bool {
         let absent = |p: &Path| matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if !absent(&self.work_base.join(".mailmap"))
+            || self.worktree_root.as_ref().is_some_and(|wt| !absent(&wt.join(".mailmap")))
+        {
+            return true;
+        }
         if self.cfg.is_bare || self.worktree_root.is_none() {
-            if !self.cfg.is_bare && !absent(&self.work_base.join(".mailmap")) {
-                return true;
-            }
             let Some(hd) = self.non_zero_head() else { return false };
             let Some(odb) = GitOdb::open_fast(&self.common_git_dir) else { return true };
             let Some(rt) = odb.read_tree_oid_fast(&hd) else { return true };
             return !matches!(odb.lookup_tree_path_entry(&rt, &[b".mailmap"], false), Some(None));
         }
-        let wt = self.worktree_root.as_deref().unwrap_or(&self.work_base);
-        !absent(&wt.join(".mailmap")) || !absent(&self.work_base.join(".mailmap"))
+        false
     }
 }
 

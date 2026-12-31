@@ -66,7 +66,7 @@ pub(crate) fn stdout_is_fifo() -> bool {
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         libc::fstat(libc::STDOUT_FILENO, &mut st) == 0
-            && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO
+            && ((st.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFIFO
     }
     #[cfg(not(unix))]
     false
