@@ -8,6 +8,25 @@ use super::{
     in_words,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColDelta(u8);
+
+impl ColDelta {
+    #[inline]
+    pub fn then(self, next: Self) -> Self {
+        let en = if (next.0 & 0x03) != 0 { next.0 & 0x03 } else { self.0 & 0x03 };
+        let lay = if (next.0 & 0x0c) != 0 { next.0 & 0x0c } else { self.0 & 0x0c };
+        Self(en | lay)
+    }
+
+    #[inline]
+    pub fn may_enable_columns(self, allow_auto: bool) -> bool {
+        let en = self.0 & 0x03; // 0=unset(never), 1=never, 2=auto, 3=always
+        let lay = (self.0 >> 2) & 0x03; // 0=unset(column), 1=plain, 2=column/row
+        lay != 1 && (en == 3 || (allow_auto && en == 2))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ConfigFacts {
     pub passthrough_only: bool,
@@ -37,9 +56,8 @@ pub struct ConfigFacts {
     pub has_notes_cfg: bool,
     pub has_tag_sort: bool,
     pub has_branch_sort: bool,
-    pub col_ui: bool,
-    pub col_tag: Option<bool>,
-    pub col_branch: Option<bool>,
+    pub col_tag: ColDelta,
+    pub col_branch: ColDelta,
     pub log_enc_non_utf8: Option<bool>,
     pub commit_enc_non_utf8: Option<bool>,
     pub custom_log_encoding: bool,
@@ -61,10 +79,7 @@ const CFG_SET_GREP_EXT: u32 = 1 << 2;
 const CFG_SET_GREP_ICASE: u32 = 1 << 3;
 const CFG_SET_MAILMAP: u32 = 1 << 4;
 const CFG_SET_TAG_SORT: u32 = 1 << 5;
-const CFG_SET_COL_UI: u32 = 1 << 6;
 const CFG_SET_LOG_ENC: u32 = 1 << 7;
-const CFG_SET_COL_TAG: u32 = 1 << 8;
-const CFG_SET_COL_BRANCH: u32 = 1 << 9;
 const CFG_SET_SUBMOD_RECURSE: u32 = 1 << 10;
 const CFG_SET_BRANCH_SORT: u32 = 1 << 11;
 const CFG_SET_SHOW_SIG: u32 = 1 << 12;
@@ -587,19 +602,15 @@ impl ConfigFacts {
                 _ => {}
             },
             b"column" if !has_sub && matches!(key, b"ui" | b"tag" | b"branch") => {
-                match parse_git_column_enable(val_raw) {
+                match parse_git_column_delta(val_raw) {
                     Err(()) => self.passthrough_only = true,
-                    Ok(None) => {}
-                    Ok(Some(a)) => match key {
-                        b"ui" => (self.col_ui, self.set_mask) = (a, self.set_mask | CFG_SET_COL_UI),
-                        b"tag" => {
-                            (self.col_tag, self.set_mask) =
-                                (Some(a), self.set_mask | CFG_SET_COL_TAG)
+                    Ok(d) => match key {
+                        b"ui" => {
+                            self.col_tag = self.col_tag.then(d);
+                            self.col_branch = self.col_branch.then(d);
                         }
-                        _ => {
-                            (self.col_branch, self.set_mask) =
-                                (Some(a), self.set_mask | CFG_SET_COL_BRANCH)
-                        }
+                        b"tag" => self.col_tag = self.col_tag.then(d),
+                        _ => self.col_branch = self.col_branch.then(d),
                     },
                 }
             }
@@ -742,12 +753,12 @@ impl ConfigFacts {
 
     #[inline]
     pub fn effective_tag_column(&self) -> bool {
-        self.col_tag.unwrap_or(self.col_ui)
+        self.col_tag.may_enable_columns(true)
     }
 
     #[inline]
     pub fn effective_branch_column(&self) -> bool {
-        self.col_branch.unwrap_or(self.col_ui)
+        self.col_branch.may_enable_columns(true)
     }
 
     #[inline]
@@ -803,11 +814,10 @@ impl ConfigFacts {
         );
         merge_masked!(
             (CFG_SET_SHOW_SIG, log_show_signature),
-            (CFG_SET_SHOW_ROOT, log_show_root_false),
-            (CFG_SET_COL_UI, col_ui),
-            (CFG_SET_COL_TAG, col_tag),
-            (CFG_SET_COL_BRANCH, col_branch)
+            (CFG_SET_SHOW_ROOT, log_show_root_false)
         );
+        self.col_tag = self.col_tag.then(o.col_tag);
+        self.col_branch = self.col_branch.then(o.col_branch);
         if (o.set_mask & CFG_SET_COLOR_ALWAYS) != 0 {
             self.color_always_mask = (self.color_always_mask & !o.color_set_mask)
                 | (o.color_always_mask & o.color_set_mask);
@@ -843,17 +853,23 @@ fn is_valid_color_val(val: &[u8]) -> bool {
 
 /// Parses Git's case-sensitive `column.*` syntax (`column.c:parse_column_config`).
 #[inline]
-fn parse_git_column_enable(val_raw: &[u8]) -> Result<Option<bool>, ()> {
-    let mut enable = None;
+fn parse_git_column_delta(val_raw: &[u8]) -> Result<ColDelta, ()> {
+    let (mut en, mut lay) = (0u8, 0u8);
     for tok in val_raw.split(|&b| b == b',' || b.is_ascii_whitespace()).filter(|t| !t.is_empty()) {
         match tok {
-            b"always" | b"auto" => enable = Some(true),
-            b"never" => enable = Some(false),
-            t if in_words(t, "column row plain dense nocolumn norow noplain nodense") => {}
+            b"never" => en = 1,
+            b"auto" => en = 2,
+            b"always" => en = 3,
+            b"plain" => lay = 1,
+            b"column" | b"row" => lay = 2,
+            b"dense" | b"nodense" => {}
             _ => return Err(()),
         }
     }
-    Ok(enable)
+    if lay != 0 && en == 0 {
+        en = 3;
+    }
+    Ok(ColDelta(en | (lay << 2)))
 }
 
 fn is_valid_git_color_spec(val_raw: &[u8]) -> bool {

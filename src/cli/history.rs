@@ -674,6 +674,7 @@ pub(super) fn parse_history_subcommand(
 }
 
 const MIN_FAST_EPOCH_SECS: u64 = 946_684_800; // 2000-01-01T00:00:00Z
+const MAX_FAST_APPROXIDATE_SECS: u64 = 4_102_358_400; // 2099-12-31T00:00:00Z (`tm_year < 200` in all TZs)
 
 fn parse_u32_fixed(s: &[u8]) -> Option<u32> {
     (!s.is_empty() && s.iter().all(u8::is_ascii_digit))
@@ -710,17 +711,23 @@ pub fn parse_git_date_bound(raw: &[u8], is_upper_bound: bool, is_age_flag: bool)
         return None;
     }
     let floor_ok = |ts: u64| (ts >= MIN_FAST_EPOCH_SECS).then_some(ts);
+    if is_age_flag {
+        return s
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(s).ok()?.parse::<u64>().ok().and_then(floor_ok))
+            .flatten();
+    }
+    let approx_ok =
+        |ts: u64| (MIN_FAST_EPOCH_SECS..MAX_FAST_APPROXIDATE_SECS).contains(&ts).then_some(ts);
     let shift = |base: u64, up: u64, dn: u64| {
-        floor_ok(if is_upper_bound { base.saturating_add(up) } else { base.saturating_sub(dn) })
+        approx_ok(if is_upper_bound { base.saturating_add(up) } else { base.saturating_sub(dn) })
     };
     let parse_epoch =
-        |d: &[u8]| std::str::from_utf8(d).ok()?.parse::<u64>().ok().and_then(floor_ok);
+        |d: &[u8]| std::str::from_utf8(d).ok()?.parse::<u64>().ok().and_then(approx_ok);
 
-    if is_age_flag {
-        return s.iter().all(u8::is_ascii_digit).then(|| parse_epoch(s)).flatten();
-    }
     if let Some(rel) = parse_relative_git_date_bound(s, is_upper_bound) {
-        return floor_ok(rel);
+        return approx_ok(rel);
     }
     if let Some(rest) = s.strip_prefix(b"@") {
         let end = rest.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(rest.len());
@@ -795,7 +802,7 @@ pub fn parse_git_date_bound(raw: &[u8], is_upper_bound: bool, is_age_flag: bool)
         return None;
     };
     let ts = u64::try_from(base_secs - offset_secs).ok()?;
-    if had_frac { shift(ts, 1, 1) } else { floor_ok(ts) }
+    if had_frac { shift(ts, 1, 1) } else { approx_ok(ts) }
 }
 
 fn parse_relative_git_date_bound(s: &[u8], is_upper_bound: bool) -> Option<u64> {

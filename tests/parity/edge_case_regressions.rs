@@ -2787,6 +2787,66 @@ base
                         &[],
                     );
                 }
+
+                // Round 30: `column.{ui,tag}` layout words (`column`/`row`/`plain`, invalid
+                // `nocolumn`) in `.git/config`, plus >=2100 numeric date bounds falling back to
+                // Git's approxidate ("now") instead of pruning future-dated commits.
+                git_in_ok(&sub_r.root, &["tag", "t_alpha"]);
+                git_in_ok(&sub_r.root, &["tag", "t_beta"]);
+                let cfg_path = sub_r.root.join(".git/config");
+                let orig_cfg = fs::read(&cfg_path).unwrap();
+                for snippet in [
+                    "[column]\n\tui = column\n",
+                    "[column]\n\tui = never\n\ttag = row\n",
+                    "[column]\n\tui = always,plain\n",
+                    "[column]\n\tui = nocolumn\n",
+                ] {
+                    let mut buf = orig_cfg.clone();
+                    buf.extend_from_slice(snippet.as_bytes());
+                    fs::write(&cfg_path, &buf).unwrap();
+                    assert_dir_parity(
+                        &sub_r.root,
+                        &sub_r.cache,
+                        &["tag", "--contains", "HEAD"],
+                        &[],
+                    );
+                }
+                fs::write(&cfg_path, &orig_cfg).unwrap();
+
+                fs::write(sub_r.root.join("f.txt"), "future2050\n").unwrap();
+                git_in_ok(&sub_r.root, &["add", "f.txt"]);
+                let st = Command::new(stock_git())
+                    .current_dir(&sub_r.root)
+                    .env("GIT_AUTHOR_DATE", "2524608000 +0000")
+                    .env("GIT_COMMITTER_DATE", "2524608000 +0000")
+                    .args([
+                        "-c",
+                        "user.name=T",
+                        "-c",
+                        "user.email=t@e",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "Y2050",
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+                let _ = Command::new(zgit_bin())
+                    .current_dir(&sub_r.root)
+                    .env("ZGIT_CACHE_DIR", &sub_r.cache)
+                    .env("ZGIT_NO_STATS", "1")
+                    .env("ZGIT_NO_UPDATE_CHECK", "1")
+                    .args(["--rebuild-index"])
+                    .output()
+                    .unwrap();
+                for args in [
+                    &["log", "--format=%s", "--since=202401011200"][..],
+                    &["log", "--format=%s", "--until=9999999999"][..],
+                    &["log", "--format=%s", "--since=@9999999999"][..],
+                ] {
+                    assert_dir_parity(&sub_r.root, &sub_r.cache, args, &[]);
+                }
             }
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
