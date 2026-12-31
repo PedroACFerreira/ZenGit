@@ -210,6 +210,8 @@ fn meta_never_runs_git(meta: &MetaCmd) -> bool {
         MetaCmd::Help
             | MetaCmd::Invalid(_)
             | MetaCmd::Stats(_)
+            | MetaCmd::Update(_)
+            | MetaCmd::AutoUpdate(_)
             | MetaCmd::Cache(CacheAction::Status { .. } | CacheAction::Gc)
     )
 }

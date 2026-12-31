@@ -3178,6 +3178,81 @@ base
                             ("GIT_CONFIG_NOSYSTEM", "1"),
                         ],
                     );
+
+                    // Round 39: `--auto-update status` must work without stock `git` on `PATH`,
+                    // and symlinked `~/.gitconfig` / symlinked `$HOME` must match stock Git on
+                    // `includeIf "gitdir:./..."` and `includeIf "gitdir/i:~/..."`.
+                    let au_out = Command::new(zgit_bin())
+                        .args(["--auto-update", "status"])
+                        .env("PATH", "")
+                        .env("ZGIT_NO_STATS", "1")
+                        .env("ZGIT_NO_UPDATE_CHECK", "1")
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        au_out.status.code(),
+                        Some(0),
+                        "expected --auto-update status to succeed with empty PATH"
+                    );
+
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::symlink;
+                        let sym_box = miss_r.root.join("r39_sym_cfg");
+                        let dotfiles = sym_box.join("dotfiles");
+                        let dot_work_r = dotfiles.join("work/r");
+                        let home_dir = sym_box.join("home_dir");
+                        let home_work_r = home_dir.join("work/r");
+                        fs::create_dir_all(&dot_work_r).unwrap();
+                        fs::create_dir_all(&home_work_r).unwrap();
+                        let inc19 = sym_box.join("inc19.cfg");
+                        fs::write(&inc19, "[core]\n\tabbrev = 19\n").unwrap();
+                        fs::write(
+                            dotfiles.join("gitconfig"),
+                            format!(
+                                "[includeIf \"gitdir:./work/\"]\n\tpath = {}\n",
+                                inc19.display()
+                            ),
+                        )
+                        .unwrap();
+                        symlink(dotfiles.join("gitconfig"), home_dir.join(".gitconfig")).unwrap();
+                        for rdir in [&dot_work_r, &home_work_r] {
+                            git_in_ok(rdir, &["init", "-q"]);
+                            git_in_ok(rdir, &["config", "user.email", "t@example.com"]);
+                            git_in_ok(rdir, &["config", "user.name", "T"]);
+                            fs::write(rdir.join("f.txt"), b"x\n").unwrap();
+                            git_in_ok(rdir, &["add", "f.txt"]);
+                            git_in_ok(rdir, &["commit", "-q", "-m", "init"]);
+                            assert_dir_parity(
+                                rdir,
+                                &miss_r.cache,
+                                &["rev-parse", "--short", "HEAD"],
+                                &[
+                                    ("HOME", home_dir.to_str().unwrap()),
+                                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                                ],
+                            );
+                        }
+
+                        let sym_home = sym_box.join("sym_home");
+                        symlink(&home_dir, &sym_home).unwrap();
+                        fs::remove_file(home_dir.join(".gitconfig")).unwrap();
+                        fs::write(
+                            home_dir.join(".gitconfig"),
+                            format!(
+                                "[includeIf \"gitdir/i:~/Work/\"]\n\tpath = {}\n",
+                                inc19.display()
+                            ),
+                        )
+                        .unwrap();
+                        assert_dir_parity(
+                            &home_work_r,
+                            &miss_r.cache,
+                            &["rev-parse", "--short", "HEAD"],
+                            &[("HOME", sym_home.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")],
+                        );
+                        let _ = fs::remove_dir_all(&sym_box);
+                    }
                 }
             }
 

@@ -1775,7 +1775,7 @@ fn candidate_config_paths(git_bin: &Path, common: &Path) -> (Vec<PathBuf>, bool)
         if let Some(sys) = env::var_os("GIT_CONFIG_SYSTEM") {
             out.push(PathBuf::from(sys));
         } else {
-            missing_win_sys_etc = !super::push_system_config_paths(git_bin, &mut out);
+            missing_win_sys_etc = !super::push_unambiguous_system_config_paths(git_bin, &mut out);
         }
     }
     if let Some(gl) = env::var_os("GIT_CONFIG_GLOBAL") {
@@ -1969,10 +1969,10 @@ fn eval_simple_include_if_gitdir(
     }
     let exp_dir = if let Some(rest) = pat_str.strip_prefix("~/") {
         (!rest.is_empty() && !rest.starts_with('/')).then_some(())?;
-        user_home_dir()?.join(rest)
+        fs::canonicalize(user_home_dir()?).ok()?.join(rest)
     } else if let Some(rest) = pat_str.strip_prefix("./") {
         (!rest.is_empty() && !rest.starts_with('/')).then_some(())?;
-        base_file.parent()?.join(rest)
+        fs::canonicalize(base_file).ok()?.parent()?.join(rest)
     } else {
         (pat_str.starts_with('/') && pat_str.len() > 1).then(|| PathBuf::from(pat_str))?
     };
@@ -1980,7 +1980,11 @@ fn eval_simple_include_if_gitdir(
         p.to_str().map(|s| if s.ends_with('/') { s.to_string() } else { format!("{s}/") })
     };
     let exp_s = with_slash(&exp_dir)?;
-    if exp_dir.exists() && with_slash(&fs::canonicalize(&exp_dir).ok()?)? != exp_s {
+    let mut probe = exp_dir.as_path();
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    if fs::canonicalize(probe).ok()?.as_path() != probe {
         return None;
     }
     let gd_s = git_dir_canon.to_str()?;
