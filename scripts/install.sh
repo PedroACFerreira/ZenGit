@@ -62,6 +62,16 @@ case "$AUTO_UPDATE" in
   *) die2 "invalid --auto-update '$AUTO_UPDATE' (expected on or off)" ;;
 esac
 
+_REQ_TAG=""
+if [[ -n "${ZGIT_VERSION:-}" && "${ZGIT_VERSION}" != "latest" ]]; then
+  _REQ_VER="${ZGIT_VERSION#v}"
+  _SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
+  if [[ ! "$_REQ_VER" =~ $_SEMVER_RE ]] || [[ "$_REQ_VER" == *..* ]]; then
+    die2 "invalid ZGIT_VERSION '${ZGIT_VERSION}' (expected latest, or a version such as 0.1.0)"
+  fi
+  _REQ_TAG="v${_REQ_VER}"
+fi
+
 [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" && "$HOME" != *$'\n'* ]] || die2 "HOME must be set to a valid absolute user directory"
 [[ "$PREFIX" != "__ZGIT_DEFAULT_PREFIX__" ]] || PREFIX="$HOME/.local/bin"
 
@@ -214,7 +224,7 @@ fi
 is_zengit_cargo_toml() { [[ -f "$1" ]] && "$SYS_GREP" -q 'name = "zengit"' "$1" 2>/dev/null; }
 _SCRIPT_SRC="${BASH_SOURCE[0]:-}"
 REMOTE_BOOTSTRAP=0; SCRIPT_DIR=""; ROOT_DIR=""
-if [[ -z "$_SCRIPT_SRC" || ! -f "$_SCRIPT_SRC" ]]; then
+if [[ -n "${ZGIT_VERSION:-}" || -z "$_SCRIPT_SRC" || ! -f "$_SCRIPT_SRC" ]]; then
   REMOTE_BOOTSTRAP=1
 else
   SCRIPT_DIR="$(cd "$(dirname "$_SCRIPT_SRC")" && pwd)"; ROOT_DIR="$SCRIPT_DIR"
@@ -351,13 +361,6 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     mkdir -p -m 0700 "$SCRATCH_DIR"
     BOOTSTRAP_CLEANUP_DIR="$(mktemp -d "$SCRATCH_DIR/zgit-bootstrap.XXXXXX")"
     _FETCHED=0
-    _REQ_TAG=""
-    if [[ -n "${ZGIT_VERSION:-}" && "${ZGIT_VERSION}" != "latest" ]]; then
-      case "${ZGIT_VERSION}" in
-        *[!0-9A-Za-z._+-]*|*..*) die1 "invalid ZGIT_VERSION '${ZGIT_VERSION}'" ;;
-      esac
-      _REQ_TAG="v${ZGIT_VERSION#v}"
-    fi
     if [[ ${#_REL_TARGETS[@]} -gt 0 && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]] && can_http_download; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
       [[ -z "$_REQ_TAG" ]] || _REL_URL="https://github.com/${REPO_SLUG}/releases/download/${_REQ_TAG}"
@@ -465,8 +468,8 @@ PYZIP
       fi
     fi
     if [[ "$_FETCHED" -eq 0 ]]; then
-      if [[ -n "$_REQ_TAG" && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]]; then
-        die1 "prebuilt release archive for ${_REQ_TAG} is unavailable (set ZGIT_BUILD_FROM_SOURCE=1 to build tag from source)"
+      if [[ -n "$_REQ_TAG" && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]]; then
+        die1 "prebuilt release archive for ${_REQ_TAG} is unavailable (set ZGIT_BUILD_FROM_SOURCE=1 or pass --native to build tag from source)"
       fi
       echo "note: prebuilt release archive unavailable or skipped; building ZenGit from source ..." >&2
       command -v git >/dev/null 2>&1 || die1 "git is required to bootstrap ZenGit from source"

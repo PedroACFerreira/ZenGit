@@ -244,10 +244,10 @@ fn is_pipe_singleflight_eligible(args: &[OsString]) -> bool {
         let env_ok = env::current_dir().is_ok()
             && env::var_os("GIT_EXTERNAL_DIFF").is_none()
             && !any_git_trace_enabled();
-        let paged = args
+        let global_end = scan_sf_globals(args, None, false).unwrap_or(args.len());
+        let paged = args[..global_end]
             .iter()
             .map(|a| a.as_encoded_bytes())
-            .take_while(|&b| b != b"--")
             .any(|b| matches!(b, b"-p" | b"--paginate"));
         tty_ok && sig_ok && env_ok && !paged
     }
@@ -1072,14 +1072,8 @@ fn stamp_env_config(acc: &mut StampBuf, ctx: (&RepoStampInputs, &Path)) -> Optio
     Some(())
 }
 
-/// Returns whether `p` exists.
-fn hash_meta_full_into(acc: &mut StampBuf, p: &Path) -> bool {
-    let Ok(cm) = fs::symlink_metadata(p) else {
-        acc.push(0);
-        return false;
-    };
-    acc.push(1);
-    acc.note_change_time(&cm);
+fn push_meta_fields(acc: &mut StampBuf, cm: &fs::Metadata) {
+    acc.note_change_time(cm);
     acc.extend_from_slice(&cm.len().to_le_bytes());
     #[cfg(unix)]
     {
@@ -1092,15 +1086,45 @@ fn hash_meta_full_into(acc: &mut StampBuf, p: &Path) -> bool {
         }
     }
     #[cfg(not(unix))]
-    if let Some(ns) = mtime_nanos(&cm) {
+    if let Some(ns) = mtime_nanos(cm) {
         acc.extend_from_slice(&ns.to_le_bytes());
+    }
+}
+
+/// Returns whether `p` exists (without following symlinks).
+fn hash_meta_full_into(acc: &mut StampBuf, p: &Path) -> bool {
+    let Ok(cm) = fs::symlink_metadata(p) else {
+        acc.push(0);
+        return false;
+    };
+    acc.push(1);
+    push_meta_fields(acc, &cm);
+    true
+}
+
+/// Hashes `p` and, if `p` is a symlink (e.g. `git-new-workdir` or symlinked `.git/info/attributes`),
+/// also hashes the followed target metadata and change time because stock `git` follows `.git/` links.
+fn hash_git_meta_into(acc: &mut StampBuf, p: &Path) -> bool {
+    let Ok(cm) = fs::symlink_metadata(p) else {
+        acc.push(0);
+        return false;
+    };
+    acc.push(1);
+    push_meta_fields(acc, &cm);
+    if cm.file_type().is_symlink() {
+        if let Ok(tm) = fs::metadata(p) {
+            acc.push(1);
+            push_meta_fields(acc, &tm);
+        } else {
+            acc.push(0);
+        }
     }
     true
 }
 
 fn hash_small_file_contents_into(acc: &mut StampBuf, p: &Path, cap: usize) {
     let newest_before = acc.newest_secs;
-    if hash_meta_full_into(acc, p)
+    if hash_git_meta_into(acc, p)
         && let Ok(b) = read_bounded_regular_file(p, cap)
     {
         // Hashing the contents catches any edit, however recent, so file times need no 2 s margin.
@@ -1121,11 +1145,13 @@ fn hash_loose_refs_bounded(acc: &mut StampBuf, refs_root: &Path, rem: &mut usize
         dirs += 1;
         (dirs <= max_dirs).then_some(())?;
         for ent in fs::read_dir(&dir).ok()?.flatten() {
-            if ent.file_type().ok()?.is_dir() {
-                q.push_back(ent.path());
+            let ft = ent.file_type().ok()?;
+            let p = ent.path();
+            if ft.is_dir() || (ft.is_symlink() && fs::metadata(&p).is_ok_and(|m| m.is_dir())) {
+                q.push_back(p);
             } else {
                 *rem = rem.checked_sub(1)?;
-                files.push(ent.path());
+                files.push(p);
             }
         }
     }
@@ -1796,16 +1822,16 @@ fn compute_full_state_stamp_inner(
 
     hash_small_file_contents_into(&mut acc, &inp.wt.join(".gitmodules"), MAX_ATTRS);
     hash_small_file_contents_into(&mut acc, &gd.join("HEAD"), 512);
-    hash_meta_full_into(&mut acc, &gd.join("logs").join("HEAD"));
+    hash_git_meta_into(&mut acc, &gd.join("logs").join("HEAD"));
     let mut ref_budget = budget.max_loose_refs;
     hash_loose_refs_bounded(&mut acc, &common.join("refs"), &mut ref_budget)?;
     if common != gd {
         hash_loose_refs_bounded(&mut acc, &gd.join("refs"), &mut ref_budget)?;
-        hash_meta_full_into(&mut acc, &gd.join("info/attributes"));
-        hash_meta_full_into(&mut acc, &gd.join("reftable").join("tables.list"));
+        hash_git_meta_into(&mut acc, &gd.join("info/attributes"));
+        hash_git_meta_into(&mut acc, &gd.join("reftable").join("tables.list"));
     }
     for rel in COMMON_FILES.split_ascii_whitespace() {
-        hash_meta_full_into(&mut acc, &common.join(rel));
+        hash_git_meta_into(&mut acc, &common.join(rel));
     }
     for rel in &inp.probe_paths {
         hash_meta_full_into(&mut acc, &inp.start_dir.join(rel));
@@ -2446,4 +2472,72 @@ fn monotonic_nanos() -> u64 {
     }
     let ep = std::time::UNIX_EPOCH;
     std::time::SystemTime::now().duration_since(ep).map_or(0, |d| d.as_nanos() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_paginate_flag_ignores_subcommand_patch_flag() {
+        let to_args = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
+        let is_global_paged = |xs: &[&str]| {
+            let args = to_args(xs);
+            let end = scan_sf_globals(&args, None, false).unwrap_or(args.len());
+            args[..end]
+                .iter()
+                .map(|a| a.as_encoded_bytes())
+                .any(|b| matches!(b, b"-p" | b"--paginate"))
+        };
+        assert!(is_global_paged(&["-p", "diff"]));
+        assert!(is_global_paged(&["--paginate", "status"]));
+        assert!(!is_global_paged(&["diff", "-p"]));
+        assert!(!is_global_paged(&["grep", "-p", "needle"]));
+        assert!(!is_global_paged(&["-C", ".", "diff", "-p", "--", "f.txt"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_git_meta_and_refs_track_target_edits() {
+        use std::os::unix::fs::symlink;
+        let base = crate::sys::cache_root_dir()
+            .unwrap_or_else(env::temp_dir)
+            .join(format!("sf-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ext/remotes/origin")).unwrap();
+        fs::create_dir_all(base.join("refs")).unwrap();
+
+        let target_attrs = base.join("ext/attrs");
+        fs::write(&target_attrs, b"").unwrap();
+        let link_attrs = base.join("info_attributes");
+        symlink(&target_attrs, &link_attrs).unwrap();
+
+        let mut a1 = StampBuf::default();
+        assert!(hash_git_meta_into(&mut a1, &link_attrs));
+        fs::write(&target_attrs, b"*.txt -diff\n").unwrap();
+        let mut a2 = StampBuf::default();
+        assert!(hash_git_meta_into(&mut a2, &link_attrs));
+        assert_ne!(a1.buf, a2.buf, "editing symlinked git metadata target must alter stamp");
+        assert!(a2.newest_secs > 0, "followed target change time must be recorded");
+
+        // Symlinked ref directory (`git-new-workdir` layout) + cycle budget guard.
+        let main_ref = base.join("ext/remotes/origin/main");
+        fs::write(&main_ref, b"1111111111111111111111111111111111111111\n").unwrap();
+        symlink(base.join("ext/remotes"), base.join("refs/remotes")).unwrap();
+        let mut r1 = StampBuf::default();
+        let mut rem1 = 256usize;
+        assert!(hash_loose_refs_bounded(&mut r1, &base.join("refs"), &mut rem1).is_some());
+        fs::write(&main_ref, b"2222222222222222222222222222222222222222\n").unwrap();
+        let mut r2 = StampBuf::default();
+        let mut rem2 = 256usize;
+        assert!(hash_loose_refs_bounded(&mut r2, &base.join("refs"), &mut rem2).is_some());
+        assert_ne!(r1.buf, r2.buf, "updating ref inside symlinked refs/ subdir must alter stamp");
+
+        symlink(base.join("refs"), base.join("ext/remotes/loop")).unwrap();
+        let mut r_loop = StampBuf::default();
+        let mut rem_loop = 16usize;
+        assert!(hash_loose_refs_bounded(&mut r_loop, &base.join("refs"), &mut rem_loop).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

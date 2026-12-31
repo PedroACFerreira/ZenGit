@@ -3077,6 +3077,42 @@ base
                         &["show", "-s", "--format=%H", bad_c],
                         &[],
                     );
+
+                    // Round 35: `scripts/install.sh` strict `ZGIT_VERSION` validation + bootstrap dry-run.
+                    #[cfg(unix)]
+                    {
+                        let install_sh = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("scripts/install.sh");
+                        for bad_ver in ["v", ".", "0.1..2", "../0.1.0", "bogus"] {
+                            let st = Command::new("bash")
+                                .arg(&install_sh)
+                                .arg("--dry-run")
+                                .env("ZGIT_VERSION", bad_ver)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .unwrap();
+                            assert_eq!(
+                                st.code(),
+                                Some(2),
+                                "install.sh accepted invalid ZGIT_VERSION={bad_ver}"
+                            );
+                        }
+                        for ok_args in [&["--dry-run"][..], &["--native", "--dry-run"][..]] {
+                            let out = Command::new("bash")
+                                .arg(&install_sh)
+                                .args(ok_args)
+                                .env("ZGIT_VERSION", "0.1.6")
+                                .output()
+                                .unwrap();
+                            assert_eq!(out.status.code(), Some(0));
+                            let s = String::from_utf8_lossy(&out.stdout);
+                            assert!(
+                                s.contains("[dry-run] bootstrap ZenGit"),
+                                "expected remote bootstrap when ZGIT_VERSION=0.1.6 is set, got: {s}"
+                            );
+                        }
+                    }
                 }
             }
 
