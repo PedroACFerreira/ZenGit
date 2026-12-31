@@ -424,6 +424,9 @@ impl MappedIndex {
                 let same1 =
                     trees_same_on_path_set_memo(odb, &m_tree, &p1_tree, ps, &mut path_memo)?;
                 let next = if rel1 && same1 {
+                    if same0 {
+                        return None;
+                    }
                     p1c
                 } else if !rel0 && !rel1 && same0 && same1 {
                     terminated = true;

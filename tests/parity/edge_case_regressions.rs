@@ -2672,6 +2672,100 @@ fn round3_whole_repo_audit_regressions() {
                     .unwrap();
             }
 
+            // Round 27: `A..B -- <file>` merge simplification when `p0` is a deeper ancestor of `A`
+            // (not `A` itself) and both parents are TREESAME on `<file>`.
+            {
+                let sub_r = TempRepo::new("r27_treesame_anc_merge");
+                let fi = "\
+commit refs/heads/main
+mark :1
+committer T <t@e> 1700000100 +0000
+data 2
+B
+M 100644 inline f.txt
+data 5
+base
+
+commit refs/heads/release
+mark :2
+committer T <t@e> 1700000200 +0000
+data 2
+X
+from :1
+M 100644 inline other.txt
+data 3
+x1
+
+commit refs/heads/release
+mark :3
+committer T <t@e> 1700000300 +0000
+data 2
+N
+from :2
+M 100644 inline other.txt
+data 3
+x2
+
+commit refs/heads/side
+mark :4
+committer T <t@e> 1700000400 +0000
+data 3
+S1
+from :1
+M 100644 inline f.txt
+data 7
+NEEDLE
+
+commit refs/heads/side
+mark :5
+committer T <t@e> 1700000500 +0000
+data 3
+S2
+from :4
+M 100644 inline f.txt
+data 5
+base
+
+commit refs/heads/main
+mark :6
+committer T <t@e> 1700000600 +0000
+data 2
+M
+from :1
+merge :5
+M 100644 inline f.txt
+data 5
+base
+
+";
+                let mut child = Command::new(stock_git())
+                    .current_dir(&sub_r.root)
+                    .args(["fast-import", "--quiet"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                {
+                    use std::io::Write as _;
+                    child.stdin.take().unwrap().write_all(fi.as_bytes()).unwrap();
+                }
+                assert!(child.wait().unwrap().success());
+                git_in_ok(&sub_r.root, &["checkout", "-f", "main"]);
+                let _ = Command::new(zgit_bin())
+                    .current_dir(&sub_r.root)
+                    .env("ZGIT_CACHE_DIR", &sub_r.cache)
+                    .env("ZGIT_NO_STATS", "1")
+                    .env("ZGIT_NO_UPDATE_CHECK", "1")
+                    .args(["--rebuild-index"])
+                    .output()
+                    .unwrap();
+                for args in [
+                    &["log", "--format=%s", "release..main", "--", "f.txt"][..],
+                    &["log", "--format=%s", "-S", "NEEDLE", "release..main", "--", "f.txt"][..],
+                ] {
+                    assert_dir_parity(&sub_r.root, &sub_r.cache, args, &[]);
+                }
+            }
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

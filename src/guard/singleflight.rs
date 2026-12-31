@@ -1007,11 +1007,14 @@ fn stamp_config_entry(
     (section, sub, key, val): ConfigEntry<'_>,
     (inp, home): (&RepoStampInputs, &Path),
 ) -> Option<()> {
-    let wt_diff = inp.is_diff
-        && matches!(
-            inp.stamp_scope,
-            Some(StampScope::TrackedWorktreeOnly | StampScope::TrackedWorktreePlusAttrs)
-        );
+    let reads_wt = matches!(
+        inp.stamp_scope,
+        Some(
+            StampScope::TrackedWorktreeOnly
+                | StampScope::TrackedWorktreePlusAttrs
+                | StampScope::FullWorktreeWithUntracked
+        )
+    );
     match (section, sub.is_some(), key) {
         (b"include" | b"includeif", _, b"path") | (b"core", false, b"worktree") => None,
         (b"core", false, b"fsmonitor") => {
@@ -1040,7 +1043,7 @@ fn stamp_config_entry(
             val?.is_empty().then_some(())
         }
         (b"diff", false, b"submodule") if inp.is_diff => (val? == b"short").then_some(()),
-        (b"filter", true, b"clean" | b"process") if wt_diff => val?.is_empty().then_some(()),
+        (b"filter", true, b"clean" | b"process") if reads_wt => val?.is_empty().then_some(()),
         _ => Some(()),
     }
 }
