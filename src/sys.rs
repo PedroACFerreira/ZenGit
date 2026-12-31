@@ -475,7 +475,29 @@ pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
-    env_path("HOME").or_else(|| env_path("USERPROFILE")).filter(|p| p.is_absolute())
+    if let Some(h) = env_path("HOME").filter(|p| p.is_absolute()) {
+        return Some(h);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(mut hd) = env::var_os("HOMEDRIVE").filter(|s| !s.is_empty())
+            && let Some(hp) = env::var_os("HOMEPATH").filter(|s| !s.is_empty())
+        {
+            hd.push(&hp);
+            let p = PathBuf::from(hd);
+            let is_sys32 = ["SYSTEMROOT", "WINDIR"]
+                .into_iter()
+                .any(|k| env_path(k).is_some_and(|r| path_eq(&p, &r.join("System32"))));
+            if p.is_absolute() && !is_sys32 && p.is_dir() {
+                return Some(p);
+            }
+        }
+        env_path("USERPROFILE").filter(|p| p.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 #[cfg(unix)]

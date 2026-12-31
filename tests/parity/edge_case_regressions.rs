@@ -3251,6 +3251,19 @@ base
                             &["rev-parse", "--short", "HEAD"],
                             &[("HOME", sym_home.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")],
                         );
+
+                        // Round 42: Unix must ignore Windows `USERPROFILE` when `HOME` is empty/unset.
+                        fs::write(sym_box.join(".gitconfig"), "[core]\n\tabbrev = 18\n").unwrap();
+                        assert_dir_parity(
+                            &home_work_r,
+                            &miss_r.cache,
+                            &["rev-parse", "--short", "HEAD"],
+                            &[
+                                ("HOME", ""),
+                                ("USERPROFILE", sym_box.to_str().unwrap()),
+                                ("GIT_CONFIG_NOSYSTEM", "1"),
+                            ],
+                        );
                         let _ = fs::remove_dir_all(&sym_box);
                     }
                 }

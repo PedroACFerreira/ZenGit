@@ -95,7 +95,7 @@ fn append_setup_key_prefix(rk: &mut Vec<u8>, e: LogEnv<'_>, include_locale: bool
                 && kb != b"GIT_PAGER"
                 && !has_any_prefix(kb, "GIT_AUTHOR_ GIT_COMMITTER_");
             git_v
-                || flag_in(kb, "HOME USERPROFILE XDG_CONFIG_HOME LOCALAPPDATA")
+                || flag_in(kb, "HOME USERPROFILE HOMEDRIVE HOMEPATH XDG_CONFIG_HOME LOCALAPPDATA")
                 || (include_locale && flag_in(kb, "LC_ALL LC_MESSAGES LC_CTYPE LANG LANGUAGE"))
         })
         .collect();

@@ -256,8 +256,9 @@ impl RepoContext {
             "GIT_SHALLOW_FILE",
             "GIT_EXTERNAL_DIFF",
         ]) || has_invalid_git_bool_env()
-            || ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "HOME", "USERPROFILE"]
+            || ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "HOME"]
                 .into_iter()
+                .chain(cfg!(windows).then_some("USERPROFILE"))
                 .any(|k| {
                     env::var_os(k).is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute())
                 })
