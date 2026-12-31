@@ -2169,7 +2169,24 @@ fn round3_whole_repo_audit_regressions() {
             ] {
                 assert_dir_parity(&r.root, &r.cache, q, &[("PATH", &path_env)]);
             }
+
+            // Round 13: `:(optional)` + relative `core.attributesFile` from a subdirectory,
+            // quoted invalid escape `"a\q b" text`, and `diff.renames=copies` `--name-only`.
+            let rel_attr = r.root.join("rel_top_attrs");
+            fs::write(&rel_attr, b"\"a\\q b\" text\n").unwrap();
+            git_in_ok(&r.root, &["config", "core.attributesFile", ":(optional)rel_top_attrs"]);
+            git_in_ok(&r.root, &["config", "diff.renames", "copies"]);
+            let subdir = r.root.join("docs");
+            for q in [
+                &["log", "-3", "--format=%H", "-S", "nope_never_matches"][..],
+                &["diff", "--stat", "HEAD~1", "HEAD", "-S", "nope_never_matches"],
+                &["diff", "--name-only", "HEAD~1", "HEAD"],
+            ] {
+                assert_dir_parity(&subdir, &r.cache, q, &[("PATH", &path_env)]);
+            }
+            git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             git_in_ok(&r.root, &["config", "--unset", "core.attributesFile"]);
+            let _ = fs::remove_file(&rel_attr);
             let _ = fs::remove_file(&global_attr);
             let _ = fs::remove_dir_all(&bin_dir);
         }

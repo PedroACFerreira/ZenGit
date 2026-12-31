@@ -308,22 +308,27 @@ fn execute_indexed_walk(
 }
 
 fn git_at_least_2_35(git_bin: &Path) -> bool {
-    let mut cmd = Command::new(git_bin);
-    scrub_internal_zgit_env(&mut cmd);
-    let Ok(out) = cmd.arg("--version").stdin(Stdio::null()).output() else {
-        return false;
+    static CACHE: std::sync::OnceLock<(std::path::PathBuf, bool)> = std::sync::OnceLock::new();
+    let probe = |bin: &Path| {
+        let mut cmd = Command::new(bin);
+        scrub_internal_zgit_env(&mut cmd);
+        let Ok(out) = cmd.arg("--version").stdin(Stdio::null()).output() else {
+            return false;
+        };
+        let Ok(s) = std::str::from_utf8(&out.stdout) else {
+            return false;
+        };
+        let Some(rest) = s.trim().strip_prefix("git version ") else {
+            return false;
+        };
+        let mut nums = rest.split('.').map(|p| {
+            let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u32>().ok()
+        });
+        matches!((nums.next().flatten(), nums.next().flatten()), (Some(maj), Some(min)) if (maj, min) >= (2, 35))
     };
-    let Ok(s) = std::str::from_utf8(&out.stdout) else {
-        return false;
-    };
-    let Some(rest) = s.trim().strip_prefix("git version ") else {
-        return false;
-    };
-    let mut nums = rest.split('.').map(|p| {
-        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse::<u32>().ok()
-    });
-    matches!((nums.next().flatten(), nums.next().flatten()), (Some(maj), Some(min)) if (maj, min) >= (2, 35))
+    let (cached_bin, cached_ok) = CACHE.get_or_init(|| (git_bin.to_path_buf(), probe(git_bin)));
+    if cached_bin == git_bin { *cached_ok } else { probe(git_bin) }
 }
 
 fn compile_meta(

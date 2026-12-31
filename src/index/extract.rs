@@ -690,12 +690,36 @@ fn any_invalid_attr_tokens<'a>(toks: impl Iterator<Item = &'a [u8]>) -> bool {
 }
 
 #[inline]
+const fn is_git_attr_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+#[inline]
+fn trim_git_attr_blank(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if is_git_attr_blank(b) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if is_git_attr_blank(b) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
 pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool {
     buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf).split(|&b| b == b'\n').any(|raw| {
         if raw.len() >= 2040 {
             return true;
         }
-        let t = raw.trim_ascii();
+        let t = trim_git_attr_blank(raw);
         if t.is_empty() || t.starts_with(b"#") {
             return false;
         }
@@ -703,7 +727,7 @@ pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool
             return true;
         }
         if let Some(rest) = t.strip_prefix(b"[attr]") {
-            let mut toks = rest.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
+            let mut toks = rest.split(|&b| is_git_attr_blank(b)).filter(|s| !s.is_empty());
             return is_nested
                 || !toks.next().is_some_and(is_valid_git_attr_name)
                 || any_invalid_attr_tokens(toks);
@@ -712,16 +736,36 @@ pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool
             let mut i = 0usize;
             loop {
                 match after_q.get(i) {
-                    Some(b'\\') => i += 2,
-                    Some(b'"') => break &after_q[i + 1..],
+                    Some(b'\\') => match after_q.get(i + 1) {
+                        Some(b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"') => {
+                            i += 2;
+                        }
+                        Some(&d0 @ b'0'..=b'3') => match (after_q.get(i + 2), after_q.get(i + 3)) {
+                            (Some(&d1 @ b'0'..=b'7'), Some(&d2 @ b'0'..=b'7')) => {
+                                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                                if v == 0 || (i == 0 && v == b'!') {
+                                    return true;
+                                }
+                                i += 4;
+                            }
+                            _ => return true,
+                        },
+                        _ => return true,
+                    },
+                    Some(b'"') => {
+                        if after_q.get(i + 1).is_some_and(|&nb| !is_git_attr_blank(nb)) {
+                            return true;
+                        }
+                        break &after_q[i + 1..];
+                    }
                     Some(_) => i += 1,
                     None => return true,
                 }
             }
         } else {
-            &t[t.iter().position(u8::is_ascii_whitespace).unwrap_or(t.len())..]
+            &t[t.iter().position(|&b| is_git_attr_blank(b)).unwrap_or(t.len())..]
         };
-        any_invalid_attr_tokens(attrs_rest.split(u8::is_ascii_whitespace))
+        any_invalid_attr_tokens(attrs_rest.split(|&b| is_git_attr_blank(b)))
     })
 }
 
@@ -736,7 +780,7 @@ fn is_default_astextplain_ext(ext: &[u8]) -> bool {
 #[inline]
 pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
     buf.split(|&b| b == b'\n').any(|raw| {
-        let t = raw.trim_ascii();
+        let t = trim_git_attr_blank(raw);
         !t.is_empty()
             && !t.starts_with(b"#")
             && (t.starts_with(b"[attr]")
@@ -746,7 +790,7 @@ pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
 
 pub(super) fn gitattributes_has_custom_astextplain_or_macro(buf: &[u8]) -> bool {
     buf.split(|&b| b == b'\n').any(|raw| {
-        let t = raw.trim_ascii();
+        let t = trim_git_attr_blank(raw);
         if t.is_empty() || t.starts_with(b"#") {
             return false;
         }
@@ -756,7 +800,7 @@ pub(super) fn gitattributes_has_custom_astextplain_or_macro(buf: &[u8]) -> bool 
         if !t.windows(11).any(|w| w.eq_ignore_ascii_case(b"astextplain")) {
             return false;
         }
-        let Some(ws) = t.iter().position(u8::is_ascii_whitespace) else {
+        let Some(ws) = t.iter().position(|&b| is_git_attr_blank(b)) else {
             return true;
         };
         let (pat, attrs) = (&t[..ws], &t[ws..]);

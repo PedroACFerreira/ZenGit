@@ -391,7 +391,7 @@ pub fn cowarm_zengrep_repos(repo_dirs: &[PathBuf]) -> Option<usize> {
         && raw_tmp.components().count() >= 4
         && home_dir.as_deref() != Some(raw_tmp.as_path()))
     .then_some(raw_tmp);
-    let tc = st.as_ref().and_then(|p| fs::canonicalize(p).ok());
+    let tc = st.as_ref().and_then(|p| fs::canonicalize(p).ok()).map(crate::sys::strip_win_verbatim);
     let eligible: Vec<&Path> = repo_dirs
         .iter()
         .map(PathBuf::as_path)

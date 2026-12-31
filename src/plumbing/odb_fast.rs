@@ -1552,13 +1552,15 @@ fn render_tree_diff_names(
         }
     }
 
-    let copy_limit_may_warn = repo.cfg.renames_copies && adds > 0 && {
+    let copy_may_warn = repo.cfg.renames_copies && adds > 0 && {
         // 400 is the Git `< 2.34` default (newer: 1000): defer whenever any Git could warn.
         let lim = repo.cfg.rename_limit.and_then(Result::ok).unwrap_or(400);
-        lim <= 0 || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
+        lim <= 0
+            || adds.saturating_mul(changes.len()) > (lim as usize).saturating_mul(lim as usize)
+            || repo.has_warn_worktree_gitattributes()
     };
     let rename_may_change = (adds > 0 && dels > 0)
-        || if !name_status { copy_limit_may_warn } else { repo.cfg.renames_copies && adds > 0 };
+        || if !name_status { copy_may_warn } else { repo.cfg.renames_copies && adds > 0 };
     if !ignore_renames && rename_may_change {
         return None;
     }

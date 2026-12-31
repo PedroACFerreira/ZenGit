@@ -126,8 +126,18 @@ fn append_setup_key_prefix(rk: &mut Vec<u8>, e: LogEnv<'_>, include_locale: bool
     for sp in repo.system_attributes_paths() {
         push_meta_stamp(rk, sp);
     }
-    for p in [&repo.cfg.attributes_file, &repo.cfg.mailmap_file].into_iter().flatten() {
-        push_meta_stamp(rk, &if p.is_absolute() { p.clone() } else { repo.work_base.join(p) });
+    if let Some(af) = &repo.cfg.attributes_file {
+        push_meta_stamp(rk, &if af.is_absolute() { af.clone() } else { wt_root.join(af) });
+    }
+    if let Some(mf) = &repo.cfg.mailmap_file {
+        if mf.is_absolute() {
+            push_meta_stamp(rk, mf);
+        } else {
+            push_meta_stamp(rk, &wt_root.join(mf));
+            if wt_root != repo.work_base.as_path() {
+                push_meta_stamp(rk, &repo.work_base.join(mf));
+            }
+        }
     }
     rk.extend_from_slice(&(odb::count_usable_object_dirs(cd) as u64).to_le_bytes());
 }

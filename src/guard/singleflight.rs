@@ -1753,8 +1753,7 @@ fn compute_full_state_stamp_inner(
         SYSTEM_CONFIGS.split_ascii_whitespace().map(PathBuf::from).collect();
     // `git` built with its own prefix (Nix, pkgsrc, Git for Windows) reads that prefix's `etc`.
     push_system_config_paths(&inp.git_bin, &mut system);
-    if let Ok(real_bin) = fs::canonicalize(&inp.git_bin) {
-        let real_bin = crate::sys::strip_win_verbatim(real_bin);
+    if let Some(real_bin) = crate::index::cached_canonical_git_bin(&inp.git_bin) {
         push_system_config_paths(&real_bin, &mut system);
     }
     system.sort_unstable();

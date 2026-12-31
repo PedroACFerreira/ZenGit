@@ -31,7 +31,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
 pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
 pub(super) const FP_MAGIC: &[u8; 8] = b"ZGITFPV1";
-pub const FORMAT_VERSION: u32 = 42;
+pub const FORMAT_VERSION: u32 = 43;
 pub(super) const HEADER_LEN: usize = 80;
 pub(super) const TS34_MASK: u64 = (1u64 << 34) - 1;
 pub(super) const GEN_MAX: u32 = (1u32 << 30) - 1;
@@ -176,32 +176,60 @@ pub(super) fn try_ficlone(src: &mut std::fs::File, dst: &mut std::fs::File) -> b
     }
 }
 
+pub(crate) fn cached_canonical_git_bin(git_bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    static CACHE: std::sync::OnceLock<(std::path::PathBuf, Option<std::path::PathBuf>)> =
+        std::sync::OnceLock::new();
+    let compute = |p: &std::path::Path| {
+        #[cfg(not(windows))]
+        if !p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        let clean = crate::sys::strip_win_verbatim(p.to_path_buf());
+        std::fs::canonicalize(&clean)
+            .ok()
+            .map(crate::sys::strip_win_verbatim)
+            .filter(|c| c != &clean)
+    };
+    let (cached_in, cached_out) = CACHE.get_or_init(|| (git_bin.to_path_buf(), compute(git_bin)));
+    if cached_in == git_bin { cached_out.clone() } else { compute(git_bin) }
+}
+
 pub(super) fn push_system_config_paths(
     git_bin: &std::path::Path,
     out: &mut Vec<std::path::PathBuf>,
 ) -> bool {
     #[cfg(not(windows))]
     {
-        out.push(std::path::PathBuf::from("/etc/gitconfig"));
-        if let Some(prefix) = git_bin
-            .parent()
-            .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
-            .and_then(std::path::Path::parent)
-            .filter(|p| !matches!(p.to_str(), Some("" | "/" | "/usr")))
-        {
-            out.push(prefix.join("etc/gitconfig"));
+        let mut push_unique = |p: std::path::PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        push_unique(std::path::PathBuf::from("/etc/gitconfig"));
+        let canon = cached_canonical_git_bin(git_bin);
+        for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+            if let Some(prefix) = bin
+                .parent()
+                .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
+                .and_then(std::path::Path::parent)
+                .filter(|p| !matches!(p.to_str(), Some("" | "/" | "/usr")))
+            {
+                push_unique(prefix.join("etc/gitconfig"));
+            }
         }
         #[cfg(target_os = "macos")]
         {
             for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
-                out.push(std::path::PathBuf::from(p));
+                push_unique(std::path::PathBuf::from(p));
             }
-            if git_bin == std::path::Path::new("/usr/bin/git") {
+            if git_bin == std::path::Path::new("/usr/bin/git")
+                || canon.as_deref() == Some(std::path::Path::new("/usr/bin/git"))
+            {
                 for p in [
                     "/Library/Developer/CommandLineTools/usr/etc/gitconfig",
                     "/Applications/Xcode.app/Contents/Developer/usr/etc/gitconfig",
                 ] {
-                    out.push(std::path::PathBuf::from(p));
+                    push_unique(std::path::PathBuf::from(p));
                 }
             }
         }
@@ -217,10 +245,7 @@ pub(super) fn push_system_config_paths(
         }
         let mut found_etc = false;
         let git_bin_clean = crate::sys::strip_win_verbatim(git_bin.to_path_buf());
-        let canon = std::fs::canonicalize(&git_bin_clean)
-            .ok()
-            .map(crate::sys::strip_win_verbatim)
-            .filter(|c| c != &git_bin_clean);
+        let canon = cached_canonical_git_bin(git_bin);
         for bin in [Some(git_bin_clean.as_path()), canon.as_deref()].into_iter().flatten() {
             if let Some(p1) = bin.parent().and_then(std::path::Path::parent) {
                 for p in [

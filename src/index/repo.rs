@@ -198,11 +198,13 @@ pub struct RepoContext {
     pub cfg: ConfigFacts,
     extra_cfg: ExtraConfigFacts,
     pub packed_refs: Arc<PackedRefsCache>,
-    system_gitattributes: Vec<PathBuf>,
+    git_bin: PathBuf,
+    system_gitattributes_cache: OnceLock<Vec<PathBuf>>,
     ambiguous_head_loose: bool,
     fp_cache: OnceLock<Option<(u32, u32)>>,
     warn_wt_gitattr_cache: OnceLock<bool>,
     live_astextplain_cache: OnceLock<bool>,
+    heavy_dir_history_cache: OnceLock<bool>,
 }
 
 impl RepoContext {
@@ -471,21 +473,6 @@ impl RepoContext {
             (pr, hd, ambig)
         };
 
-        let mut sys_cfg_paths = Vec::new();
-        super::push_system_config_paths(git_bin, &mut sys_cfg_paths);
-        if let Ok(real_bin) = fs::canonicalize(git_bin)
-            && real_bin != git_bin
-        {
-            super::push_system_config_paths(&real_bin, &mut sys_cfg_paths);
-        }
-        let mut system_gitattributes = Vec::with_capacity(sys_cfg_paths.len());
-        for p in sys_cfg_paths {
-            let ga = p.with_file_name("gitattributes");
-            if !system_gitattributes.contains(&ga) {
-                system_gitattributes.push(ga);
-            }
-        }
-
         Some(Self {
             work_base: canon_base,
             worktree_root,
@@ -495,11 +482,13 @@ impl RepoContext {
             cfg,
             extra_cfg,
             packed_refs,
-            system_gitattributes,
+            git_bin: git_bin.to_path_buf(),
+            system_gitattributes_cache: OnceLock::new(),
             ambiguous_head_loose,
             fp_cache: OnceLock::new(),
             warn_wt_gitattr_cache: OnceLock::new(),
             live_astextplain_cache: OnceLock::new(),
+            heavy_dir_history_cache: OnceLock::new(),
         })
     }
 
@@ -710,6 +699,10 @@ impl RepoContext {
     }
 
     fn history_may_touch_heavy_dir(&self) -> bool {
+        *self.heavy_dir_history_cache.get_or_init(|| self.compute_history_may_touch_heavy_dir())
+    }
+
+    fn compute_history_may_touch_heavy_dir(&self) -> bool {
         if self.common_git_dir.join("shallow").exists() {
             return true;
         }
@@ -855,7 +848,7 @@ impl RepoContext {
             check(&self.common_git_dir.join("info/attributes"), false)
                 || check(&self.git_dir.join("info/attributes"), false)
                 || self.global_attributes_path().is_some_and(|p| check(&p, false))
-                || self.system_gitattributes.iter().any(|p| check(p, false))
+                || self.system_attributes_paths().iter().any(|p| check(p, false))
                 || wt_root.is_some_and(|wt| check_in_tree(&wt.join(".gitattributes"), false))
                 || self.any_dircache_gitattributes(|wt_file| {
                     check_dircache_tracked_attr_path(wt_file, 2 * 1024 * 1024, |b| {
@@ -940,7 +933,7 @@ impl RepoContext {
             check(&self.common_git_dir.join("info/attributes"))
                 || check(&self.git_dir.join("info/attributes"))
                 || self.global_attributes_path().is_some_and(|p| check(&p))
-                || self.system_gitattributes.iter().any(|p| check_sys(p))
+                || self.system_attributes_paths().iter().any(|p| check_sys(p))
                 || self
                     .effective_worktree_dir()
                     .is_some_and(|wt| check_in_tree(&wt.join(".gitattributes")))
@@ -955,16 +948,36 @@ impl RepoContext {
         })
     }
 
-    #[inline]
     pub(crate) fn system_attributes_paths(&self) -> &[PathBuf] {
-        &self.system_gitattributes
+        self.system_gitattributes_cache.get_or_init(|| {
+            let mut sys_cfg_paths = Vec::new();
+            super::push_system_config_paths(&self.git_bin, &mut sys_cfg_paths);
+            if let Some(real_bin) = super::cached_canonical_git_bin(&self.git_bin) {
+                super::push_system_config_paths(&real_bin, &mut sys_cfg_paths);
+            }
+            let mut out = Vec::with_capacity(sys_cfg_paths.len());
+            for p in sys_cfg_paths {
+                let ga = p.with_file_name("gitattributes");
+                if !out.contains(&ga) {
+                    out.push(ga);
+                }
+            }
+            out
+        })
     }
 
     pub(crate) fn global_attributes_path(&self) -> Option<PathBuf> {
         match self.cfg.attributes_file {
-            Some(ref af) => {
-                Some(if af.is_absolute() { af.clone() } else { self.work_base.join(af) })
-            }
+            Some(ref af) => Some(if af.is_absolute() {
+                af.clone()
+            } else {
+                let base = if self.cfg.is_bare {
+                    &self.work_base
+                } else {
+                    self.worktree_root.as_deref().unwrap_or(&self.work_base)
+                };
+                base.join(af)
+            }),
             None => env::var_os("XDG_CONFIG_HOME")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
@@ -1190,7 +1203,7 @@ impl RepoContext {
         let risky_in_tree = |p: &Path, nested: bool| {
             p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) || risky(p, nested)
         };
-        let system_risky = || self.system_gitattributes.iter().any(|p| risky(p, false));
+        let system_risky = || self.system_attributes_paths().iter().any(|p| risky(p, false));
         if checked_dirs.insert(Vec::new())
             && (self.extra_cfg.has_attr_tree
                 || env::var_os("GIT_ATTR_SOURCE").is_some()
@@ -2271,5 +2284,10 @@ mod tests {
         assert!(path_touches_heavy_dir(b"apps/web/.VENV/bin/py"));
         assert!(!path_touches_heavy_dir(b"src/target.rs"));
         assert!(!path_touches_heavy_dir(b"node_modules"));
+        assert!(gitattributes_has_warn_syntax(b"\"a\\q b\" text\n", false));
+        assert!(gitattributes_has_warn_syntax(b"\"\\041neg\" text\n", false));
+        assert!(gitattributes_has_warn_syntax(b"\"foo\"bar text\n", false));
+        assert!(gitattributes_has_warn_syntax(b"*.c te\x0cxt\n", false));
+        assert!(!gitattributes_has_warn_syntax(b"\"a\\t b\" text\n", false));
     }
 }
