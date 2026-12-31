@@ -2800,6 +2800,7 @@ base
                     "[column]\n\tui = never\n\ttag = row\n",
                     "[column]\n\tui = always,plain\n",
                     "[column]\n\tui = nocolumn\n",
+                    "[column]\n\ttag = \"never\\tplain\"\n",
                 ] {
                     let mut buf = orig_cfg.clone();
                     buf.extend_from_slice(snippet.as_bytes());
@@ -2844,9 +2845,17 @@ base
                     &["log", "--format=%s", "--since=202401011200"][..],
                     &["log", "--format=%s", "--until=9999999999"][..],
                     &["log", "--format=%s", "--since=@9999999999"][..],
+                    &["grep", "ABSENT_TOKEN_99999", "HEAD", "HEAD~1", "-n"][..],
+                    &["grep", "HEAD", "-e", "ABSENT_TOKEN_99999"][..],
                 ] {
                     assert_dir_parity(&sub_r.root, &sub_r.cache, args, &[]);
                 }
+                assert_dir_parity(
+                    &sub_r.root,
+                    &sub_r.cache,
+                    &["status", "--short"],
+                    &[("ZGIT_PIPE_STALL_SECS", "9223372036854775807")],
+                );
             }
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);

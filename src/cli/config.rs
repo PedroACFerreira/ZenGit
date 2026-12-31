@@ -851,11 +851,11 @@ fn is_valid_color_val(val: &[u8]) -> bool {
     is_valid_git_bool(val) || matches!(val, b"always" | b"never" | b"auto")
 }
 
-/// Parses Git's case-sensitive `column.*` syntax (`column.c:parse_column_config`).
+/// Parses Git's case-sensitive `column.*` syntax (`column.c:parse_column_config`, delimiter `" ,"`).
 #[inline]
 fn parse_git_column_delta(val_raw: &[u8]) -> Result<ColDelta, ()> {
     let (mut en, mut lay) = (0u8, 0u8);
-    for tok in val_raw.split(|&b| b == b',' || b.is_ascii_whitespace()).filter(|t| !t.is_empty()) {
+    for tok in val_raw.split(|&b| matches!(b, b',' | b' ')).filter(|t| !t.is_empty()) {
         match tok {
             b"never" => en = 1,
             b"auto" => en = 2,

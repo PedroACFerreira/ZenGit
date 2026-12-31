@@ -353,6 +353,11 @@ pub(super) fn try_accel_git_grep(
             i += 1;
             continue;
         }
+        // `builtin/grep.c` uses `PARSE_OPT_STOP_AT_NON_OPTION`: flags after positional
+        // arguments are fatal in stock Git and must not be reordered before the pattern.
+        if !pos_rel_indices.is_empty() {
+            return None;
+        }
         if flag_in(b, UNSUP_GREP) || has_any_prefix(b, "-f -O --open-files-in-pager=") {
             return None;
         }

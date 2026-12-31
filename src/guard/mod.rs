@@ -537,7 +537,7 @@ pub(super) fn configured_timeout() -> Option<Duration> {
         return None;
     }
     let secs: u64 = env::var_os("ZGIT_PIPE_STALL_SECS")?.to_string_lossy().trim().parse().ok()?;
-    (secs > 0).then(|| Duration::from_secs(secs))
+    (secs > 0).then(|| Duration::from_secs(secs.min(315_360_000)))
 }
 
 pub fn run_git_supervised(git_bin: &Path, args: &[OsString], sin: Option<&[u8]>) -> i32 {
@@ -703,7 +703,7 @@ fn supervise(
     (pid, own_pgrp, parent, stall): SupCfg,
     mut in_sin: InlineStdin<'_>,
 ) -> i32 {
-    let (mut deadline, mut moved) = (stall.map(|d| Instant::now() + d), (0, 0));
+    let (mut deadline, mut moved) = (stall.and_then(|d| Instant::now().checked_add(d)), (0, 0));
     let mut orphan = (parent == ParentWatch::AlreadyDead).then(|| OrphanOutput::new(pid as u32));
     #[cfg(target_os = "linux")]
     let child_pidfd = unsafe {
@@ -765,7 +765,7 @@ fn supervise(
             let now = (queued, proc_cpu_and_io(pid as u32));
             if now != moved || has_running_helper(pid as u32) || proc_in_disk_sleep(pid as u32) {
                 moved = now;
-                deadline = Some(Instant::now() + limit);
+                deadline = Instant::now().checked_add(limit);
             }
         }
         if orphan.is_none()
@@ -940,10 +940,10 @@ pub(super) fn run_watched(
                 return 127;
             }
         }
-        let Some(limit) = timeout else {
+        let Some(deadline) = timeout.and_then(|limit| Instant::now().checked_add(limit)) else {
             return child.wait().map_or(1, propagate_exit_status);
         };
-        let (deadline, mut backoff_ms) = (Instant::now() + limit, 1u64);
+        let mut backoff_ms = 1u64;
         loop {
             match child.try_wait() {
                 Ok(Some(st)) => return propagate_exit_status(st),
