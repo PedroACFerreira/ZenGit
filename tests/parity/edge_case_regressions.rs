@@ -3112,6 +3112,23 @@ base
                                 "expected remote bootstrap when ZGIT_VERSION=0.1.6 is set, got: {s}"
                             );
                         }
+                        let custom_tgt = miss_r.root.join("custom-cargo-target");
+                        let out = Command::new("bash")
+                            .arg(&install_sh)
+                            .args(["--native", "--dry-run"])
+                            .env_remove("ZGIT_VERSION")
+                            .env("CARGO_TARGET_DIR", &custom_tgt)
+                            .env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")
+                            .output()
+                            .unwrap();
+                        assert_eq!(out.status.code(), Some(0));
+                        let s = String::from_utf8_lossy(&out.stdout);
+                        let exp_bin = custom_tgt.join("x86_64-unknown-linux-gnu/release/zgit");
+                        assert!(
+                            s.contains(&format!("--target-dir {}", custom_tgt.display()))
+                                && s.contains(&exp_bin.display().to_string()),
+                            "expected install.sh to honor CARGO_TARGET_DIR + CARGO_BUILD_TARGET, got: {s}"
+                        );
                     }
                 }
             }

@@ -341,11 +341,11 @@ param(
                 if ($prevFlags) { $env:RUSTFLAGS = "$prevFlags -C target-cpu=native" }
                 else { $env:RUSTFLAGS = '-C target-cpu=native' }
             }
-            $args = @('build', '--release')
-            if (Test-Path -LiteralPath (Join-Path $Root 'Cargo.lock')) { $args += '--locked' }
-            Invoke-Cargo $args
             $out = @($env:CARGO_TARGET_DIR, $env:CARGO_BUILD_TARGET_DIR, 'target' | Where-Object { $_ })[0]
             if (-not [IO.Path]::IsPathRooted($out)) { $out = Join-Path $Root $out }
+            $args = @('build', '--release', '--target-dir', $out)
+            if (Test-Path -LiteralPath (Join-Path $Root 'Cargo.lock')) { $args += '--locked' }
+            Invoke-Cargo $args
             if ($env:CARGO_BUILD_TARGET) { $out = Join-Path $out $env:CARGO_BUILD_TARGET }
             Join-Path $out 'release'
         } finally {

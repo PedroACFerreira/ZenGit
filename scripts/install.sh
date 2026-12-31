@@ -494,9 +494,13 @@ fi
 
 if [[ -n "$ZGIT_SRC_BIN" && "$DRY_RUN" -eq 1 ]]; then :
 elif [[ -n "$ROOT_DIR" ]] && is_zengit_cargo_toml "$ROOT_DIR/Cargo.toml"; then
-  if [[ "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" && -x "$ROOT_DIR/target/release/zgit${EXE_EXT}" ]] && [[ -z "$(find "$ROOT_DIR/src" "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock" -newer "$ROOT_DIR/target/release/zgit${EXE_EXT}" 2>/dev/null)" ]] && "$ROOT_DIR/target/release/zgit${EXE_EXT}" --zgit-version >/dev/null 2>&1; then
-    echo "[1/3] Using up-to-date release binary in $ROOT_DIR/target/release ..."
-    ZGIT_SRC_BIN="$ROOT_DIR/target/release/zgit${EXE_EXT}"
+  _TGT_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT_DIR/target}}"
+  [[ "$_TGT_DIR" == /* ]] || _TGT_DIR="$(pwd)/$_TGT_DIR"
+  _REL_DIR="$_TGT_DIR/release"
+  [[ -z "${CARGO_BUILD_TARGET:-}" ]] || _REL_DIR="$_TGT_DIR/${CARGO_BUILD_TARGET}/release"
+  if [[ "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" && -x "$_REL_DIR/zgit${EXE_EXT}" ]] && [[ -z "$(find "$ROOT_DIR/src" "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock" -newer "$_REL_DIR/zgit${EXE_EXT}" 2>/dev/null)" ]] && "$_REL_DIR/zgit${EXE_EXT}" --zgit-version >/dev/null 2>&1; then
+    echo "[1/3] Using up-to-date release binary in $_REL_DIR ..."
+    ZGIT_SRC_BIN="$_REL_DIR/zgit${EXE_EXT}"
   else
     command -v cargo >/dev/null 2>&1 || die1 "cargo not found on PATH (install Rust 1.89+ via https://rustup.rs or use a prebuilt release archive)"
     run mkdir -p "$SCRATCH_DIR"
@@ -504,11 +508,18 @@ elif [[ -n "$ROOT_DIR" ]] && is_zengit_cargo_toml "$ROOT_DIR/Cargo.toml"; then
     EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"; [[ "$NATIVE_CPU" -eq 0 ]] || EXTRA_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-C target-cpu=native"
     echo "[1/3] Building ZenGit (release LTO) ..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --release)"
+      echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --target-dir $_TGT_DIR --release)"
     else
-      (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --release)
+      (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --target-dir "$_TGT_DIR" --release)
+      if [[ -z "${CARGO_BUILD_TARGET:-}" ]]; then
+        for _cand in "$_TGT_DIR"/*/release/"zgit${EXE_EXT}"; do
+          if [[ -x "$_cand" && ( ! -x "$_REL_DIR/zgit${EXE_EXT}" || "$_cand" -nt "$_REL_DIR/zgit${EXE_EXT}" ) ]]; then
+            _REL_DIR="${_cand%/*}"
+          fi
+        done
+      fi
     fi
-    ZGIT_SRC_BIN="$ROOT_DIR/target/release/zgit${EXE_EXT}"
+    ZGIT_SRC_BIN="$_REL_DIR/zgit${EXE_EXT}"
   fi
 elif [[ -f "$ROOT_DIR/zgit.exe" ]]; then
   EXE_EXT=".exe"; ZGIT_SRC_BIN="$ROOT_DIR/zgit.exe"
