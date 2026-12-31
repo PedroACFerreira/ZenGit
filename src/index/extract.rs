@@ -713,58 +713,98 @@ fn trim_git_attr_blank(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn unquote_gitattr_pattern(after_q: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut out = Vec::with_capacity(after_q.len());
+    let mut i = 0usize;
+    loop {
+        match after_q.get(i)? {
+            b'\\' => match after_q.get(i + 1)? {
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                &c @ (b'\\' | b'"') => {
+                    out.push(c);
+                    i += 2;
+                }
+                &d0 @ b'0'..=b'3' => match (after_q.get(i + 2), after_q.get(i + 3)) {
+                    (Some(&d1 @ b'0'..=b'7'), Some(&d2 @ b'0'..=b'7')) => {
+                        let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                        if v == 0 {
+                            return None;
+                        }
+                        out.push(v);
+                        i += 4;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            b'"' => {
+                if after_q.get(i + 1).is_some_and(|&nb| !is_git_attr_blank(nb)) {
+                    return None;
+                }
+                return Some((out, &after_q[i + 1..]));
+            }
+            &c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+}
+
 #[inline]
 pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool {
     buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf).split(|&b| b == b'\n').any(|raw| {
-        if raw.len() >= 2040 {
+        if raw.len() >= 2047 {
             return true;
         }
         let t = trim_git_attr_blank(raw);
         if t.is_empty() || t.starts_with(b"#") {
             return false;
         }
-        if t.starts_with(b"!") || t.starts_with(b"\"!") {
+        let (pat_cow, attrs_rest) = if let Some(after_q) = t.strip_prefix(b"\"") {
+            let Some((unq, rest)) = unquote_gitattr_pattern(after_q) else {
+                return true;
+            };
+            (std::borrow::Cow::Owned(unq), rest)
+        } else {
+            let ws = t.iter().position(|&b| is_git_attr_blank(b)).unwrap_or(t.len());
+            (std::borrow::Cow::Borrowed(&t[..ws]), &t[ws..])
+        };
+        if pat_cow.is_empty() || pat_cow.starts_with(b"!") {
             return true;
         }
-        if let Some(rest) = t.strip_prefix(b"[attr]") {
-            let mut toks = rest.split(|&b| is_git_attr_blank(b)).filter(|s| !s.is_empty());
+        if let Some(macro_name) = pat_cow.strip_prefix(b"[attr]") {
             return is_nested
-                || !toks.next().is_some_and(is_valid_git_attr_name)
-                || any_invalid_attr_tokens(toks);
+                || !is_valid_git_attr_name(macro_name)
+                || any_invalid_attr_tokens(attrs_rest.split(|&b| is_git_attr_blank(b)));
         }
-        let attrs_rest = if let Some(after_q) = t.strip_prefix(b"\"") {
-            let mut i = 0usize;
-            loop {
-                match after_q.get(i) {
-                    Some(b'\\') => match after_q.get(i + 1) {
-                        Some(b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"') => {
-                            i += 2;
-                        }
-                        Some(&d0 @ b'0'..=b'3') => match (after_q.get(i + 2), after_q.get(i + 3)) {
-                            (Some(&d1 @ b'0'..=b'7'), Some(&d2 @ b'0'..=b'7')) => {
-                                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                                if v == 0 || (i == 0 && v == b'!') {
-                                    return true;
-                                }
-                                i += 4;
-                            }
-                            _ => return true,
-                        },
-                        _ => return true,
-                    },
-                    Some(b'"') => {
-                        if after_q.get(i + 1).is_some_and(|&nb| !is_git_attr_blank(nb)) {
-                            return true;
-                        }
-                        break &after_q[i + 1..];
-                    }
-                    Some(_) => i += 1,
-                    None => return true,
-                }
-            }
-        } else {
-            &t[t.iter().position(|&b| is_git_attr_blank(b)).unwrap_or(t.len())..]
-        };
         any_invalid_attr_tokens(attrs_rest.split(|&b| is_git_attr_blank(b)))
     })
 }
@@ -781,10 +821,15 @@ fn is_default_astextplain_ext(ext: &[u8]) -> bool {
 pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
     buf.split(|&b| b == b'\n').any(|raw| {
         let t = trim_git_attr_blank(raw);
-        !t.is_empty()
-            && !t.starts_with(b"#")
-            && (t.starts_with(b"[attr]")
-                || t.windows(11).any(|w| w.eq_ignore_ascii_case(b"astextplain")))
+        if t.is_empty() || t.starts_with(b"#") {
+            return false;
+        }
+        let quoted_macro = t.strip_prefix(b"\"").is_some_and(|aq| {
+            unquote_gitattr_pattern(aq).is_none_or(|(unq, _)| unq.starts_with(b"[attr]"))
+        });
+        quoted_macro
+            || t.starts_with(b"[attr]")
+            || t.windows(11).any(|w| w.eq_ignore_ascii_case(b"astextplain"))
     })
 }
 

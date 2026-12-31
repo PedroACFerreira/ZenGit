@@ -953,10 +953,24 @@ fn parse_config_value(it: &mut Peekable<impl Iterator<Item = u8>>) -> Option<Vec
 fn resolve_config_path(base: &Path, home: &Path, val: &[u8]) -> Option<PathBuf> {
     let in_home =
         val.strip_prefix(b"~/").or_else(|| val.strip_prefix(b"~\\").filter(|_| cfg!(windows)));
-    let (dir, rel) = in_home.map_or((base, val), |rest| (home, rest));
-    let plain = !rel.is_empty() && !has_any_prefix(rel, "~ %( :(");
-    (plain && (in_home.is_none() || !rel.starts_with(b"/"))).then_some(())?;
-    Some(dir.join(crate::sys::path_from_os_bytes(rel)?))
+    if let Some(mut rest) = in_home {
+        while let Some((&b, tail)) = rest.split_first() {
+            if b == b'/' || (cfg!(windows) && b == b'\\') {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        (!rest.is_empty() && !has_any_prefix(rest, "~ %( :(")).then_some(())?;
+        let rel = crate::sys::path_from_os_bytes(rest)?;
+        if rel.is_absolute() || rel.has_root() {
+            return None;
+        }
+        return Some(home.join(rel));
+    }
+    let plain = !val.is_empty() && !has_any_prefix(val, "~ %( :(");
+    plain.then_some(())?;
+    Some(base.join(crate::sys::path_from_os_bytes(val)?))
 }
 
 /// Contents of `p`, empty when it does not exist, `None` when it cannot be read in full.
@@ -1745,17 +1759,17 @@ fn compute_full_state_stamp_inner(
 
     let mut acc = StampBuf::default();
     let home = crate::sys::user_home_dir()?;
-    let xdg = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("git");
+    let xdg = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            p.is_absolute().then(|| p.join("git"))?
+        }
+        None => home.join(".config").join("git"),
+    };
     let mut system: Vec<PathBuf> =
         SYSTEM_CONFIGS.split_ascii_whitespace().map(PathBuf::from).collect();
     // `git` built with its own prefix (Nix, pkgsrc, Git for Windows) reads that prefix's `etc`.
     push_system_config_paths(&inp.git_bin, &mut system);
-    if let Some(real_bin) = crate::index::cached_canonical_git_bin(&inp.git_bin) {
-        push_system_config_paths(&real_bin, &mut system);
-    }
     system.sort_unstable();
     system.dedup();
     let configs = [

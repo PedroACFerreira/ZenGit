@@ -2174,7 +2174,7 @@ fn round3_whole_repo_audit_regressions() {
             // quoted invalid escape `"a\q b" text`, and `diff.renames=copies` `--name-only`.
             let rel_attr = r.root.join("rel_top_attrs");
             fs::write(&rel_attr, b"\"a\\q b\" text\n").unwrap();
-            git_in_ok(&r.root, &["config", "core.attributesFile", ":(optional)rel_top_attrs"]);
+            git_in_ok(&r.root, &["config", "core.attributesFile", "rel_top_attrs"]);
             git_in_ok(&r.root, &["config", "diff.renames", "copies"]);
             let subdir = r.root.join("docs");
             for q in [
@@ -2184,9 +2184,69 @@ fn round3_whole_repo_audit_regressions() {
             ] {
                 assert_dir_parity(&subdir, &r.cache, q, &[("PATH", &path_env)]);
             }
+            git_in_ok(&r.root, &["config", "core.attributesFile", ":(optional)rel_top_attrs"]);
+            assert_dir_parity(
+                &subdir,
+                &r.cache,
+                &["diff", "--stat", "HEAD~1", "HEAD", "-S", "nope_never_matches"],
+                &[("PATH", &path_env)],
+            );
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             git_in_ok(&r.root, &["config", "--unset", "core.attributesFile"]);
             let _ = fs::remove_file(&rel_attr);
+
+            // Round 14: `:(optional)<missing>` fallback to `XDG_CONFIG_HOME/git/attributes`,
+            // default `diff.renames=true` add+modify `diff/show --name-status` warning,
+            // quoted nested `"[attr]foo"` macro warning, and relative `XDG_CONFIG_HOME` from subdir.
+            let xdg_abs = r.cache.join("xdg_cfg");
+            fs::create_dir_all(xdg_abs.join("git")).unwrap();
+            fs::write(xdg_abs.join("git/attributes"), b"*.odt diff=astextplain\n*.c builtin_zzz\n")
+                .unwrap();
+            r.write_file("docs/spec.odt", b"odt_lower_tok\nodt_v2_tok\n");
+            r.write_file("docs/added_r14.c", b"int r14 = 1;\n");
+            r.commit_all("r14_add_plus_mod");
+            r.rebuild();
+            git_in_ok(&r.root, &["config", "diff.renames", "true"]);
+            git_in_ok(&r.root, &["config", "core.attributesFile", ":(optional)does_not_exist_r14"]);
+            for q in [
+                &["log", "-2", "--format=%H", "-S", "ODT_V2_TOK"][..],
+                &["diff", "--name-status", "HEAD~1", "HEAD"],
+                &["diff", "--name-only", "HEAD~1", "HEAD"],
+                &["show", "--name-status", "--format=%s", "HEAD"],
+            ] {
+                assert_dir_parity(
+                    &r.root,
+                    &r.cache,
+                    q,
+                    &[("PATH", &path_env), ("XDG_CONFIG_HOME", xdg_abs.to_str().unwrap())],
+                );
+            }
+            git_in_ok(&r.root, &["config", "--unset", "core.attributesFile"]);
+
+            r.write_file("docs/.gitattributes", b"\"[attr]foo\" text\n");
+            for q in [
+                &["diff", "--name-status", "HEAD~1", "HEAD"][..],
+                &["log", "-2", "--format=%H", "-S", "nope_never_matches"],
+            ] {
+                assert_dir_parity(&r.root, &r.cache, q, &[("PATH", &path_env)]);
+            }
+            let _ = fs::remove_file(r.root.join("docs/.gitattributes"));
+
+            fs::create_dir_all(r.root.join("rel_xdg/git")).unwrap();
+            fs::write(
+                r.root.join("rel_xdg/git/attributes"),
+                b"*.odt diff=astextplain\n!rel_xdg_bad diff\n",
+            )
+            .unwrap();
+            assert_dir_parity(
+                &subdir,
+                &r.cache,
+                &["log", "-2", "--format=%H", "-S", "ODT_V2_TOK"],
+                &[("PATH", &path_env), ("XDG_CONFIG_HOME", "rel_xdg")],
+            );
+            let _ = fs::remove_dir_all(r.root.join("rel_xdg"));
+            git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
+            let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);
             let _ = fs::remove_dir_all(&bin_dir);
         }

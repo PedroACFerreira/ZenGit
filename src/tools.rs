@@ -324,7 +324,7 @@ fn run_subproc(bin: &Path, args: &[OsString], gb: Option<&Path>, rf: Option<&Pat
         cmd.env("ZGIT_REPORT_ROUTE_FILE", r);
     }
     let t0 = Instant::now();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "solaris")))]
     {
         use std::{io::Read as _, os::unix::process::ExitStatusExt as _};
         let mut child = cmd.spawn().ok()?;
@@ -366,7 +366,7 @@ fn run_subproc(bin: &Path, args: &[OsString], gb: Option<&Path>, rf: Option<&Pat
             peak_rss_kib: Some(rss_kib),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "solaris"))]
     {
         let (output, elapsed_ms) = (cmd.output().ok()?, t0.elapsed().as_secs_f64() * 1000.0);
         Some(SubprocRun { output, elapsed_ms, peak_rss_kib: None })

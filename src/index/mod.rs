@@ -31,7 +31,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
 pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
 pub(super) const FP_MAGIC: &[u8; 8] = b"ZGITFPV1";
-pub const FORMAT_VERSION: u32 = 43;
+pub const FORMAT_VERSION: u32 = 44;
 pub(super) const HEADER_LEN: usize = 80;
 pub(super) const TS34_MASK: u64 = (1u64 << 34) - 1;
 pub(super) const GEN_MAX: u32 = (1u32 << 30) - 1;
@@ -180,10 +180,6 @@ pub(crate) fn cached_canonical_git_bin(git_bin: &std::path::Path) -> Option<std:
     static CACHE: std::sync::OnceLock<(std::path::PathBuf, Option<std::path::PathBuf>)> =
         std::sync::OnceLock::new();
     let compute = |p: &std::path::Path| {
-        #[cfg(not(windows))]
-        if !p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
-        }
         let clean = crate::sys::strip_win_verbatim(p.to_path_buf());
         std::fs::canonicalize(&clean)
             .ok()

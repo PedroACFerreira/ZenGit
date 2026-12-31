@@ -261,7 +261,9 @@ impl RepoContext {
             "GIT_REPLACE_REF_BASE",
             "GIT_SHALLOW_FILE",
             "GIT_EXTERNAL_DIFF",
-        ]) || has_invalid_git_bool_env();
+        ]) || has_invalid_git_bool_env()
+            || env::var_os("XDG_CONFIG_HOME")
+                .is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute());
         if has_any_env(&["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
             (cfg.index_off, cfg.passthrough_only) = (true, true);
         }
@@ -952,9 +954,6 @@ impl RepoContext {
         self.system_gitattributes_cache.get_or_init(|| {
             let mut sys_cfg_paths = Vec::new();
             super::push_system_config_paths(&self.git_bin, &mut sys_cfg_paths);
-            if let Some(real_bin) = super::cached_canonical_git_bin(&self.git_bin) {
-                super::push_system_config_paths(&real_bin, &mut sys_cfg_paths);
-            }
             let mut out = Vec::with_capacity(sys_cfg_paths.len());
             for p in sys_cfg_paths {
                 let ga = p.with_file_name("gitattributes");
@@ -1851,16 +1850,36 @@ fn read_bounded_config_file(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn resolve_included_config_path(base_file: &Path, val_clean: &[u8]) -> Option<PathBuf> {
-    if val_clean.is_empty() || val_clean.contains(&0) {
+    if val_clean.is_empty()
+        || val_clean.contains(&0)
+        || val_clean.starts_with(b"%(")
+        || val_clean.starts_with(b":(")
+    {
         return None;
     }
-    if val_clean == b"~" || val_clean.starts_with(b"~/") {
+    let home_slash =
+        val_clean.starts_with(b"~/") || (cfg!(windows) && val_clean.starts_with(b"~\\"));
+    if val_clean == b"~" || home_slash {
         let home = user_home_dir()?;
-        return Some(if val_clean == b"~" {
-            home
-        } else {
-            home.join(path_from_os_bytes(&val_clean[2..])?)
-        });
+        if val_clean == b"~" {
+            return Some(home);
+        }
+        let mut rest = &val_clean[2..];
+        while let Some((&b, tail)) = rest.split_first() {
+            if b == b'/' || (cfg!(windows) && b == b'\\') {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            return Some(home);
+        }
+        let rel = path_from_os_bytes(rest)?;
+        if rel.is_absolute() || rel.has_root() {
+            return None;
+        }
+        return Some(home.join(rel));
     }
     (!val_clean.starts_with(b"~"))
         .then(|| path_from_os_bytes(val_clean))
@@ -2288,6 +2307,10 @@ mod tests {
         assert!(gitattributes_has_warn_syntax(b"\"\\041neg\" text\n", false));
         assert!(gitattributes_has_warn_syntax(b"\"foo\"bar text\n", false));
         assert!(gitattributes_has_warn_syntax(b"*.c te\x0cxt\n", false));
+        assert!(gitattributes_has_warn_syntax(b"\"[attr]foo\" text\n", true));
+        assert!(!gitattributes_has_warn_syntax(b"\"[attr]foo\" text\n", false));
+        assert!(gitattributes_has_warn_syntax(b"\"\\133attr]-bad\" text\n", false));
+        assert!(gitattributes_mentions_astextplain_or_macro(b"\"\\133attr]foo\" diff=bar\n"));
         assert!(!gitattributes_has_warn_syntax(b"\"a\\t b\" text\n", false));
     }
 }

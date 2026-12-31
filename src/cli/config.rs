@@ -125,11 +125,6 @@ fn is_ident_bytes(s: &[u8]) -> bool {
 }
 
 fn expand_tilde_utf8(val_raw: &[u8], allow_bare_tilde: bool) -> Option<PathBuf> {
-    let val_raw = match val_raw.strip_prefix(b":(optional)") {
-        Some(b"") => return None,
-        Some(rest) => rest,
-        None => val_raw,
-    };
     if val_raw.starts_with(b"%(") || val_raw.starts_with(b":(") {
         return None;
     }
@@ -138,14 +133,19 @@ fn expand_tilde_utf8(val_raw: &[u8], allow_bare_tilde: bool) -> Option<PathBuf> 
         return None;
     }
     let s = std::str::from_utf8(val_raw).ok()?;
-    Some(if s == "~" {
-        crate::sys::user_home_dir().unwrap_or_else(|| PathBuf::from(s))
-    } else if home_slash {
-        let rest = &s[2..];
-        crate::sys::user_home_dir().map_or_else(|| PathBuf::from(s), |h| h.join(rest))
-    } else {
-        PathBuf::from(s)
-    })
+    if s == "~" {
+        return crate::sys::user_home_dir();
+    }
+    if home_slash {
+        let home = crate::sys::user_home_dir()?;
+        let rest = s[2..].trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+        let rel = std::path::Path::new(rest);
+        if rel.is_absolute() || rel.has_root() {
+            return None;
+        }
+        return Some(if rest.is_empty() { home } else { home.join(rel) });
+    }
+    Some(PathBuf::from(s))
 }
 
 fn is_nonbool_config_key(section: &[u8], has_subsec: bool, key: &[u8]) -> bool {

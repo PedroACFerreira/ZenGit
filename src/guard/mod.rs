@@ -148,14 +148,9 @@ static SIGCHLD_PIPE_W: AtomicI32 = AtomicI32::new(-1);
 #[cfg(unix)]
 #[inline]
 unsafe fn raw_errno_ptr() -> *mut libc::c_int {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     return unsafe { libc::__errno_location() };
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     return unsafe { libc::__error() };
     #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
     return unsafe { libc::__errno() };
