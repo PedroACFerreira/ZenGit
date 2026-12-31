@@ -275,17 +275,16 @@ pub fn classify_invocation(argv: &[OsString], invoked_as_zgit: bool) -> CommandR
 
 #[inline]
 pub(crate) fn has_unshareable_special_arg(args: &[OsString]) -> bool {
-    pre_dashdash(args).iter().any(|a| {
+    args.iter().any(|a| {
         let b = a.as_encoded_bytes();
-        b == b"--stdin"
+        let stdin_or_file_opt = b == b"--stdin"
             || b.starts_with(b"--pathspec-from-file")
             || (b.starts_with(b"-")
                 && b.ends_with(b"=-")
                 && !b.starts_with(b"-S")
-                && !b.starts_with(b"-G"))
-    }) || args.iter().any(|a| {
-        let b = a.as_encoded_bytes();
-        let unix_dev = b == b"-"
+                && !b.starts_with(b"-G"));
+        let unix_dev = stdin_or_file_opt
+            || b == b"-"
             || b.windows(5).any(|w| w == b"/dev/")
             || b.windows(6).any(|w| w == b"/proc/");
         #[cfg(windows)]
@@ -357,12 +356,22 @@ pub fn is_shareable_grep(args: &[OsString]) -> bool {
         return false;
     }
     let mut skip_next = false;
-    for a in pre_dashdash(args) {
+    for a in args {
+        let b = a.as_encoded_bytes();
         if skip_next {
+            if b == b"--" {
+                return false;
+            }
             skip_next = false;
             continue;
         }
-        let b = a.as_encoded_bytes();
+        if b == b"--" {
+            break;
+        }
+        if b == b"--regexp" {
+            skip_next = true;
+            continue;
+        }
         if in_words(b, "--no-index --untracked -O --open-files-in-pager -f --file")
             || has_any_prefix(b, &[b"-O", b"--open-files-in-pager=", b"-f", b"--file="])
         {
@@ -381,7 +390,7 @@ pub fn is_shareable_grep(args: &[OsString]) -> bool {
             }
         }
     }
-    true
+    !skip_next
 }
 
 fn detect_readonly_reflog(args: &[OsString]) -> bool {

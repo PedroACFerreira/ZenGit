@@ -2385,30 +2385,44 @@ fn round3_whole_repo_audit_regressions() {
                 &[],
             );
 
-            // Round 19: `git diff --pathspec-from-file=-` with piped stdin must preserve piped
-            // pathspecs instead of entering stdin-nulling singleflight.
+            // Round 19–20: `--pathspec-from-file=-` and `git grep -e -- -f-` with piped stdin must
+            // preserve piped input (and never enter stdin-nulling singleflight).
             {
                 use std::io::Write as _;
-                let run_with_stdin = |bin: std::path::PathBuf| {
+                let run_with_stdin = |bin: std::path::PathBuf, args: &[&str], input: &[u8]| {
                     let mut child = Command::new(bin)
                         .current_dir(&r.root)
                         .env("ZGIT_CACHE_DIR", &r.cache)
                         .env("ZGIT_NO_STATS", "1")
                         .env("ZGIT_NO_UPDATE_CHECK", "1")
-                        .args(["diff", "--name-only", "--pathspec-from-file=-", "HEAD~3", "HEAD"])
+                        .args(args)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .spawn()
                         .unwrap();
-                    child.stdin.take().unwrap().write_all(b"src/sub/lib.rs\n").unwrap();
+                    if let Err(e) = child.stdin.take().unwrap().write_all(input) {
+                        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                    }
                     child.wait_with_output().unwrap()
                 };
-                let g_out = run_with_stdin(stock_git());
-                let z_out = run_with_stdin(zgit_bin());
-                assert_eq!(g_out.status.code(), z_out.status.code());
-                assert_eq!(g_out.stdout, z_out.stdout);
-                assert_eq!(g_out.stderr, z_out.stderr);
+                for (args, input) in [
+                    (
+                        &["diff", "--name-only", "--pathspec-from-file=-", "HEAD~3", "HEAD"][..],
+                        &b"src/sub/lib.rs\n"[..],
+                    ),
+                    (
+                        &["status", "--short", "--pathspec-from-file=-"][..],
+                        &b"src/sub/lib.rs\n"[..],
+                    ),
+                    (&["grep", "-e", "--", "-f-", "HEAD"][..], &b"fn\n"[..]),
+                ] {
+                    let g_out = run_with_stdin(stock_git(), args, input);
+                    let z_out = run_with_stdin(zgit_bin(), args, input);
+                    assert_eq!(g_out.status.code(), z_out.status.code(), "{args:?}");
+                    assert_eq!(g_out.stdout, z_out.stdout, "{args:?}");
+                    assert_eq!(g_out.stderr, z_out.stderr, "{args:?}");
+                }
             }
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);

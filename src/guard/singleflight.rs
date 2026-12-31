@@ -1790,6 +1790,7 @@ fn compute_full_state_stamp_inner(
 
     hash_small_file_contents_into(&mut acc, &inp.wt.join(".gitmodules"), MAX_ATTRS);
     hash_small_file_contents_into(&mut acc, &gd.join("HEAD"), 512);
+    hash_meta_full_into(&mut acc, &gd.join("logs").join("HEAD"));
     let mut ref_budget = budget.max_loose_refs;
     hash_loose_refs_bounded(&mut acc, &common.join("refs"), &mut ref_budget)?;
     if common != gd {
