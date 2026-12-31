@@ -253,7 +253,7 @@ fn try_acquire_maint_lease(dir: &Path, min_interval: Duration) -> Option<fs::Fil
         .ok()
         .filter(|m| m.len() > 0)
         .and_then(|m| m.modified().ok())
-        .is_some_and(|mt| now.duration_since(mt).unwrap_or_default() < min_interval)
+        .is_some_and(|mt| now.duration_since(mt).is_ok_and(|d| d < min_interval))
     {
         return None;
     }
@@ -507,4 +507,35 @@ pub fn maybe_spawn_background_autowarm(git_bin: &Path, repo: &RepoContext) {
     }
     #[cfg(not(any(unix, windows)))]
     let _ = (git_bin, repo);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maint_lease_self_heals_future_mtime_and_throttles_fresh_mtime() {
+        let base = env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .or_else(|| env::current_dir().ok().map(|d| d.join("target")))
+            .unwrap_or_else(env::temp_dir)
+            .join(format!("zgit-maint-lease-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let lf = try_acquire_maint_lease(&base, Duration::from_secs(30));
+        assert!(lf.is_some());
+        drop(lf);
+        assert!(try_acquire_maint_lease(&base, Duration::from_secs(30)).is_none());
+
+        let lock_path = base.join(".maint.lock");
+        let future = SystemTime::now() + Duration::from_secs(86_400);
+        open_private_rw(&lock_path, false).unwrap().set_modified(future).unwrap();
+        let healed = try_acquire_maint_lease(&base, Duration::from_secs(30));
+        assert!(healed.is_some(), "future mtime must self-heal instead of wedging lease");
+        drop(healed);
+        assert!(try_acquire_maint_lease(&base, Duration::from_secs(30)).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

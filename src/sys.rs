@@ -474,6 +474,25 @@ pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
+#[cfg(any(windows, test))]
+fn path_components_eq_ci(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    let (aa, ba) = (win_norm_cmp_path(a), win_norm_cmp_path(b));
+    #[cfg(not(windows))]
+    let (aa, ba) = (std::borrow::Cow::Borrowed(a), std::borrow::Cow::Borrowed(b));
+    let mut ca = aa.components();
+    let mut cb = ba.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (None, None) => return true,
+            (Some(std::path::Component::Normal(x)), Some(std::path::Component::Normal(y)))
+                if x.eq_ignore_ascii_case(y) => {}
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
     if let Some(h) = env_path("HOME").filter(|p| p.is_absolute()) {
         return Some(h);
@@ -485,11 +504,18 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
         {
             hd.push(&hp);
             let p = PathBuf::from(hd);
-            let is_sys32 = ["SYSTEMROOT", "WINDIR"]
-                .into_iter()
-                .any(|k| env_path(k).is_some_and(|r| path_eq(&p, &r.join("System32"))));
-            if p.is_absolute() && !is_sys32 && p.is_dir() {
-                return Some(p);
+            if p.is_absolute() && p.is_dir() {
+                let p_canon = fs::canonicalize(&p).ok();
+                let is_sys32 = ["SYSTEMROOT", "WINDIR"].into_iter().any(|k| {
+                    env_path(k).is_some_and(|r| {
+                        let s32 = r.join("System32");
+                        path_components_eq_ci(&p, &s32)
+                            || (p_canon.is_some() && p_canon == fs::canonicalize(&s32).ok())
+                    })
+                });
+                if !is_sys32 {
+                    return Some(p);
+                }
             }
         }
         env_path("USERPROFILE").filter(|p| p.is_absolute())
@@ -944,11 +970,23 @@ mod tests {
     fn tilde_rel_path_guard_rejects_roots_and_win_prefixes() {
         assert!(is_clean_tilde_rel_path(Path::new("sub/gitconfig")));
         assert!(!is_clean_tilde_rel_path(Path::new("/etc/gitconfig")));
+        assert!(path_components_eq_ci(
+            Path::new("/Windows/system32"),
+            Path::new("/WINDOWS/System32/"),
+        ));
+        assert!(!path_components_eq_ci(
+            Path::new("/Windows/system32/drivers"),
+            Path::new("/WINDOWS/System32"),
+        ));
         #[cfg(windows)]
         {
             assert!(!is_clean_tilde_rel_path(Path::new("C:foo")));
             assert!(!is_clean_tilde_rel_path(Path::new(r"C:\foo")));
             assert!(!is_clean_tilde_rel_path(Path::new(r"\foo")));
+            assert!(path_components_eq_ci(
+                Path::new(r"c:\Windows\system32"),
+                Path::new(r"\\?\C:\WINDOWS\System32\"),
+            ));
             let short = Path::new(r"C:\root\repo\sub");
             let long_seg = "a".repeat(250);
             let deep = PathBuf::from(format!(r"\\?\C:\root\repo\sub\{long_seg}"));
