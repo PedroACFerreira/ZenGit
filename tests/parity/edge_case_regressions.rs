@@ -2303,9 +2303,27 @@ fn round3_whole_repo_audit_regressions() {
                     &["log", "-1", "--oneline"],
                     &[("PWD", sym_repo.to_str().unwrap())],
                 );
+                assert_dir_parity(
+                    &sym_repo,
+                    &r.cache,
+                    &["-C", ".", "rev-parse", "--short", "HEAD"],
+                    &[("PWD", sym_repo.to_str().unwrap())],
+                );
                 git_in_ok(&r.root, &["config", "--unset", &cond_key]);
                 let _ = fs::remove_file(&sym_inc);
                 let _ = fs::remove_dir_all(&sym_parent);
+
+                // Nested repo with legacy dangling symlink `HEAD` -> `refs/heads/unborn` must not
+                // climb to the outer parent repository.
+                let nested = r.root.join("nested_sym_head");
+                fs::create_dir_all(&nested).unwrap();
+                git_in_ok(&nested, &["init", "-q"]);
+                let nested_head = nested.join(".git/HEAD");
+                let _ = fs::remove_file(&nested_head);
+                std::os::unix::fs::symlink("refs/heads/unborn", &nested_head).unwrap();
+                assert_dir_parity(&nested, &r.cache, &["rev-parse", "HEAD"], &[]);
+                assert_dir_parity(&nested, &r.cache, &["log", "-1"], &[]);
+                let _ = fs::remove_dir_all(&nested);
             }
             for bad_spec in [
                 "core.abbrev=12 ",
@@ -2322,9 +2340,35 @@ fn round3_whole_repo_audit_regressions() {
                 "pack.useSparse=bogus",
                 "pack.readReverseIndex=bogus",
                 "fetch.writeCommitGraph=bogus",
+                "gc.writeCommitGraph=bogus",
+                "pack.useBitmapBoundaryTraversal=bogus",
+                "pack.usePathWalk=bogus",
+                "fetch.negotiationAlgorithm=bogus",
+                "format.filenameMaxLength=bogus",
+                "format.encodeEmailHeaders=bogus",
+                "format.subjectPrefix",
+                "grep.lineNumber=bogus",
+                "grep.fullName=bogus",
+                "diff.wordRegex",
+                "diff.drv.funcname",
+                "diff.drv.algorithm",
+                "diff.drv.trustExitCode=bogus",
             ] {
                 assert_dir_parity(&r.root, &r.cache, &["-c", bad_spec, "log", "-1"], &[]);
             }
+            assert_dir_parity(&r.root, &r.cache, &["-c", "index.threads=bogus", "ls-files"], &[]);
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &["-c", "tag.gpgSign=bogus", "tag", "--contains", "HEAD"],
+                &[],
+            );
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &["-c", "submodule.propagateBranches=bogus", "branch", "--contains", "HEAD"],
+                &[],
+            );
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);

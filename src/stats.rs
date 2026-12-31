@@ -22,13 +22,10 @@ use std::{fs::OpenOptions, sync::atomic::AtomicU64};
 use memmap2::MmapRaw;
 
 #[cfg(target_has_atomic = "64")]
-use crate::auth::mix64;
-use crate::{
-    auth::{cache_secret_for_file, siphash24_keyed},
-    sys::{
-        atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u64,
-        open_private_ro, open_private_temp,
-    },
+use crate::auth::{cache_secret_for_file, mix64, siphash24_keyed};
+use crate::sys::{
+    atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u64,
+    open_private_ro, open_private_temp,
 };
 
 const STATS_MAGIC: &[u8; 8] = b"ZGITSTS1";
@@ -36,6 +33,7 @@ const STATS_VERSION: u32 = 1;
 const STATS_FILE_LEN: usize = 32_768;
 const COUNTERS_OFF: usize = 64;
 const NUM_COUNTERS: usize = 64;
+#[cfg_attr(not(target_has_atomic = "64"), allow(dead_code))]
 const CURSOR_OFF: usize = 576;
 const RING_OFF: usize = 640;
 const RING_SLOTS: usize = 128;
@@ -50,6 +48,7 @@ const _: () = assert!(
         && SHARDS_OFF + NUM_SHARDS * SHARD_STRIDE == STATS_FILE_LEN
 );
 
+#[cfg_attr(not(target_has_atomic = "64"), allow(dead_code))]
 pub const CNT_TOTAL: usize = 0;
 pub const CNT_DIRECT_EXEC: usize = 1;
 pub const CNT_FAST_PLUMBING: usize = 2;
@@ -211,7 +210,6 @@ fn open_active_stats() -> Option<SharedStats> {
 
 #[cfg(not(target_has_atomic = "64"))]
 fn open_active_stats() -> Option<SharedStats> {
-    let _ = CURSOR_OFF;
     None
 }
 
@@ -299,6 +297,7 @@ impl SharedStats {
     }
 }
 
+#[cfg_attr(not(target_has_atomic = "64"), allow(dead_code))]
 pub struct ParsedShape {
     pub sub_counter: usize,
     pub detail_counter: Option<usize>,
@@ -311,6 +310,7 @@ pub struct ParsedShape {
     pub summary_len: usize,
 }
 
+#[cfg(target_has_atomic = "64")]
 impl ParsedShape {
     fn anonymized_repo_label(&self) -> ([u8; 32], usize) {
         let (mut repo_name, mut repo_len) = ([0u8; 32], 0usize);

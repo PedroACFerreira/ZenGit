@@ -159,27 +159,36 @@ fn is_nonbool_config_key(section: &[u8], has_subsec: bool, key: &[u8]) -> bool {
     const DIFF_NONBOOL: &str = "
         srcprefix dstprefix external orderfile algorithm submodule wserrorhighlight colormovedws
         dirstat renamelimit context statgraphwidth statnamewidth interhunkcontext ignoresubmodules
+        wordregex
     ";
     match (section, has_subsec, key) {
         (b"core", false, k) => in_words(k, CORE_NONBOOL),
         (b"diff", false, k) => in_words(k, DIFF_NONBOOL),
-        (b"diff", true, b"command" | b"textconv" | b"xfuncname" | b"wordregex")
+        (
+            b"diff",
+            true,
+            b"command" | b"textconv" | b"xfuncname" | b"wordregex" | b"funcname" | b"algorithm",
+        )
         | (b"color", true, _)
         | (b"column" | b"pretty", _, _)
         | (b"user" | b"author" | b"committer", false, b"name" | b"email")
         | (b"attr", false, b"tree")
         | (b"push", false, b"default")
+        | (b"fetch", false, b"negotiationalgorithm")
         | (b"branch", false, b"autosetuprebase" | b"sort")
         | (b"tag", false, b"sort")
         | (b"grep", false, b"patterntype")
         | (b"mailmap", false, b"file" | b"blob")
         | (b"notes", false, b"displayref")
-        | (b"format", false, b"pretty")
         | (b"i18n", false, b"commitencoding" | b"logoutputencoding")
         | (b"commitgraph", false, b"generationversion" | b"changedpathsversion")
         | (b"index", false, b"version")
         | (b"pack", false, b"packsizelimit" | b"compression")
         | (b"include" | b"includeif", _, b"path") => true,
+        (b"format", false, k) => in_words(
+            k,
+            "pretty subjectprefix outputdirectory signature signaturefile from notes coverfromdescription",
+        ),
         (b"log", false, k) => in_words(k, "date diffmerges excludedecoration initialdecorationset"),
         _ => false,
     }
@@ -418,11 +427,17 @@ impl ConfigFacts {
             b"index" if !has_sub => match key {
                 b"version" => self.require(matches!(val, b"2" | b"3" | b"4")),
                 b"sparse" | b"skiphash" => self.require(is_valid_git_bool(val)),
+                b"threads" => self.require(is_valid_git_bool(val) || i32_in(val_raw, 0, i64::MAX)),
                 _ => {}
             },
-            b"fetch" if !has_sub && key == b"writecommitgraph" => {
-                self.require(is_valid_git_bool(val))
-            }
+            b"gc" if !has_sub && key == b"writecommitgraph" => self.require(is_valid_git_bool(val)),
+            b"fetch" if !has_sub => match key {
+                b"writecommitgraph" => self.require(is_valid_git_bool(val)),
+                b"negotiationalgorithm" => {
+                    self.require(in_words(val, "consecutive skipping noop default"))
+                }
+                _ => {}
+            },
             b"user" if !has_sub && key == b"useconfigonly" => self.require(is_valid_git_bool(val)),
             b"push" if !has_sub && key == b"default" => {
                 self.require(in_words(val_raw, "nothing matching simple upstream tracking current"))
@@ -444,7 +459,10 @@ impl ConfigFacts {
                     self.require(parse_git_int_config(val_raw).is_ok_and(|n| n >= 0))
                 }
                 b"compression" => self.require(i32_in(val_raw, -1, 9)),
-                b"usesparse" | b"readreverseindex" => self.require(is_valid_git_bool(val)),
+                b"usesparse"
+                | b"readreverseindex"
+                | b"usebitmapboundarytraversal"
+                | b"usepathwalk" => self.require(is_valid_git_bool(val)),
                 _ => {}
             },
             b"sparse" if !has_sub && key == b"expectfilesoutsideofpatterns" => {
@@ -458,11 +476,15 @@ impl ConfigFacts {
                 }
             }
             b"advice" if !has_sub => self.require(is_valid_git_bool(val)),
-            b"submodule" if !has_sub && key == b"recurse" => {
-                if let Some(b) = self.parse_masked_bool(val, CFG_SET_SUBMOD_RECURSE) {
-                    self.submodule_recurse = b;
+            b"submodule" if !has_sub => match key {
+                b"recurse" => {
+                    if let Some(b) = self.parse_masked_bool(val, CFG_SET_SUBMOD_RECURSE) {
+                        self.submodule_recurse = b;
+                    }
                 }
-            }
+                b"propagatebranches" => self.require(is_valid_git_bool(val)),
+                _ => {}
+            },
             b"color" if !has_sub => {
                 if key == b"pager" {
                     self.require(is_valid_git_bool(val));
@@ -533,7 +555,10 @@ impl ConfigFacts {
                         self.grep_icase = b;
                     }
                 }
-                b"column" => self.require(is_valid_git_bool(val)),
+                b"column" | b"linenumber" | b"fullname" | b"fallbacktonoindex" => {
+                    self.require(is_valid_git_bool(val))
+                }
+                b"threads" => self.require(i32_in(val_raw, 0, i64::MAX)),
                 _ => {}
             },
             b"mailmap" if key == b"file" => {
@@ -547,10 +572,14 @@ impl ConfigFacts {
             }
             b"mailmap" if key == b"blob" && !val_raw.is_empty() => self.has_mailmap_cfg = true,
             b"notes" if key == b"displayref" && !val_raw.is_empty() => self.has_notes_cfg = true,
-            b"tag" if !has_sub && key == b"sort" => {
-                (self.has_tag_sort, self.set_mask) =
-                    (!val_raw.is_empty(), self.set_mask | CFG_SET_TAG_SORT)
-            }
+            b"tag" if !has_sub => match key {
+                b"sort" => {
+                    (self.has_tag_sort, self.set_mask) =
+                        (!val_raw.is_empty(), self.set_mask | CFG_SET_TAG_SORT)
+                }
+                b"gpgsign" | b"forcesignannotated" => self.require(is_valid_git_bool(val)),
+                _ => {}
+            },
             b"column" if !has_sub && matches!(key, b"ui" | b"tag" | b"branch") => {
                 match parse_git_column_enable(val_raw) {
                     Err(()) => self.passthrough_only = true,
@@ -653,18 +682,28 @@ impl ConfigFacts {
             },
             b"diff" if has_sub => match key {
                 b"command" if !val.is_empty() => self.passthrough_only = true,
-                b"binary" | b"cachetextconv" => self.require(is_valid_git_bool(val)),
+                b"binary" | b"cachetextconv" | b"trustexitcode" => {
+                    self.require(is_valid_git_bool(val))
+                }
+                b"algorithm" => {
+                    self.require(in_words(val, "myers default minimal patience histogram"))
+                }
                 b"textconv" if subsec == Some(b"astextplain") && val_raw == b"astextplain" => {
                     self.has_astextplain_textconv = true
                 }
                 b"textconv" => self.has_textconv_driver = true,
                 _ => {}
             },
-            b"format" if !has_sub && key == b"pretty" => {
-                self.has_format_pretty = !val.is_empty();
-                self.has_unsafe_pretty |= scan_format_placeholders(val_raw).1
-                    || (!is_known_safe_pretty_name(val) && !val_raw.contains(&b'%'));
-            }
+            b"format" if !has_sub => match key {
+                b"pretty" => {
+                    self.has_format_pretty = !val.is_empty();
+                    self.has_unsafe_pretty |= scan_format_placeholders(val_raw).1
+                        || (!is_known_safe_pretty_name(val) && !val_raw.contains(&b'%'));
+                }
+                b"filenamemaxlength" => self.require(parse_git_i32_config(val_raw).is_ok()),
+                b"encodeemailheaders" => self.require(is_valid_git_bool(val)),
+                _ => {}
+            },
             b"pretty" if scan_format_placeholders(val_raw).1 => self.has_unsafe_pretty = true,
             _ => {}
         }

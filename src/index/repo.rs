@@ -322,7 +322,7 @@ impl RepoContext {
 
         let common_raw = resolve_common_dir(&git_dir);
         let same_common = common_raw == git_dir;
-        let has_symlink_pwd = cwd_overrides.is_empty() && pwd_is_symlink_alias(&canon_base);
+        let has_symlink_pwd = pwd_is_symlink_alias(&canon_base);
         let git_canon =
             strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone()));
         let has_symlink_gitdir = has_symlink_pwd || git_dir != git_canon;
@@ -1634,7 +1634,14 @@ fn is_searchable_dir(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.is_dir()) && fs::read_dir(p).is_ok()
 }
 
+fn has_symlink_head(gd: &Path) -> bool {
+    fs::symlink_metadata(gd.join("HEAD")).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 fn is_valid_git_dir(gd: &Path) -> bool {
+    if has_symlink_head(gd) {
+        return false;
+    }
     let Ok(head_raw) = fs::read(gd.join("HEAD")) else { return false };
     let head = head_raw.trim_ascii_end();
     let head_ok = match head.strip_prefix(b"ref:") {
@@ -1674,7 +1681,14 @@ fn discover_git_dir(start: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
         let dot_git = cur.join(".git");
         match fs::metadata(&dot_git) {
             Ok(m) if m.is_file() => return Some((resolve_valid_gitdir(&dot_git)?, Some(cur))),
+            Ok(m) if m.is_dir() && has_symlink_head(&dot_git) => return None,
             Ok(m) if m.is_dir() && is_valid_git_dir(&dot_git) => return Some((dot_git, Some(cur))),
+            _ if has_symlink_head(&cur)
+                && cur.join("objects").is_dir()
+                && (cur.join("refs").is_dir() || cur.join("reftable").is_dir()) =>
+            {
+                return None;
+            }
             _ if is_valid_git_dir(&cur) => return Some((cur, None)),
             _ => {}
         }
