@@ -2856,6 +2856,136 @@ base
                     &["status", "--short"],
                     &[("ZGIT_PIPE_STALL_SECS", "9223372036854775807")],
                 );
+
+                // Round 32: `[core "sub"] repositoryformatversion = 1` must not mask a v0 repo
+                // carrying `[extensions] noop`.
+                {
+                    let mut buf = orig_cfg.clone();
+                    buf.extend_from_slice(
+                        b"[core \"sub\"]\n\trepositoryformatversion = 1\n[extensions]\n\tnoop = true\n",
+                    );
+                    fs::write(&cfg_path, &buf).unwrap();
+                    assert_dir_parity(&sub_r.root, &sub_r.cache, &["rev-parse", "HEAD"], &[]);
+                    fs::write(&cfg_path, &orig_cfg).unwrap();
+                }
+
+                // Round 32 (Unix): singleflight leader must terminate promptly on `SIGTERM` even
+                // when stdout is a full, un-read pipe (`f_out` blocked in kernel `write(1)`), and
+                // `--audit-agents --fix` prefers Homebrew `opt/zengit/bin/zgit` over `Cellar` while
+                // repairing a dangling `zgit` symlink.
+                #[cfg(unix)]
+                {
+                    fs::write(
+                        sub_r.root.join("big.txt"),
+                        "line_of_diff_payload_0123456789\n".repeat(16_384),
+                    )
+                    .unwrap();
+                    git_in_ok(&sub_r.root, &["add", "big.txt"]);
+                    fs::write(
+                        sub_r.root.join("big.txt"),
+                        "changed_diff_payload_9876543210\n".repeat(16_384),
+                    )
+                    .unwrap();
+                    let mut sf_child = Command::new(zgit_bin())
+                        .current_dir(&sub_r.root)
+                        .env("ZGIT_CACHE_DIR", &sub_r.cache)
+                        .env("ZGIT_NO_STATS", "1")
+                        .env("ZGIT_NO_UPDATE_CHECK", "1")
+                        .args(["diff"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    unsafe { libc::kill(sf_child.id() as libc::pid_t, libc::SIGTERM) };
+                    let t0 = std::time::Instant::now();
+                    let st = loop {
+                        if let Some(s) = sf_child.try_wait().unwrap() {
+                            break s;
+                        }
+                        assert!(
+                            t0.elapsed() < std::time::Duration::from_secs(5),
+                            "singleflight leader hung on SIGTERM with full stdout pipe"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    };
+                    use std::os::unix::process::ExitStatusExt;
+                    assert!(st.signal() == Some(libc::SIGTERM) || st.code() == Some(143));
+                    git_in_ok(&sub_r.root, &["reset", "-q", "HEAD"]);
+                    let _ = fs::remove_file(sub_r.root.join("big.txt"));
+
+                    let hb_root = sub_r.cache.join("r32_homebrew");
+                    let cellar_bin = hb_root.join("Cellar/zengit/0.1.6/bin");
+                    let opt_bin = hb_root.join("opt/zengit/bin");
+                    let install_dir = hb_root.join("local_bin");
+                    fs::create_dir_all(&cellar_bin).unwrap();
+                    fs::create_dir_all(&opt_bin).unwrap();
+                    fs::create_dir_all(&install_dir).unwrap();
+                    let cellar_zgit = cellar_bin.join("zgit");
+                    fs::copy(zgit_bin(), &cellar_zgit).unwrap();
+                    let opt_zgit = opt_bin.join("zgit");
+                    std::os::unix::fs::symlink(&cellar_zgit, &opt_zgit).unwrap();
+                    std::os::unix::fs::symlink(
+                        hb_root.join("Cellar/zengit/0.1.5/bin/zgit"),
+                        install_dir.join("zgit"),
+                    )
+                    .unwrap();
+                    let fix_out = Command::new(&cellar_zgit)
+                        .env("ZGIT_INSTALL_DIR", &install_dir)
+                        .env("ZGIT_NO_STATS", "1")
+                        .env("ZGIT_NO_UPDATE_CHECK", "1")
+                        .args(["--audit-agents", "--fix"])
+                        .output()
+                        .unwrap();
+                    assert!(fix_out.status.success());
+                    assert_eq!(
+                        fs::canonicalize(fs::read_link(install_dir.join("git")).unwrap()).unwrap(),
+                        fs::canonicalize(&opt_zgit).unwrap()
+                    );
+                    assert_eq!(
+                        fs::read_link(install_dir.join("git")).unwrap(),
+                        fs::canonicalize(&opt_bin).unwrap().join("zgit")
+                    );
+                    assert!(install_dir.join("zgit").exists());
+                }
+
+                // Round 32: `log -1` must fail when a walked parent commit object is missing from
+                // `.git/objects`, while `--first-parent` only walks `p0`.
+                {
+                    let miss_r = TempRepo::new("r32_missing_parent_log1");
+                    fs::write(miss_r.root.join("a.txt"), "1\n").unwrap();
+                    git_in_ok(&miss_r.root, &["add", "a.txt"]);
+                    git_in_ok(&miss_r.root, &["commit", "-q", "-m", "p0"]);
+                    let p0_hex = String::from_utf8(
+                        Command::new(stock_git())
+                            .current_dir(&miss_r.root)
+                            .args(["rev-parse", "HEAD"])
+                            .output()
+                            .unwrap()
+                            .stdout,
+                    )
+                    .unwrap();
+                    let p0 = p0_hex.trim();
+                    fs::write(miss_r.root.join("a.txt"), "2\n").unwrap();
+                    git_in_ok(&miss_r.root, &["add", "a.txt"]);
+                    git_in_ok(&miss_r.root, &["commit", "-q", "-m", "tip"]);
+                    let obj_p = miss_r.root.join(".git/objects").join(&p0[..2]).join(&p0[2..]);
+                    #[cfg(unix)]
+                    if let Ok(m) = fs::metadata(&obj_p) {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mut perms = m.permissions();
+                        perms.set_mode(0o644);
+                        let _ = fs::set_permissions(&obj_p, perms);
+                    }
+                    fs::remove_file(&obj_p).unwrap();
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["log", "-1", "--format=%H"],
+                        &[],
+                    );
+                }
             }
 
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);

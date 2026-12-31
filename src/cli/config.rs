@@ -340,7 +340,7 @@ impl ConfigFacts {
                 self.passthrough_only |= (key == b"promisor" && is_truthy(val))
                     || (key == b"partialclonefilter" && !val.is_empty())
             }
-            b"core" if key == b"repositoryformatversion" => match val {
+            b"core" if !has_sub && key == b"repositoryformatversion" => match val {
                 b"0" => {
                     self.repo_fmt_ver = Some(0);
                     self.require(!self.saw_v1_extension);

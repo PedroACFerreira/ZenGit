@@ -373,6 +373,26 @@ pub(super) fn install_supervisor_signal_handlers(own_pgrp: bool) -> (bool, bool)
 }
 
 #[cfg(unix)]
+pub(super) fn restore_supervisor_signal_handlers() {
+    let (parent_ignored_int, parent_ignored_quit) = orig_tty_sigs_ignored();
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        if !signal_is_ignored(sig) {
+            unsafe { set_sigaction(sig, libc::SIG_DFL, None) };
+        }
+    }
+    if !parent_ignored_int {
+        unsafe { set_sigaction(libc::SIGINT, libc::SIG_DFL, None) };
+    }
+    if !parent_ignored_quit {
+        unsafe { set_sigaction(libc::SIGQUIT, libc::SIG_DFL, None) };
+    }
+    let pending = take_forwarded_signal();
+    if pending != 0 {
+        reraise_fatal_signal(pending);
+    }
+}
+
+#[cfg(unix)]
 pub(crate) struct CompanionSignalGuard {
     prev: [(libc::c_int, Option<libc::sigaction>); 4],
 }

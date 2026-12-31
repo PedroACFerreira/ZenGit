@@ -1049,7 +1049,7 @@ pub(super) fn try_accel_commit_show_or_log1(
     }
 
     // Stock `git` refuses to show a commit whose root tree is gone; `show` also opens every
-    // parent's tree, even under `-s`.
+    // parent's tree, even under `-s`, and `log` calls `process_parents` on every emitted commit.
     let parent_trees_exist = |oid: &odb::Oid20| {
         odb.read_all_parents_and_tree(oid).is_some_and(|(_, parents)| {
             parents
@@ -1057,10 +1057,33 @@ pub(super) fn try_accel_commit_show_or_log1(
                 .all(|p| odb.read_tree_oid_fast(p).is_some_and(|t| is_present_tree(&odb, &t)))
         })
     };
-    if !commits
-        .iter()
-        .all(|(oid, raw)| commit_root_tree_exists(&odb, raw) && (is_log || parent_trees_exist(oid)))
-    {
+    let walked_parents_exist = |oid: &odb::Oid20, raw: &[u8]| {
+        if odb.is_shallow_boundary(oid) {
+            return true;
+        }
+        for line in raw.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(hex) = line.strip_prefix(b"parent ") {
+                let Some(p_oid) = odb::parse_hex_oid(hex) else { return false };
+                if !odb
+                    .read_object_header_info(&p_oid)
+                    .is_some_and(|(k, _)| k == odb::ObjKind::Commit)
+                {
+                    return false;
+                }
+                if first_parent {
+                    break;
+                }
+            }
+        }
+        true
+    };
+    if !commits.iter().all(|(oid, raw)| {
+        commit_root_tree_exists(&odb, raw)
+            && if is_log { walked_parents_exist(oid, raw) } else { parent_trees_exist(oid) }
+    }) {
         return None;
     }
 

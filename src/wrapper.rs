@@ -28,8 +28,10 @@ pub(crate) fn tag_seen_bins(seen_bins: &[PathBuf]) -> Option<OsString> {
 
 #[cfg(target_os = "linux")]
 fn linux_parent_pid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let ppid: u32 = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().nth(1)?.parse().ok()?;
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.get(stat.iter().rposition(|&b| b == b')')? + 2..)?;
+    let ppid_b = after.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty()).nth(1)?;
+    let ppid: u32 = std::str::from_utf8(ppid_b).ok()?.parse().ok()?;
     (ppid > 1).then_some(ppid)
 }
 

@@ -680,7 +680,8 @@ fn install_agent_shim(bin: &Path, exe: &Path, git_nm: &str, zgit_nm: &str) -> Re
         }
         println!("  backed up existing {bin_label}/{git_nm} -> {}", backup.display());
     }
-    if zgit_link.symlink_metadata().is_err() {
+    if !zgit_link.exists() {
+        let _ = fs::remove_file(&zgit_link);
         let _ = link_or_copy_shim(exe, &zgit_link);
     }
     if let Err(e) = atomic_replace_file(&staged, &git_shim) {
@@ -689,6 +690,38 @@ fn install_agent_shim(bin: &Path, exe: &Path, git_nm: &str, zgit_nm: &str) -> Re
     }
     println!("  installed {shim_kind:<10} : {} -> {}", git_shim.display(), exe.display());
     Ok(())
+}
+
+fn preferred_shim_target(self_exe: &Path, canon_local: &Path, zgit_name: &str) -> PathBuf {
+    let resolves_to_self = |cand: &Path| {
+        cand.is_absolute()
+            && cand.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+            && fs::canonicalize(cand).map(strip_win_verbatim).ok().as_deref() == Some(self_exe)
+    };
+    for anc in self_exe.ancestors() {
+        if anc.file_name().is_some_and(|n| n == "Cellar")
+            && let Some(prefix) = anc.parent()
+        {
+            for rel in ["opt/zengit/bin", "bin"] {
+                let cand = prefix.join(rel).join(zgit_name);
+                if resolves_to_self(&cand) {
+                    return cand;
+                }
+            }
+        }
+    }
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os).filter(|d| d.is_absolute()) {
+            let cd = strip_win_verbatim(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+            if cd != canon_local {
+                let cand = dir.join(zgit_name);
+                if resolves_to_self(&cand) {
+                    return cand;
+                }
+            }
+        }
+    }
+    self_exe.to_path_buf()
 }
 
 fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
@@ -737,7 +770,8 @@ fn run_audit_agents(git_bin: &Path, fix: bool) -> i32 {
     println!("  {bin_disp}/{git_name:<7} : {shim_st}\n  bin dir in PATH      : {path_st}");
 
     if fix && !shim_active {
-        if let Err(msg) = install_agent_shim(&local_bin, &self_exe, git_name, zgit_name) {
+        let shim_exe = preferred_shim_target(&self_exe, &canon_local, zgit_name);
+        if let Err(msg) = install_agent_shim(&local_bin, &shim_exe, git_name, zgit_name) {
             if !msg.is_empty() {
                 eprintln!("{msg}");
             }

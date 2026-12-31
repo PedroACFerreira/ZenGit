@@ -45,9 +45,9 @@ use super::{
 #[cfg(unix)]
 use super::{
     ACTIVE_LEADER_PGID, FORWARDED_SIGNAL, flush_patient, has_any_tty, has_stdio_tty,
-    install_supervisor_signal_handlers, reraise_fatal_signal, set_raw_fd_nonblock,
-    should_restore_tty_sigs, signal_is_ignored, stdout_is_pipe_or_socket, take_forwarded_signal,
-    term_grace, write_all_patient,
+    install_supervisor_signal_handlers, reraise_fatal_signal, restore_supervisor_signal_handlers,
+    set_raw_fd_nonblock, should_restore_tty_sigs, signal_is_ignored, stdout_is_pipe_or_socket,
+    take_forwarded_signal, term_grace, write_all_patient,
 };
 
 const MAX_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
@@ -2201,9 +2201,10 @@ fn execute_leader(
         }
         let (err_b, err_exceeded) = h_err.join().unwrap_or_default();
         #[cfg(unix)]
-        let abort_for_sig = |ch: &mut std::process::Child, sig: i32| {
-            // Wake `f_out`/`f_err` before `std::thread::scope` joins them; keep `FORWARDED_SIGNAL`
-            // non-zero until after the scope exits so any blocked `wait_fd_writable` sees it too.
+        let abort_for_sig = |ch: &mut std::process::Child, sig: i32| -> ! {
+            // Terminate the whole process via `reraise_fatal_signal` right after reaping `git`
+            // and releasing the lockfile: `f_out`/`f_err` may be blocked in kernel `write(1/2)`
+            // on a full paused pipe, which would deadlock `std::thread::scope` join.
             for q in [oq_ref, eq_ref] {
                 q.mark_reader_closed();
                 q.finish_producer();
@@ -2211,11 +2212,12 @@ fn execute_leader(
             let _ = term_grace(ch, (child_pid, own_pgrp), sig, 128 + sig);
             ACTIVE_LEADER_PGID.store(0, AtomicOrdering::Release);
             drop(slot_ref.lock().map(|mut g| g.take()));
-            Some((Err(io::Error::other("signaled")), sig))
+            let _ = take_forwarded_signal();
+            reraise_fatal_signal(sig)
         };
         #[cfg(unix)]
         if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
-            return abort_for_sig(&mut child, sig);
+            abort_for_sig(&mut child, sig);
         }
         let status = loop {
             match child.try_wait() {
@@ -2223,7 +2225,7 @@ fn execute_leader(
                 Ok(None) => {
                     #[cfg(unix)]
                     if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
-                        return abort_for_sig(&mut child, sig);
+                        abort_for_sig(&mut child, sig);
                     }
                     #[cfg(unix)]
                     exit_wait.wait_ms(250);
@@ -2250,7 +2252,8 @@ fn execute_leader(
                 q.finish_producer();
             }
             drop(slot_ref.lock().map(|mut g| g.take()));
-            return Some((status, sig));
+            let _ = take_forwarded_signal();
+            reraise_fatal_signal(sig);
         }
         let completed_mono = monotonic_nanos();
         if let Ok(ref st) = status
@@ -2295,21 +2298,17 @@ fn execute_leader(
         if (completed_mono & 0x1f00) == 0 || out_b.len() + err_b.len() >= 256 * 1024 {
             prune_stale_flights(ctx.0);
         }
-        Some((status, 0))
+        #[cfg(unix)]
+        restore_supervisor_signal_handlers();
+        Some(status)
     });
     #[cfg(unix)]
-    {
-        if let Some((_, sig @ 1..)) = outcome {
-            let _ = take_forwarded_signal();
-            reraise_fatal_signal(sig);
-        }
-        if stdout_epipe.load(AtomicOrdering::Acquire) {
-            reraise_fatal_signal(libc::SIGPIPE);
-        }
+    if stdout_epipe.load(AtomicOrdering::Acquire) {
+        reraise_fatal_signal(libc::SIGPIPE);
     }
     match outcome {
-        Some((Ok(st), _)) => propagate_exit_status(st),
-        Some((Err(_), _)) => 1,
+        Some(Ok(st)) => propagate_exit_status(st),
+        Some(Err(_)) => 1,
         None => run_git_supervised(git_bin, args, None),
     }
 }

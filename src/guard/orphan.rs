@@ -244,10 +244,10 @@ fn proc_activity_observable(_pid: u32) -> bool {
 #[cfg(target_os = "linux")]
 pub(super) fn proc_in_disk_sleep(pid: u32) -> bool {
     let check_one = |p: u32| {
-        fs::read_to_string(format!("/proc/{p}/stat"))
+        fs::read(format!("/proc/{p}/stat"))
             .ok()
-            .and_then(|s| s.get(s.rfind(')')? + 2..)?.chars().next())
-            .is_some_and(|st| st == 'D')
+            .and_then(|s| s.get(s.iter().rposition(|&b| b == b')')? + 2).copied())
+            .is_some_and(|st| st == b'D')
     };
     check_one(pid)
         || (pid == std::process::id() && linux_child_pids(pid).into_iter().any(check_one))
@@ -260,12 +260,14 @@ pub(super) fn proc_in_disk_sleep(_pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn proc_single_cpu_ticks(pid: u32) -> u64 {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
+    fs::read(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
-            let mut it = s.get(s.rfind(')')? + 2..)?.split_whitespace();
-            let u: u64 = it.nth(11)?.parse().ok()?;
-            Some(u.wrapping_add(it.next()?.parse().ok()?))
+            let after = s.get(s.iter().rposition(|&b| b == b')')? + 2..)?;
+            let mut it = after.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty());
+            let u: u64 = std::str::from_utf8(it.nth(11)?).ok()?.parse().ok()?;
+            let k: u64 = std::str::from_utf8(it.next()?).ok()?.parse().ok()?;
+            Some(u.wrapping_add(k))
         })
         .unwrap_or(0)
 }
