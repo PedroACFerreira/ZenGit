@@ -133,16 +133,10 @@ impl ExtraConfigFacts {
                         match lc.as_slice() {
                             b"auto" => CoreAbbrev::Auto,
                             b"false" | b"no" | b"off" | b"" => CoreAbbrev::Off,
-                            _ if !lc.is_empty() && lc.iter().all(u8::is_ascii_digit) => {
-                                match std::str::from_utf8(&lc)
-                                    .ok()
-                                    .and_then(|s| s.parse::<usize>().ok())
-                                {
-                                    Some(n) if (4..=40).contains(&n) => CoreAbbrev::Fixed(n),
-                                    _ => CoreAbbrev::Unknown,
-                                }
-                            }
-                            _ => CoreAbbrev::Unknown,
+                            _ => match crate::cli::parse_git_int_config(v) {
+                                Ok(n) if (4..=40).contains(&n) => CoreAbbrev::Fixed(n as usize),
+                                _ => CoreAbbrev::Unknown,
+                            },
                         }
                     }
                 };
@@ -262,8 +256,11 @@ impl RepoContext {
             "GIT_SHALLOW_FILE",
             "GIT_EXTERNAL_DIFF",
         ]) || has_invalid_git_bool_env()
-            || env::var_os("XDG_CONFIG_HOME")
-                .is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute());
+            || ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "HOME", "USERPROFILE"]
+                .into_iter()
+                .any(|k| {
+                    env::var_os(k).is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute())
+                });
         if has_any_env(&["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
             (cfg.index_off, cfg.passthrough_only) = (true, true);
         }
@@ -1899,16 +1896,27 @@ fn eval_simple_include_if_gitdir(
         Some(p) => (false, p),
         None => (true, cond.strip_prefix(b"gitdir/i:")?),
     };
-    if raw_pat.is_empty() || raw_pat.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\' | 0)) {
+    if raw_pat.is_empty()
+        || raw_pat.windows(2).any(|w| w == b"//")
+        || raw_pat.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\' | 0))
+    {
         return None;
     }
     let pat_str = std::str::from_utf8(raw_pat).ok()?.strip_suffix('/')?;
+    if pat_str.split('/').any(|s| s == "." || s == "..") {
+        // Note: leading `./` is handled below; reject interior `.` or `..` segments.
+        if !pat_str.starts_with("./") || pat_str[2..].split('/').any(|s| s == "." || s == "..") {
+            return None;
+        }
+    }
     let exp_dir = if let Some(rest) = pat_str.strip_prefix("~/") {
+        (!rest.is_empty() && !rest.starts_with('/')).then_some(())?;
         user_home_dir()?.join(rest)
     } else if let Some(rest) = pat_str.strip_prefix("./") {
+        (!rest.is_empty() && !rest.starts_with('/')).then_some(())?;
         base_file.parent()?.join(rest)
     } else {
-        pat_str.starts_with('/').then(|| PathBuf::from(pat_str))?
+        (pat_str.starts_with('/') && pat_str.len() > 1).then(|| PathBuf::from(pat_str))?
     };
     let with_slash = |p: &Path| {
         p.to_str().map(|s| if s.ends_with('/') { s.to_string() } else { format!("{s}/") })

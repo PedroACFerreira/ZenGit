@@ -2245,6 +2245,39 @@ fn round3_whole_repo_audit_regressions() {
                 &[("PATH", &path_env), ("XDG_CONFIG_HOME", "rel_xdg")],
             );
             let _ = fs::remove_dir_all(r.root.join("rel_xdg"));
+
+            // Round 15: octal `core.abbrev=010`, `includeIf` doubled-slash patterns (`~///`, `.///`),
+            // and relative `GIT_CONFIG_GLOBAL` with `-C`.
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &["-c", "core.abbrev=010", "rev-parse", "--short", "HEAD"],
+                &[],
+            );
+            let bad_inc = r.cache.join("bad_abbrev_inc.cfg");
+            fs::write(&bad_inc, b"[core]\n\tabbrev = 19\n").unwrap();
+            git_in_ok(
+                &r.root,
+                &["config", "includeIf.gitdir:~///.path", bad_inc.to_str().unwrap()],
+            );
+            git_in_ok(
+                &r.root,
+                &["config", "includeIf.gitdir:.///.path", bad_inc.to_str().unwrap()],
+            );
+            assert_dir_parity(&r.root, &r.cache, &["rev-parse", "--short", "HEAD"], &[]);
+            git_in_ok(&r.root, &["config", "--unset", "includeIf.gitdir:~///.path"]);
+            git_in_ok(&r.root, &["config", "--unset", "includeIf.gitdir:.///.path"]);
+            let _ = fs::remove_file(&bad_inc);
+
+            fs::write(r.root.join("rel_global.cfg"), b"[core]\n\tabbrev = 17\n").unwrap();
+            assert_dir_parity(
+                &r.cache,
+                &r.cache,
+                &["-C", r.root.to_str().unwrap(), "rev-parse", "--short", "HEAD"],
+                &[("GIT_CONFIG_GLOBAL", "rel_global.cfg")],
+            );
+            let _ = fs::remove_file(r.root.join("rel_global.cfg"));
+
             git_in_ok(&r.root, &["config", "--unset", "diff.renames"]);
             let _ = fs::remove_dir_all(&xdg_abs);
             let _ = fs::remove_file(&global_attr);

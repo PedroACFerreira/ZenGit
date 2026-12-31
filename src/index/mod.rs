@@ -161,7 +161,7 @@ pub(super) fn try_ficlone(src: &mut std::fs::File, dst: &mut std::fs::File) -> b
             os::fd::AsRawFd,
         };
         #[allow(clippy::unnecessary_cast)]
-        let ok = unsafe { libc::ioctl(dst.as_raw_fd(), 0x4004_9409u32 as _, src.as_raw_fd()) == 0 };
+        let ok = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE as _, src.as_raw_fd()) == 0 };
         if !ok {
             let _ = src.seek(SeekFrom::Start(0));
             let _ = dst.set_len(0);

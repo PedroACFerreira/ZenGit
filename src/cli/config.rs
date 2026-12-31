@@ -81,7 +81,7 @@ pub fn mix_config_bytes(h: &mut u64, tag: &[u8], val: &[u8]) {
 }
 
 #[inline]
-fn parse_git_int_config(raw: &[u8]) -> Result<i64, ()> {
+pub(crate) fn parse_git_int_config(raw: &[u8]) -> Result<i64, ()> {
     let s = raw.trim_ascii();
     let (digits, mult) = match (*s.last().ok_or(())?).to_ascii_lowercase() {
         b'k' => (&s[..s.len() - 1], 1024i64),
