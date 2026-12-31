@@ -409,7 +409,8 @@ pub(super) fn resolve_fp_jump_revs(
     rev: Option<&str>,
 ) -> Option<(Option<usize>, usize, Option<String>)> {
     let Some(rs) = rev else {
-        let cid = m.lookup_oid(&repo.head_oid?)?;
+        let h = repo.head_oid.filter(|o| repo.object_exists_in_odb(o))?;
+        let cid = m.lookup_oid(&h)?;
         return (!m.has_corrupt_block()).then_some((None, cid, None));
     };
     (!rs.contains("...")).then_some(())?;

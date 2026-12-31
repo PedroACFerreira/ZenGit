@@ -2618,8 +2618,50 @@ fn round3_whole_repo_audit_regressions() {
                 ] {
                     assert_dir_parity(&r.root, &r.cache, args, &[]);
                 }
+                fs::write(r.root.join(".git/HEAD"), format!("{ghost}\n")).unwrap();
+                for args in [
+                    &["rev-list", "--count", "HEAD"][..],
+                    &["log", "-n", "1", "--oneline", "-S", "fn"][..],
+                    &["last-modified", "--", "src/sub/lib.rs"][..],
+                ] {
+                    assert_dir_parity(&r.root, &r.cache, args, &[]);
+                }
+                git_in_ok(&r.root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
                 git_in_ok(&r.root, &["update-ref", "-d", "refs/heads/ghost_br"]);
                 git_in_ok(&r.root, &["update-ref", "-d", "refs/tags/ghost_tag"]);
+
+                git_in_ok(
+                    &r.root,
+                    &["tag", "-a", "-m", "ephemeral annotated", "ghost_ann", "HEAD"],
+                );
+                let ann_hex = String::from_utf8(
+                    Command::new(stock_git())
+                        .current_dir(&r.root)
+                        .args(["rev-parse", "refs/tags/ghost_ann"])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap();
+                let ann = ann_hex.trim();
+                git_in_ok(&r.root, &["pack-refs", "--all"]);
+                let ann_p = r.root.join(".git/objects").join(&ann[..2]).join(&ann[2..]);
+                #[cfg(unix)]
+                if let Ok(m) = fs::metadata(&ann_p) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = m.permissions();
+                    perms.set_mode(0o644);
+                    let _ = fs::set_permissions(&ann_p, perms);
+                }
+                fs::remove_file(&ann_p).unwrap();
+                for args in [
+                    &["rev-list", "--count", "--tags"][..],
+                    &["rev-list", "--count", "--all"][..],
+                    &["log", "-n", "1", "--oneline", "--tags", "-S", "fn"][..],
+                ] {
+                    assert_dir_parity(&r.root, &r.cache, args, &[]);
+                }
+                git_in_ok(&r.root, &["update-ref", "-d", "refs/tags/ghost_ann"]);
                 let _ = Command::new(zgit_bin())
                     .current_dir(&r.root)
                     .env("ZGIT_CACHE_DIR", &r.cache)

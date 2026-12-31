@@ -502,6 +502,9 @@ impl MappedIndex {
         head_oid: &Oid20,
         limit: usize,
     ) -> Option<Vec<usize>> {
+        if !repo.object_exists_in_odb(head_oid) {
+            return None;
+        }
         if self.head_oid == *head_oid && self.head_walk_len > 0 {
             (0..self.head_walk_len.min(limit)).map(|p| self.walk_cid_at(p)).collect()
         } else {

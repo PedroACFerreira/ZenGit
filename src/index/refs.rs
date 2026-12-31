@@ -893,14 +893,8 @@ impl RepoContext {
         if !pr.valid {
             return None;
         }
-        let (fully_peeled, mut odb_slot) = (
-            pr.fully_peeled,
-            if strict_symrefs {
-                Some(Some(GitOdb::open_fast(&self.common_git_dir)?))
-            } else {
-                None
-            },
-        );
+        let (fully_peeled, mut odb_slot) =
+            (pr.fully_peeled, Some(Some(GitOdb::open_fast(&self.common_git_dir)?)));
         if let Some(Some(odb)) = odb_slot.as_ref()
             && !scan.out.values().all(|o| odb.object_exists_fast(o))
         {
@@ -920,8 +914,7 @@ impl RepoContext {
                     None if fully_peeled || !k.starts_with(b"refs/tags/") => oid,
                     None => peel_tag_oid_with_odb(&self.common_git_dir, &oid, &mut odb_slot),
                 };
-                if strict_symrefs
-                    && let Some(Some(odb)) = odb_slot.as_ref()
+                if let Some(Some(odb)) = odb_slot.as_ref()
                     && (!odb.object_exists_fast(&oid)
                         || (target != oid && !odb.object_exists_fast(&target)))
                 {

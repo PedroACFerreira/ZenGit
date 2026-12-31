@@ -100,7 +100,8 @@ pub(super) fn try_accel_blame(bin: &Path, raw: &[OsString], sp: &ReadonlySplit<'
                 verify_start_regular_file(&repo, &mapped, cid, &exact[0].0).then_some(cid)?
             }
             None => {
-                let cid = mapped.lookup_oid(&repo.head_oid?)?;
+                let h = repo.head_oid.filter(|o| repo.object_exists_in_odb(o))?;
+                let cid = mapped.lookup_oid(&h)?;
                 let ref_check = (!saw_dd)
                     .then(|| std::str::from_utf8(file_arg.as_encoded_bytes()).ok())
                     .flatten();

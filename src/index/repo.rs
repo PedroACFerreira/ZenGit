@@ -559,6 +559,13 @@ impl RepoContext {
     }
 
     #[inline]
+    pub fn object_exists_in_odb(&self, oid: &Oid20) -> bool {
+        *oid != ZERO_OID
+            && GitOdb::open_fast(&self.common_git_dir)
+                .is_some_and(|odb| odb.object_exists_fast(oid))
+    }
+
+    #[inline]
     fn cached_fps(&self) -> Option<(u32, u32)> {
         *self.fp_cache.get_or_init(|| compute_odb_and_shallow_fingerprints(&self.common_git_dir))
     }

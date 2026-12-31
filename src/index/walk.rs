@@ -220,7 +220,10 @@ impl MappedIndex {
     }
 
     pub fn count_cached_head_walk(&self, repo: &RepoContext, head_oid: &Oid20) -> Option<usize> {
-        if self.has_corrupt_block() || self.min_commit_ts.is_some() || self.max_commit_ts.is_some()
+        if self.has_corrupt_block()
+            || self.min_commit_ts.is_some()
+            || self.max_commit_ts.is_some()
+            || !repo.object_exists_in_odb(head_oid)
         {
             return None;
         }
@@ -258,6 +261,9 @@ impl MappedIndex {
         include_merges: bool,
         icase_regex: bool,
     ) -> Option<FilteredHeadWalk> {
+        if !repo.object_exists_in_odb(head_oid) {
+            return None;
+        }
         if *head_oid == self.head_oid {
             return self.filter_main_walk_with_stats(plan, include_merges, icase_regex);
         }
@@ -443,7 +449,8 @@ impl MappedIndex {
             if !neg_cids.is_empty() {
                 return None;
             }
-            pos_cids.push(self.lookup_oid(&repo.head_oid?)?);
+            let h = repo.head_oid.filter(|o| repo.object_exists_in_odb(o))?;
+            pos_cids.push(self.lookup_oid(&h)?);
         }
         pos_cids.sort_unstable();
         pos_cids.dedup();

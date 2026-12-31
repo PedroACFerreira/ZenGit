@@ -458,6 +458,9 @@ impl MappedIndex {
         path_set: &PathSet,
         repo_has_bdat: bool,
     ) -> PathWalkResult {
+        if !repo.object_exists_in_odb(head_oid) {
+            return PathWalkResult::FallbackStage1;
+        }
         let (plan, include_merges, icase_regex) =
             (spec.needle, spec.include_merges, spec.icase_regex);
         let wt_walk_cids = if *head_oid == self.head_oid {
