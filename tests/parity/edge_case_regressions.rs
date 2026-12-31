@@ -1761,11 +1761,21 @@ fn round3_whole_repo_audit_regressions() {
             }
             git_in_ok(&repo, &["update-ref", "FOO_HEAD", "HEAD~1"]);
             git_in_ok(&repo, &["branch", "FOO_HEAD", "HEAD~2"]);
+            git_in_ok(&repo, &["update-ref", "config", "HEAD~1"]);
+            git_in_ok(&repo, &["branch", "config", "HEAD~2"]);
+            git_in_ok(&repo, &["branch", "dangling_br", "HEAD~1"]);
+            git_in_ok(
+                &repo,
+                &["symbolic-ref", "refs/remotes/dangling_br/HEAD", "refs/remotes/dangling_br/gone"],
+            );
             assert!(zgit_in(&repo, &cache, &["--rebuild-index"], &[]).status.success());
             for q in [
                 &["rev-list", "--count", "FOO_HEAD"][..],
                 &["show", "-s", "--format=%H", "FOO_HEAD"],
                 &["rev-parse", "FOO_HEAD"],
+                &["rev-parse", "config"],
+                &["log", "-1", "--format=%H", "config", "--"],
+                &["rev-parse", "dangling_br"],
                 &["rev-parse", "HEAD"],
             ] {
                 assert_dir_parity(&repo, &cache, q, &[]);
@@ -1799,5 +1809,38 @@ fn round3_whole_repo_audit_regressions() {
         r.git_ok(&["checkout", "-q", "--", "sub/lin.txt"]);
         r.par(&["diff", "--", "sub/lin.txt"]);
         r.par(&["diff", "HEAD", "--", "sub/lin.txt"]);
+
+        // 6. Round 4: `-C ..` / nested-repo `-C ../..` singleflight discovery + conflicting pathspec env.
+        fs::create_dir_all(r.root.join("a/b/child")).unwrap();
+        git_in_ok(&r.root.join("a/b/child"), &["init", "-q", "-b", "main"]);
+        git_in_ok(&r.root.join("a/b/child"), &["config", "user.name", "ZenGit Test"]);
+        git_in_ok(&r.root.join("a/b/child"), &["config", "user.email", "test@zengit.dev"]);
+        git_in_ok(&r.root.join("a/b/child"), &["config", "commit.gpgsign", "false"]);
+        fs::write(r.root.join("a/b/child/c.txt"), b"c1\n").unwrap();
+        git_in_ok(&r.root.join("a/b/child"), &["add", "c.txt"]);
+        git_in_ok(&r.root.join("a/b/child"), &["commit", "-q", "-m", "child1"]);
+        assert_dir_parity(&r.root.join("a/b/child"), &r.cache, &["-C", "../..", "diff"], &[]);
+        r.write_file("sub/lin.txt", b"l1\nOUTER_EDIT_1\n");
+        assert_dir_parity(&r.root.join("a/b/child"), &r.cache, &["-C", "../..", "diff"], &[]);
+        assert_dir_parity(
+            &r.root.join("a/b"),
+            &r.cache,
+            &["-C", "../..", "diff", "--", "sub/lin.txt"],
+            &[],
+        );
+        r.write_file("sub/lin.txt", b"l1\nOUTER_EDIT_2\n");
+        assert_dir_parity(
+            &r.root.join("a/b"),
+            &r.cache,
+            &["-C", "../..", "diff", "--", "sub/lin.txt"],
+            &[],
+        );
+        r.git_ok(&["checkout", "-q", "--", "sub/lin.txt"]);
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["grep", "NEVER_PRESENT_R4_999", "HEAD", "HEAD~1"],
+            &[("GIT_GLOB_PATHSPECS", "1"), ("GIT_NOGLOB_PATHSPECS", "1")],
+        );
     }
 }

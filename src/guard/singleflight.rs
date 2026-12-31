@@ -588,6 +588,9 @@ fn resolve_scoped_diff_paths(post_dd: &[&[u8]], wt: &Path, start_dir: &Path) -> 
     let Ok(prefix) = start_dir.strip_prefix(wt) else {
         return Vec::new();
     };
+    if !prefix.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(post_dd.len());
     for &raw in post_dd {
         let Some(p) = crate::sys::path_from_os_bytes(raw) else {
@@ -1600,6 +1603,7 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
     let orig_cwd = env::current_dir().ok()?;
     let mut cur = orig_cwd.clone();
     scan_sf_globals(args, Some(&mut cur), true)?;
+    let mut cur = crate::sys::strip_win_verbatim(fs::canonicalize(&cur).ok()?);
     let start_dir = cur.clone();
 
     let git_dir = loop {
@@ -2120,6 +2124,8 @@ fn execute_leader(
     #[cfg(unix)]
     let child_pid = child.id() as libc::pid_t;
     #[cfg(unix)]
+    let exit_wait = super::ChildExitWait::new(child_pid);
+    #[cfg(unix)]
     if own_pgrp {
         ACTIVE_LEADER_PGID.store(child_pid, AtomicOrdering::Release);
     }
@@ -2186,7 +2192,18 @@ fn execute_leader(
                     if let sig @ 1.. = FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) {
                         return abort_for_sig(&mut child, sig);
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    #[cfg(unix)]
+                    exit_wait.wait_ms(250);
+                    #[cfg(all(windows, target_pointer_width = "64"))]
+                    unsafe {
+                        use std::os::windows::io::AsRawHandle;
+                        unsafe extern "system" {
+                            fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+                        }
+                        let _ = WaitForSingleObject(child.as_raw_handle() as _, 250);
+                    }
+                    #[cfg(not(any(unix, all(windows, target_pointer_width = "64"))))]
+                    std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => break Err(e),
             }

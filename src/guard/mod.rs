@@ -599,6 +599,68 @@ type InlineStdin<'a> = Option<(std::process::ChildStdin, &'a [u8])>;
 type SupCfg = (libc::pid_t, bool, ParentWatch, Option<Duration>);
 
 #[cfg(unix)]
+pub(super) struct ChildExitWait {
+    owned_fd: Option<libc::c_int>,
+    sigchld_rfd: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+impl ChildExitWait {
+    pub(super) fn new(pid: libc::pid_t) -> Self {
+        #[cfg(target_os = "linux")]
+        let owned_fd = unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint);
+            (fd >= 0).then_some(fd as libc::c_int)
+        };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let owned_fd = orphan::open_kqueue_proc_exit(pid).ok();
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        let owned_fd: Option<libc::c_int> = None;
+        let _ = pid;
+        let sigchld_rfd = owned_fd.is_none().then(sigchld_self_pipe_read_fd).flatten();
+        Self { owned_fd, sigchld_rfd }
+    }
+
+    pub(super) fn wait_ms(&self, max_ms: libc::c_int) {
+        if FORWARDED_SIGNAL.load(AtomicOrdering::Acquire) != 0 {
+            return;
+        }
+        if let Some(fd) = self.owned_fd.or(self.sigchld_rfd) {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let _ = unsafe { libc::poll(&mut pfd, 1, max_ms) };
+            if let Some(rfd) = self.sigchld_rfd {
+                let mut drain = [0u8; 64];
+                while unsafe { libc::read(rfd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(max_ms.clamp(1, 5) as u64));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildExitWait {
+    fn drop(&mut self) {
+        if let Some(fd) = self.owned_fd.take() {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+#[cfg(unix)]
 fn supervise(
     child: &mut Child,
     (pid, own_pgrp, parent, stall): SupCfg,

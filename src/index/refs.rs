@@ -430,10 +430,9 @@ impl PackedRefsCache {
         (cache, head_oid, has_replace)
     }
 
-    /// `Ok(())` only when stock `git` confirms the `reftable` holds no root-level ref called
-    /// `name`. `show-ref --head` never lists such refs, yet `git update-ref <name>` can create
-    /// them under any spelling, and DWIM rule 0 prefers them over a same-named branch or tag.
-    fn confirm_no_reftable_root_ref(&self, name: &str) -> Result<(), ()> {
+    /// `Ok(())` only when stock `git` confirms the `reftable` holds no ref called `name`
+    /// (including root-level pseudorefs and dangling symbolic refs omitted by `show-ref --head`).
+    fn confirm_no_reftable_ref(&self, name: &str) -> Result<(), ()> {
         let ctx = self.reftable_ctx.as_deref().ok_or(())?;
         let mut cmd = Command::new(&ctx.git_bin);
         apply_git_context(&mut cmd, &ctx.global_args, &ctx.work_base);
@@ -564,7 +563,12 @@ fn resolve_packed_only(env: &RefResolveEnv<'_>, ref_name: &str) -> Result<Option
     let fresh =
         (!env.is_reftable).then(|| reload_packed_if_changed(env.common, env.packed_refs)).flatten();
     let pr = fresh.as_ref().unwrap_or(env.packed_refs);
-    let Some((oid, peeled)) = pr.lookup(ref_name.as_bytes())? else { return Ok(None) };
+    let Some((oid, peeled)) = pr.lookup(ref_name.as_bytes())? else {
+        if env.is_reftable {
+            pr.confirm_no_reftable_ref(ref_name)?;
+        }
+        return Ok(None);
+    };
     if !env.peel_tags {
         return Ok(Some(oid));
     }
@@ -625,17 +629,20 @@ fn resolve_dwim_candidate(
         if cand == "HEAD" {
             return Ok(repo.head_oid);
         }
-        let is_git_meta = ["config", "config.worktree", "index", "description"].contains(&cand)
-            || ["packed-refs", "commondir", "gitdir"].contains(&cand)
-            || ["COMMIT_EDITMSG", "TAG_EDITMSG", "MERGE_MSG", "SQUASH_MSG"].contains(&cand);
-        if !is_valid_ref_component(cand) || is_git_meta {
+        if !is_valid_ref_component(cand) {
             return Ok(None);
         }
         if repo.cfg.is_reftable {
             if is_valid_git_ref_name(cand) {
                 return Err(());
             }
-            return repo.packed_refs.confirm_no_reftable_root_ref(cand).map(|()| None);
+            return repo.packed_refs.confirm_no_reftable_ref(cand).map(|()| None);
+        }
+        let is_git_meta = ["config", "config.worktree", "index", "description"].contains(&cand)
+            || ["packed-refs", "commondir", "gitdir"].contains(&cand)
+            || ["COMMIT_EDITMSG", "TAG_EDITMSG", "MERGE_MSG", "SQUASH_MSG"].contains(&cand);
+        if is_git_meta {
+            return Ok(None);
         }
         let hit = |d: &Path| fs::symlink_metadata(d.join(cand)).is_ok_and(|m| !m.is_dir());
         let found = hit(&repo.git_dir)

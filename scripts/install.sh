@@ -252,13 +252,20 @@ trap 'cleanup_installer_temps; exit 130' INT
 trap 'cleanup_installer_temps; exit 143' TERM
 
 http_download() {
-  local url="$1" dest="$2" max_s="${3:-180}" tls=()
+  local url="$1" dest="$2" max_s="${3:-180}" tls=() wtls=()
   # Force HTTPS + TLS 1.2+ for network fetches; leave `file://` (and other local schemes) usable.
-  case "$url" in https://*) tls=(--proto '=https' --tlsv1.2) ;; esac
+  case "$url" in
+    https://*)
+      tls=(--proto '=https' --tlsv1.2)
+      if command -v wget >/dev/null 2>&1 && wget --help 2>&1 | "$SYS_GREP" -q -- '--https-only'; then
+        wtls=(--https-only)
+      fi
+      ;;
+  esac
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL ${tls[@]+"${tls[@]}"} --connect-timeout 15 --max-time "$max_s" "$url" -o "$dest" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout=15 --tries=2 -O "$dest" "$url" 2>/dev/null
+    wget -q ${wtls[@]+"${wtls[@]}"} --timeout=15 --tries=2 -O "$dest" "$url" 2>/dev/null
   elif command -v fetch >/dev/null 2>&1; then
     fetch -q -T 15 -o "$dest" "$url" 2>/dev/null
   elif [[ "$HOST_OS" == "OpenBSD" ]] && command -v ftp >/dev/null 2>&1; then
@@ -354,9 +361,8 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
               _ZIP_DONE=0
               if command -v unzip >/dev/null 2>&1 && _ENTRIES="$(unzip -Z -1 "$_ZIP_SRC" 2>/dev/null)"; then
                 "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
-                if _MODES="$(unzip -Z "$_ZIP_SRC" 2>/dev/null)" && ! zipinfo_listing_is_plain "$_MODES"; then
-                  die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
-                fi
+                _MODES="$(LC_ALL=C unzip -Z "$_ZIP_SRC" 2>/dev/null)" || die1 "corrupt zip metadata in ${_ARCH_NAME}"
+                zipinfo_listing_is_plain "$_MODES" || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
                 if unzip -q "$_ZIP_SRC" -d "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
               fi
               if [[ "$_ZIP_DONE" -eq 0 ]] && command -v python3 >/dev/null 2>&1; then
@@ -409,20 +415,21 @@ PYZIP
                   die1 "unsafe archive ${_ARCH_NAME}"
                 fi
               fi
-              if [[ "$_ZIP_DONE" -eq 0 ]] && command -v tar >/dev/null 2>&1 && _ENTRIES="$(tar -tf "$_ZIP_SRC" 2>/dev/null)"; then
+              if [[ "$_ZIP_DONE" -eq 0 ]] && command -v tar >/dev/null 2>&1 && _ENTRIES="$(LC_ALL=C TAR_OPTIONS= tar -tf "$_ZIP_SRC" 2>/dev/null)"; then
                 rm -rf "$_EXT_DIR" 2>/dev/null || true; mkdir -p "$_EXT_DIR"
                 "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
-                if tar -xf "$_ZIP_SRC" -C "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
+                _MODES="$(LC_ALL=C TAR_OPTIONS= tar -tvf "$_ZIP_SRC" 2>/dev/null)" || die1 "corrupt archive ${_ARCH_NAME}"
+                tar_listing_is_plain "$_MODES" || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
+                if LC_ALL=C TAR_OPTIONS= tar -xf "$_ZIP_SRC" -C "$_EXT_DIR" 2>/dev/null; then _ZIP_DONE=1; fi
               fi
               [[ "$_ZIP_DONE" -eq 1 ]] || die1 "corrupt archive or no zip extractor available (unzip, python3, powershell.exe, or bsdtar)"
               [[ -z "$(find "$_EXT_DIR" ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe symlink or special entry in ${_ARCH_NAME}"
             else
-              _ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
+              _ENTRIES="$(LC_ALL=C TAR_OPTIONS= tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt archive ${_ARCH_NAME}"
               "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$)|\\)' <<<"$_ENTRIES" && die1 "unsafe path in ${_ARCH_NAME}"
-              if _MODES="$(tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null)"; then
-                tar_listing_is_plain "$_MODES" || die1 "unsafe symlink, hardlink, or special entry in ${_ARCH_NAME}"
-              fi
-              tar -xzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -C "$_EXT_DIR"
+              _MODES="$(LC_ALL=C TAR_OPTIONS= tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null)" || die1 "corrupt archive ${_ARCH_NAME}"
+              tar_listing_is_plain "$_MODES" || die1 "unsafe symlink, hardlink, or special entry in ${_ARCH_NAME}"
+              LC_ALL=C TAR_OPTIONS= tar -xzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -C "$_EXT_DIR"
               [[ -z "$(find "$_EXT_DIR" ! -type f ! -type d 2>/dev/null)" ]] || die1 "unsafe link or special entry in ${_ARCH_NAME}"
             fi
             _HIT="$(find "$_EXT_DIR" -maxdepth 2 -type f \( -name zgit -o -name 'zgit.exe' \) | head -n 1 || true)"

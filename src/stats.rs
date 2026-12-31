@@ -20,8 +20,8 @@ use memmap2::MmapRaw;
 use crate::{
     auth::{cache_secret_for_file, mix64, siphash24_keyed},
     sys::{
-        atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u32,
-        le_u64, open_private_ro, open_private_temp,
+        atomic_replace_file, cache_root_dir, create_private_dir_all, le_i32, le_u16, le_u64,
+        open_private_ro, open_private_temp,
     },
 };
 
@@ -58,6 +58,12 @@ pub const CNT_ORPHAN_REAPED: usize = 9;
 pub const CNT_BYPASS: usize = 10;
 /// Accelerated plumbing answered in-process: no `git` child was spawned.
 pub const CNT_INPROC_PLUMB: usize = 11;
+/// Long-lived pipe/protocol sessions (`cat-file --batch`, pack transports) tracked outside per-call latency.
+pub const CNT_STREAM_TIMED: usize = 12;
+pub const CNT_STREAM_WALL_US: usize = 13;
+/// Process user+system CPU microseconds sampled via `getrusage(RUSAGE_SELF)` at exit.
+pub const CNT_SELF_CPU_US: usize = 14;
+pub const CNT_SELF_CPU_SAMPLES: usize = 15;
 
 pub const CNT_SUB_STATUS: usize = 16;
 pub const CNT_SUB_DIFF: usize = 17;
@@ -183,12 +189,12 @@ fn open_active_stats() -> Option<SharedStats> {
     }
     let (_, mmap) = open_stats_rw(&stats_file_path()?, true)?;
     let ptr = mmap.as_mut_ptr();
-    let w0 = unsafe { &*(ptr as *const AtomicU64) }.load(Ordering::Relaxed).to_le_bytes();
-    let w1 = unsafe { &*(ptr.add(8) as *const AtomicU64) }.load(Ordering::Relaxed).to_le_bytes();
+    let w0 = unsafe { &*(ptr as *const AtomicU64) }.load(Ordering::Relaxed).to_ne_bytes();
+    let w1 = unsafe { &*(ptr.add(8) as *const AtomicU64) }.load(Ordering::Relaxed).to_ne_bytes();
     let shard = (mix64(u64::from(std::process::id())) % NUM_SHARDS as u64) as usize;
     let shard_off = SHARDS_OFF + shard * SHARD_STRIDE;
-    (&w0 == STATS_MAGIC && le_u32(&w1, 0) == STATS_VERSION)
-        .then_some(SharedStats { mmap, shard_off })
+    let ver_ok = u32::from_ne_bytes(w1[0..4].try_into().unwrap()) == STATS_VERSION;
+    (&w0 == STATS_MAGIC && ver_ok).then_some(SharedStats { mmap, shard_off })
 }
 
 #[inline]
@@ -251,7 +257,8 @@ impl SharedStats {
 
         for w in 0..(SLOT_BYTES - 8) / 8 {
             let dst = unsafe { &*(base.add(8 + w * 8) as *const AtomicU64) };
-            dst.store(le_u64(&payload, w * 8), Ordering::Relaxed);
+            let word = u64::from_ne_bytes(payload[w * 8..w * 8 + 8].try_into().unwrap());
+            dst.store(word, Ordering::Relaxed);
         }
         let _ = seq_atom.compare_exchange(odd, odd + 1, Ordering::Release, Ordering::Relaxed);
     }
@@ -262,7 +269,9 @@ pub struct ParsedShape {
     pub detail_counter: Option<usize>,
     pub log_counter: Option<usize>,
     pub is_status_porcelain: bool,
-    hint_name: Option<Vec<u8>>,
+    pub is_streaming: bool,
+    hint_from_dash_c: Option<Vec<u8>>,
+    hint_needs_cwd: bool,
     pub summary: [u8; 128],
     pub summary_len: usize,
 }
@@ -270,7 +279,14 @@ pub struct ParsedShape {
 impl ParsedShape {
     fn anonymized_repo_label(&self) -> ([u8; 32], usize) {
         let (mut repo_name, mut repo_len) = ([0u8; 32], 0usize);
-        if let Some(ref nb) = self.hint_name
+        let hint = self.hint_from_dash_c.clone().or_else(|| {
+            self.hint_needs_cwd
+                .then(|| {
+                    env::current_dir().ok()?.file_name().map(|n| n.as_encoded_bytes().to_vec())
+                })
+                .flatten()
+        });
+        if let Some(ref nb) = hint
             && !nb.is_empty()
             && let Some(sp) = stats_file_path()
             && let Some(secret) = cache_secret_for_file(&sp)
@@ -357,7 +373,9 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         no-abbrev abbrev-commit no-abbrev-commit abbrev-ref symbolic-full-name verify quiet short
         porcelain long branch untracked-files ignored ignore-submodules cached staged others deleted
         modified exclude-standard deduplicate full-name full-tree show-toplevel show-prefix
-        show-cdup git-dir git-common-dir format pretty max-count since until get get-all get-regexp get-urlmatch
+        show-cdup git-dir git-common-dir absolute-git-dir show-object-format show-ref-format
+        show-superproject-working-tree local-env-vars format pretty max-count since until get
+        get-all get-regexp get-urlmatch
         is-inside-work-tree is-inside-git-dir is-bare-repository
         is-shallow-repository show-current contains no-contains merged no-merged points-at sort
         color no-color decorate no-decorate ext-diff no-ext-diff textconv no-textconv use-mailmap
@@ -369,15 +387,26 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         no-verify ff-only no-ff autostash Continue continue abort quit hard soft mixed reachable
         changed-paths version help
     ";
+    const SAFE_ENUM_FLAGS: &str = "
+        --porcelain=v1 --porcelain=v2 --porcelain=1 --porcelain=2
+        --untracked-files=no --untracked-files=normal --untracked-files=all
+        --ignore-submodules=all --ignore-submodules=none
+        --ignore-submodules=dirty --ignore-submodules=untracked
+        --color=always --color=never --color=auto
+    ";
 
     let (cwd_hint, i) = skip_global_options(args);
 
-    let hint_name = cwd_hint
-        .map(|b| unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
-        .and_then(|os| Path::new(os).file_name())
-        .map(|n| n.as_encoded_bytes().to_vec())
-        .or_else(|| env::current_dir().ok()?.file_name().map(|n| n.as_encoded_bytes().to_vec()))
-        .filter(|b| !b.is_empty());
+    let (hint_from_dash_c, hint_needs_cwd) = match cwd_hint {
+        Some(b) => (
+            Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
+                .file_name()
+                .map(|n| n.as_encoded_bytes().to_vec())
+                .filter(|v| !v.is_empty()),
+            false,
+        ),
+        None => (None, true),
+    };
 
     let sub = args.get(i).map_or(&b""[..], |s| s.as_encoded_bytes());
     let sub_counter = match sub {
@@ -403,6 +432,22 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         b"stash" => Some(CNT_SUB_STASH),
         _ => None,
     };
+    let is_streaming = matches!(
+        sub,
+        b"upload-pack"
+            | b"receive-pack"
+            | b"index-pack"
+            | b"unpack-objects"
+            | b"fast-import"
+            | b"http-backend"
+    ) || (sub == b"cat-file"
+        && args.get(i + 1..).unwrap_or_default().iter().any(|a| {
+            let ab = a.as_encoded_bytes();
+            ab == b"--batch"
+                || ab.starts_with(b"--batch=")
+                || ab == b"--batch-check"
+                || ab.starts_with(b"--batch-check=")
+        }));
 
     let (mut summary, mut summary_len) = ([0u8; 128], 0usize);
     let mut push = |tok: &[u8]| push_tok(&mut summary, &mut summary_len, tok);
@@ -477,7 +522,9 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
                 && (in_words(b, "-s --short --porcelain")
                     || b.starts_with(b"--porcelain=")
                     || short_s);
-            if let Some(rest) = b.strip_prefix(b"--") {
+            if in_words(b, SAFE_ENUM_FLAGS) {
+                push(b);
+            } else if let Some(rest) = b.strip_prefix(b"--") {
                 let eq = rest.iter().position(|&c| c == b'=');
                 let ok = in_words(eq.map_or(rest, |e| &rest[..e]), ALLOWED_LONG_FLAGS);
                 push(match (ok, eq) {
@@ -527,7 +574,9 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         detail_counter,
         log_counter,
         is_status_porcelain,
-        hint_name,
+        is_streaming,
+        hint_from_dash_c,
+        hint_needs_cwd,
         summary,
         summary_len,
     }
@@ -585,23 +634,46 @@ pub fn record_completed(args: &[OsString], rcnt: usize, rk: u16, dur_us: u64, co
     };
     let sh = classify_and_sanitize_args(args);
     let prior = st.bump_shape(&sh, rcnt);
-    let (tc, wc) = match rcnt {
-        CNT_INPROC_PLUMB => (CNT_INPROC_TIMED, CNT_INPROC_WALL_US),
-        CNT_ACCEL_LOG | CNT_ZERO_HIT_FAST => (CNT_ACCEL_TIMED, CNT_ACCEL_WALL_US),
-        _ => (CNT_GUARDED_TIMED, CNT_GUARDED_WALL_US),
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+                let us = |t: libc::timeval| {
+                    #[allow(clippy::unnecessary_cast)]
+                    let (sec, usec) =
+                        ((t.tv_sec as i64).max(0) as u64, (t.tv_usec as i64).max(0) as u64);
+                    sec.saturating_mul(1_000_000).saturating_add(usec)
+                };
+                st.add(CNT_SELF_CPU_US, us(ru.ru_utime).saturating_add(us(ru.ru_stime)));
+                st.add(CNT_SELF_CPU_SAMPLES, 1);
+            }
+        });
+    }
+    let (tc, wc) = if sh.is_streaming {
+        (CNT_STREAM_TIMED, CNT_STREAM_WALL_US)
+    } else {
+        match rcnt {
+            CNT_INPROC_PLUMB => (CNT_INPROC_TIMED, CNT_INPROC_WALL_US),
+            CNT_ACCEL_LOG | CNT_ZERO_HIT_FAST => (CNT_ACCEL_TIMED, CNT_ACCEL_WALL_US),
+            _ => (CNT_GUARDED_TIMED, CNT_GUARDED_WALL_US),
+        }
     };
     st.add(tc, 1);
     st.add(wc, dur_us);
-    st.add(
-        match dur_us {
-            0..5_000 => CNT_LAT_LT_5MS,
-            5_000..50_000 => CNT_LAT_5_50MS,
-            50_000..250_000 => CNT_LAT_50_250MS,
-            250_000..1_000_000 => CNT_LAT_250_1000MS,
-            _ => CNT_LAT_GE_1S,
-        },
-        1,
-    );
+    if !sh.is_streaming {
+        st.add(
+            match dur_us {
+                0..5_000 => CNT_LAT_LT_5MS,
+                5_000..50_000 => CNT_LAT_5_50MS,
+                50_000..250_000 => CNT_LAT_50_250MS,
+                250_000..1_000_000 => CNT_LAT_250_1000MS,
+                _ => CNT_LAT_GE_1S,
+            },
+            1,
+        );
+    }
     let notable = match rk {
         ROUTE_ACCEL_LOG | ROUTE_ZERO_HIT_FAST | ROUTE_SF_FOLLOWER | ROUTE_ORPHAN_REAPED => true,
         // In-process answers dominate agent sessions, so after the first few keep 1 in 32 (per shard):
@@ -610,17 +682,20 @@ pub fn record_completed(args: &[OsString], rcnt: usize, rk: u16, dur_us: u64, co
         ROUTE_GUARDED_FALLBACK => dur_us >= 10_000 || code != 0,
         _ => false,
     };
-    if dur_us >= 50_000 || notable {
+    if (!sh.is_streaming && dur_us >= 50_000) || notable {
         st.push_shape(&sh, rk, dur_us, code);
     }
 }
 
 #[cfg(unix)]
 pub fn record_orphan_reap() {
+    if ALREADY_RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let Some(st) = stats_handle() else { return };
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let sh = classify_and_sanitize_args(&args);
-    st.add(CNT_ORPHAN_REAPED, 1);
+    let _ = st.bump_shape(&sh, CNT_ORPHAN_REAPED);
     st.push_shape(&sh, ROUTE_ORPHAN_REAPED, 0, 143);
 }
 
@@ -630,7 +705,7 @@ fn has_valid_stats_file(path: &Path) -> bool {
     f.metadata().is_ok_and(|m| m.len() == STATS_FILE_LEN as u64)
         && std::io::Read::read_exact(&mut f, &mut hdr).is_ok()
         && &hdr[0..8] == STATS_MAGIC
-        && le_u32(&hdr, 8) == STATS_VERSION
+        && u32::from_ne_bytes(hdr[8..12].try_into().unwrap()) == STATS_VERSION
 }
 
 fn init_fresh_stats_file(path: &Path) -> std::io::Result<()> {
@@ -640,8 +715,8 @@ fn init_fresh_stats_file(path: &Path) -> std::io::Result<()> {
     let (mut f, tmp) = open_private_temp(path, "stats")?;
     let mut buf = vec![0u8; STATS_FILE_LEN];
     buf[0..8].copy_from_slice(STATS_MAGIC);
-    buf[8..12].copy_from_slice(&STATS_VERSION.to_le_bytes());
-    buf[16..24].copy_from_slice(&now_epoch_secs().to_le_bytes());
+    buf[8..12].copy_from_slice(&STATS_VERSION.to_ne_bytes());
+    buf[16..24].copy_from_slice(&now_epoch_secs().to_ne_bytes());
     if let Err(e) = f.write_all(&buf).and_then(|()| f.sync_all()) {
         drop(f);
         let _ = fs::remove_file(&tmp);
@@ -697,17 +772,20 @@ fn open_stats_backing(path: &Path) -> Result<StatsBacking, &'static str> {
         }
         let mut raw = vec![0u8; STATS_FILE_LEN];
         std::io::Read::read_exact(&mut file, &mut raw).map_err(|_| ERR_INVALID)?;
-        let words = raw.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
+        let words = raw.as_chunks::<8>().0.iter().copied().map(u64::from_ne_bytes).collect();
         StatsBacking::Snapshot(words)
     };
-    let ok_hdr = &backing.load_u64(0, Ordering::Relaxed).to_le_bytes() == STATS_MAGIC
-        && le_u32(&backing.load_u64(8, Ordering::Relaxed).to_le_bytes(), 0) == STATS_VERSION;
+    let w1 = backing.load_u64(8, Ordering::Relaxed).to_ne_bytes();
+    let ok_hdr = &backing.load_u64(0, Ordering::Relaxed).to_ne_bytes() == STATS_MAGIC
+        && u32::from_ne_bytes(w1[0..4].try_into().unwrap()) == STATS_VERSION;
     ok_hdr.then_some(backing).ok_or(ERR_INVALID)
 }
 
 fn show_stats(path: &Path, json: bool) -> i32 {
     const _: () = assert!(
         CNT_INPROC_PLUMB == 11
+            && CNT_STREAM_TIMED == 12
+            && CNT_SELF_CPU_SAMPLES == 15
             && CNT_SUB_OTHER == 26
             && CNT_SUB_STASH == 31
             && CNT_LOG_PLAIN == 36
@@ -747,7 +825,7 @@ fn show_stats(path: &Path, json: bool) -> i32 {
         let mut payload = [0u8; SLOT_BYTES - 8];
         for w in 0..(SLOT_BYTES - 8) / 8 {
             let word = backing.load_u64(base + 8 + w * 8, Ordering::Relaxed);
-            payload[w * 8..w * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            payload[w * 8..w * 8 + 8].copy_from_slice(&word.to_ne_bytes());
         }
         fence(Ordering::Acquire);
         if backing.load_u64(base, Ordering::Relaxed) != s1 {
@@ -769,9 +847,12 @@ fn show_stats(path: &Path, json: bool) -> i32 {
     let [lpk, lga, lpo, lln, lpl]: [u64; 5] = c[32..37].try_into().unwrap();
     let [ac, aw, gc, gw, lt5, m50, m250, m1k, ge1s]: [u64; 9] = c[44..53].try_into().unwrap();
     let (stp, ic, iw) = (c[CNT_STATUS_PORCELAIN], c[CNT_INPROC_TIMED], c[CNT_INPROC_WALL_US]);
+    let (sc, sw, cpu_us, cpu_n) =
+        (c[CNT_STREAM_TIMED], c[CNT_STREAM_WALL_US], c[CNT_SELF_CPU_US], c[CNT_SELF_CPU_SAMPLES]);
     let accel_avg = if ac > 0 { (aw as f64 / 1000.0) / ac as f64 } else { 0.0 };
     let guard_avg = if gc > 0 { (gw as f64 / 1000.0) / gc as f64 } else { 0.0 };
     let inproc_avg = if ic > 0 { (iw as f64 / 1000.0) / ic as f64 } else { 0.0 };
+    let self_cpu_avg = if cpu_n > 0 { (cpu_us as f64 / 1000.0) / cpu_n as f64 } else { 0.0 };
 
     if json {
         let mut ev_json = String::from("[");
@@ -798,7 +879,7 @@ fn show_stats(path: &Path, json: bool) -> i32 {
              \"routes\":{{\"direct_exec\":{dex},\"fast_plumbing\":{fp},\"accelerated_log\":{al},\"zero_hit_fast\":{zf},\"singleflight_leader\":{sfl},\"singleflight_coalesced\":{sff},\"guarded_readonly\":{gro},\"log_fallback\":{gfb},\"orphan_reaped\":{orp},\"bypass\":{byp},\"inproc_plumbing\":{ipl}}},\
              \"subcommands\":{{\"status\":{st},\"status_porcelain\":{stp},\"diff\":{df},\"log\":{lg},\"rev_parse\":{rp},\"show\":{shw},\"blame\":{bl},\"grep\":{gr},\"refs\":{rf},\"remote\":{net},\"write\":{wr},\"other\":{oth},\"cat_file\":{cat},\"ls_files\":{lsf},\"config\":{cfg},\"worktree\":{wkt},\"stash\":{sth}}},\
              \"log_shapes\":{{\"pickaxe\":{lpk},\"grep_author\":{lga},\"path_only\":{lpo},\"line_L\":{lln},\"plain\":{lpl}}},\
-             \"latency\":{{\"accel_timed\":{ac},\"accel_avg_ms\":{accel_avg:.3},\"guarded_timed\":{gc},\"guarded_avg_ms\":{guard_avg:.3},\"inproc_timed\":{ic},\"inproc_avg_ms\":{inproc_avg:.3},\"lt_5ms\":{lt5},\"ms_5_50\":{m50},\"ms_50_250\":{m250},\"ms_250_1000\":{m1k},\"ge_1s\":{ge1s}}},\"recent_events\":{ev_json}}}"
+             \"latency\":{{\"accel_timed\":{ac},\"accel_avg_ms\":{accel_avg:.3},\"guarded_timed\":{gc},\"guarded_avg_ms\":{guard_avg:.3},\"inproc_timed\":{ic},\"inproc_avg_ms\":{inproc_avg:.3},\"stream_timed\":{sc},\"stream_wall_us\":{sw},\"self_cpu_samples\":{cpu_n},\"self_cpu_avg_ms\":{self_cpu_avg:.3},\"lt_5ms\":{lt5},\"ms_5_50\":{m50},\"ms_50_250\":{m250},\"ms_250_1000\":{m1k},\"ge_1s\":{ge1s}}},\"recent_events\":{ev_json}}}"
         );
         return 0;
     }
