@@ -265,6 +265,7 @@ impl PathSet {
                 || b[0] == b':'
                 || b[0] == b'/'
                 || (cfg!(windows) && (b.get(1) == Some(&b':') || b.contains(&b'\\')))
+                || b.split(|&x| x == b'/').any(|c| c == b"..")
             {
                 return None;
             }

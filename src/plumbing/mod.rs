@@ -241,7 +241,7 @@ fn try_accel_ls_files(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Option<i32> {
             && prefix.strip_prefix(path).is_some_and(|r| r.starts_with(b"/"));
         let quoted =
             !nul && path.iter().any(|&c| !(0x20..0x7f).contains(&c) || c == b'"' || c == b'\\');
-        let defer = stage != 0 || inside_gitlink || quoted;
+        let defer = stage != 0 || (mode & 0o170000 == 0o040000) || inside_gitlink || quoted;
         if !defer && path.starts_with(&prefix) {
             out.extend_from_slice(path);
             out.push(term);

@@ -3276,6 +3276,17 @@ base
         }
         git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
 
+        // Round 45: wildcard pathspec followed by `..` components (`untracked_dir/[x]/../../a.txt`)
+        // lexically collapses outside the prefix directory in stock Git and must not false-negative.
+        r.assert_parity(&[
+            "log",
+            "--oneline",
+            "-S",
+            "alpha",
+            "--",
+            "untracked_dir/[x]/../../a.txt",
+        ]);
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }
