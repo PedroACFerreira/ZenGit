@@ -351,8 +351,16 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     mkdir -p -m 0700 "$SCRATCH_DIR"
     BOOTSTRAP_CLEANUP_DIR="$(mktemp -d "$SCRATCH_DIR/zgit-bootstrap.XXXXXX")"
     _FETCHED=0
+    _REQ_TAG=""
+    if [[ -n "${ZGIT_VERSION:-}" && "${ZGIT_VERSION}" != "latest" ]]; then
+      case "${ZGIT_VERSION}" in
+        *[!0-9A-Za-z._+-]*|*..*) die1 "invalid ZGIT_VERSION '${ZGIT_VERSION}'" ;;
+      esac
+      _REQ_TAG="v${ZGIT_VERSION#v}"
+    fi
     if [[ ${#_REL_TARGETS[@]} -gt 0 && "$NATIVE_CPU" -eq 0 && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]] && can_http_download; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
+      [[ -z "$_REQ_TAG" ]] || _REL_URL="https://github.com/${REPO_SLUG}/releases/download/${_REQ_TAG}"
       if http_download "${_REL_URL}/SHA256SUMS" "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 60; then
         for _tgt in "${_REL_TARGETS[@]}"; do
           _ARCH_NAME="$(awk -v tgt="$_tgt" '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (n ~ ("^zengit-[0-9A-Za-z._+-]+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
@@ -457,9 +465,12 @@ PYZIP
       fi
     fi
     if [[ "$_FETCHED" -eq 0 ]]; then
+      if [[ -n "$_REQ_TAG" && "${ZGIT_BUILD_FROM_SOURCE:-0}" != "1" ]]; then
+        die1 "prebuilt release archive for ${_REQ_TAG} is unavailable (set ZGIT_BUILD_FROM_SOURCE=1 to build tag from source)"
+      fi
       echo "note: prebuilt release archive unavailable or skipped; building ZenGit from source ..." >&2
       command -v git >/dev/null 2>&1 || die1 "git is required to bootstrap ZenGit from source"
-      _CLONE_REF="${ZGIT_VERSION:-}"
+      _CLONE_REF="$_REQ_TAG"
       if [[ -z "$_CLONE_REF" && -f "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" ]]; then
         _PIN_VER="$(awk '{ n=$2; sub(/\r$/,"",n); sub(/^\*/,"",n); if (match(n, /^zengit-[0-9]+\.[0-9]+\.[0-9]+/)) { s=substr(n, 8, RLENGTH-7); print "v" s; exit } }' "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" || true)"
         [[ -z "$_PIN_VER" ]] || _CLONE_REF="$_PIN_VER"
@@ -467,6 +478,8 @@ PYZIP
       echo "[1/3] Cloning https://github.com/${REPO_SLUG}.git ${_CLONE_REF:+($_CLONE_REF) }into scratch workspace ..."
       if [[ -n "$_CLONE_REF" ]] && git clone --depth 1 --branch "$_CLONE_REF" "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src" 2>/dev/null; then
         :
+      elif [[ -n "$_REQ_TAG" ]]; then
+        die1 "git tag '${_REQ_TAG}' not found in https://github.com/${REPO_SLUG}.git"
       else
         rm -rf "$BOOTSTRAP_CLEANUP_DIR/src" 2>/dev/null || true
         git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src"

@@ -3024,6 +3024,61 @@ base
                         &["show", "-s", "--format=%H"],
                         &[],
                     );
+                    fs::write(&tree_p, &orig_tree).unwrap();
+
+                    // Round 34: corrupt `.git/shallow` on `rev-parse --is-shallow-repository` and
+                    // literally crafted empty-filename tree entries on `ls-tree` / `show -s`.
+                    let shallow_p = miss_r.root.join(".git/shallow");
+                    fs::write(&shallow_p, b"not-an-oid\n").unwrap();
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["rev-parse", "--is-shallow-repository"],
+                        &[],
+                    );
+                    fs::remove_file(&shallow_p).unwrap();
+
+                    let mut bad_tree_raw = b"100644 \0".to_vec();
+                    for pair in p0.as_bytes().chunks_exact(2) {
+                        bad_tree_raw.push(
+                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
+                        );
+                    }
+                    let mut ho = Command::new(stock_git())
+                        .current_dir(&miss_r.root)
+                        .args(["hash-object", "-t", "tree", "-w", "--literally", "--stdin"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    {
+                        use std::io::Write as _;
+                        ho.stdin.take().unwrap().write_all(&bad_tree_raw).unwrap();
+                    }
+                    let bad_tree_hex =
+                        String::from_utf8(ho.wait_with_output().unwrap().stdout).unwrap();
+                    let bad_tree = bad_tree_hex.trim();
+                    let mut ct = Command::new(stock_git())
+                        .current_dir(&miss_r.root)
+                        .args(["commit-tree", bad_tree])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    {
+                        use std::io::Write as _;
+                        ct.stdin.take().unwrap().write_all(b"badtree\n").unwrap();
+                    }
+                    let bad_c_hex =
+                        String::from_utf8(ct.wait_with_output().unwrap().stdout).unwrap();
+                    let bad_c = bad_c_hex.trim();
+                    assert_dir_parity(&miss_r.root, &miss_r.cache, &["ls-tree", bad_tree], &[]);
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["show", "-s", "--format=%H", bad_c],
+                        &[],
+                    );
                 }
             }
 

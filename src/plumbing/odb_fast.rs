@@ -309,7 +309,22 @@ pub(super) fn try_accel_rev_parse(git_bin: &Path, sp: &ReadonlySplit<'_>) -> Opt
                 push_bool(&mut out, !in_git && repo.worktree_root.is_some())
             }
             b"--is-shallow-repository" => {
-                push_bool(&mut out, repo.common_git_dir.join("shallow").is_file())
+                let shallow_path = repo.common_git_dir.join("shallow");
+                match fs::symlink_metadata(&shallow_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        push_bool(&mut out, false)
+                    }
+                    Ok(m) if m.is_file() => {
+                        let sb =
+                            crate::sys::read_bounded_regular_file(&shallow_path, 4 << 20).ok()?;
+                        let body = sb.strip_suffix(b"\n").filter(|b| !b.is_empty())?;
+                        body.split(|&b| b == b'\n')
+                            .all(|l| l.len() == 40 && l.iter().all(u8::is_ascii_hexdigit))
+                            .then_some(())?;
+                        push_bool(&mut out, true);
+                    }
+                    _ => return None,
+                }
             }
             b"--show-toplevel" if !in_git && !cfg!(windows) && !path_rel => {
                 push_checked_os_line(&mut out, repo.worktree_root.as_ref()?, precomp)?
@@ -1459,12 +1474,12 @@ fn tree_entry_cmp(a: &RawTreeEntry<'_>, b: &RawTreeEntry<'_>) -> std::cmp::Order
 fn parse_sorted_tree(buf: &[u8]) -> Option<Vec<RawTreeEntry<'_>>> {
     let (mut out, mut rest) = (Vec::<RawTreeEntry<'_>>::new(), buf);
     while !rest.is_empty() {
-        let sp = rest.iter().take(8).position(|&b| b == b' ')?;
+        let sp = rest.iter().take(8).position(|&b| b == b' ').filter(|&p| p > 0)?;
         let mode = rest[..sp].iter().try_fold(0u32, |m, &d| {
             (b'0'..=b'7').contains(&d).then(|| (m << 3) | u32::from(d - b'0'))
         })?;
         let after = &rest[sp + 1..];
-        let nul = after.iter().position(|&b| b == 0)?;
+        let nul = after.iter().position(|&b| b == 0).filter(|&p| p > 0)?;
         let oid = after.get(nul + 1..nul + 21)?.try_into().ok()?;
         let e = RawTreeEntry { name: &after[..nul], is_dir: odb::is_tree_mode(mode), oid };
         if out.last().is_some_and(|prev| tree_entry_cmp(prev, &e).is_ge()) {

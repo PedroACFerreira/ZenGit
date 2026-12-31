@@ -130,7 +130,7 @@ impl<'a> TreeIter<'a> {
         while self.pos < self.buf.len() && self.buf[self.pos] != 0 {
             self.pos += 1;
         }
-        if self.pos + 21 > self.buf.len() {
+        if self.pos == n_start || self.pos + 21 > self.buf.len() {
             return Err(());
         }
         let name = &self.buf[n_start..self.pos];
