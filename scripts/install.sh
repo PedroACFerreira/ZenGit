@@ -56,9 +56,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$AUTO_UPDATE" in
-  1|true|TRUE|on|ON|yes|YES|enable|enabled) AUTO_UPDATE="on" ;;
-  0|false|FALSE|off|OFF|no|NO|disable|disabled) AUTO_UPDATE="off" ;;
+_AU_NORM="$(printf '%s' "$AUTO_UPDATE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+case "$_AU_NORM" in
+  1|true|on|yes|enable|enabled) AUTO_UPDATE="on" ;;
+  0|false|off|no|disable|disabled) AUTO_UPDATE="off" ;;
   *) die2 "invalid --auto-update '$AUTO_UPDATE' (expected on or off)" ;;
 esac
 

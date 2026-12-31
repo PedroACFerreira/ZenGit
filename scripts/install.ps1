@@ -142,11 +142,6 @@ param(
         Remove-Quietly $old
     }
 
-    function Test-Executable([string]$Path) {
-        $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
-        try { $stream.ReadByte() -eq 0x4d -and $stream.ReadByte() -eq 0x5a } finally { $stream.Dispose() }
-    }
-
     function Test-Managed([string]$Path) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
         $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
@@ -459,8 +454,10 @@ param(
         elseif ($Entry.addedPath) { Write-Host "  -> leaving $Prefix on your user PATH, as it has other files" }
         $State.Remove($Prefix)
         Save-State
-        if (-not $DryRun -and $env:APPDATA -and $State.Count -eq 0) {
-            Remove-Item -LiteralPath (Join-Path $env:APPDATA 'zgit\autoupdate') -Force -ErrorAction SilentlyContinue
+        if (-not $DryRun -and $State.Count -eq 0) {
+            $cfgDir = if ($env:ZGIT_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:ZGIT_CONFIG_DIR)) { $env:ZGIT_CONFIG_DIR }
+                      elseif ($env:APPDATA) { Join-Path $env:APPDATA 'zgit' } else { '' }
+            if ($cfgDir) { Remove-Item -LiteralPath (Join-Path $cfgDir 'autoupdate') -Force -ErrorAction SilentlyContinue }
         }
         Write-Host 'Done.'
         return

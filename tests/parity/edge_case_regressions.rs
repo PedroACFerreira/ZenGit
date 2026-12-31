@@ -3122,6 +3122,22 @@ base
                                 "expected remote bootstrap when ZGIT_VERSION=0.1.6 is set, got: {s}"
                             );
                         }
+                        for mixed_au in ["True", "False", "Off", "On", " ENABLED "] {
+                            let st = Command::new("bash")
+                                .arg(&install_sh)
+                                .arg("--dry-run")
+                                .env_remove("ZGIT_VERSION")
+                                .env("ZGIT_AUTO_UPDATE", mixed_au)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .unwrap();
+                            assert_eq!(
+                                st.code(),
+                                Some(0),
+                                "install.sh rejected valid mixed-case ZGIT_AUTO_UPDATE={mixed_au}"
+                            );
+                        }
                         let custom_tgt = miss_r.root.join("custom-cargo-target");
                         let out = Command::new("bash")
                             .arg(&install_sh)

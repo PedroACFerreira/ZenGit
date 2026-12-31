@@ -349,7 +349,8 @@ fn push_tok(buf: &mut [u8; 128], len: &mut usize, tok: &[u8]) {
 
 /// Skips Git's global options, returning the `-C` directory (if any) and the subcommand's index.
 fn skip_global_options(args: &[OsString]) -> (Option<&[u8]>, usize) {
-    const GLOBAL_2TOK: &str = "-C -c --git-dir --work-tree --namespace --config-env";
+    const GLOBAL_2TOK: &str =
+        "-C -c --git-dir --work-tree --namespace --config-env --super-prefix --attr-source";
     let (mut cwd_hint, mut i) = (None, 0usize);
     while i < args.len() {
         let b = args[i].as_encoded_bytes();
@@ -936,7 +937,7 @@ fn show_stats(path: &Path, json: bool) -> i32 {
         out,
         "zgit local usage telemetry (window: {mins}m {secs}s, file: {disp})\n  \
          total git calls      : {tot}\n  \
-         routes               : inproc-plumb={ipl} | accel-log={al_tot} (0-hit-fast={zf}) | sf-leader={sfl} sf-coalesced={sff} | guarded-ro={gro} | log-fallback={gfb} | fast-exec={fp} (plumbing handed to git) | direct-exec={dex} | orphan-reaps={orp}\n  \
+         routes               : inproc-plumb={ipl} | accel-log={al_tot} (0-hit-fast={zf}) | sf-leader={sfl} sf-coalesced={sff} | guarded-ro={gro} | log-fallback={gfb} | fast-exec={fp} (plumbing handed to git) | direct-exec={dex} | bypass={byp} | orphan-reaps={orp}\n  \
          subcommands          : status={st} (porcelain={stp}) | rev-parse={rp} | diff={df} | log={lg} | show={shw} (cat-file={cat} ls-files={lsf}) | refs={rf} | blame={bl} | grep={gr} | write={wr} (stash={sth}) | net={net} | other={oth} (config={cfg} worktree={wkt})\n  \
          git log shapes       : -S/-G={lpk} | --grep/--author={lga} | -- <path>={lpo} | -L={lln} | plain={lpl}\n  \
          observed latency     : inproc avg {inproc_avg:.2} ms ({ic} calls) | accel avg {accel_avg:.2} ms ({ac} calls) | guarded avg {guard_avg:.2} ms ({gc} calls) | <5ms={lt5} 5-50ms={m50} 50-250ms={m250} 250ms-1s={m1k} >=1s={ge1s}"
