@@ -20,6 +20,9 @@
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             doCheck = true;
+            preCheck = ''
+              export HOME="$(mktemp -d)"
+            '';
             # Unit tests only: the differential parity suites need a system `git`, `python3` and
             # `setsid` fixtures, so restrict `nix flake check` to `--bins`.
             cargoTestFlags = [ "--bins" ];

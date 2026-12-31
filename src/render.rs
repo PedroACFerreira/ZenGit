@@ -907,8 +907,11 @@ pub(crate) fn parallel_verify_candidates(
         verify_slice(bin, plan, cands, max_w, fail, &mut exact);
         return exact;
     };
-    let (mut exact, mut pos, mut batch) =
-        (Vec::with_capacity(target.min(cands.len())), 0usize, (target * 16).clamp(128, 1024));
+    let (mut exact, mut pos, mut batch) = (
+        Vec::with_capacity(target.min(cands.len())),
+        0usize,
+        target.saturating_mul(16).clamp(128, 1024),
+    );
     while pos < cands.len() && exact.len() < target {
         let end = (pos + batch).min(cands.len());
         verify_slice(bin, plan, &cands[pos..end], max_w, fail, &mut exact);

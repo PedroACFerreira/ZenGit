@@ -2500,10 +2500,22 @@ mod tests {
     #[test]
     fn symlinked_git_meta_and_refs_track_target_edits() {
         use std::os::unix::fs::symlink;
+        let suffix = format!("sf-symlink-test-{}", std::process::id());
         let base = crate::sys::cache_root_dir()
-            .unwrap_or_else(env::temp_dir)
-            .join(format!("sf-symlink-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+            .map(|d| d.join(&suffix))
+            .filter(|p| {
+                let _ = fs::remove_dir_all(p);
+                fs::create_dir_all(p).is_ok()
+            })
+            .unwrap_or_else(|| {
+                let fallback = env::var_os("TMPDIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+                let p = fallback.join(&suffix);
+                let _ = fs::remove_dir_all(&p);
+                fs::create_dir_all(&p).unwrap();
+                p
+            });
         fs::create_dir_all(base.join("ext/remotes/origin")).unwrap();
         fs::create_dir_all(base.join("refs")).unwrap();
 

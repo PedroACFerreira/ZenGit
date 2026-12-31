@@ -197,31 +197,22 @@ pub(super) fn push_unambiguous_system_config_paths(
     #[cfg(not(windows))]
     {
         let canon = cached_canonical_git_bin(git_bin);
+        let resolved = canon.as_deref().unwrap_or(git_bin);
         #[cfg(not(target_os = "macos"))]
-        if matches!(git_bin.to_str(), Some("/usr/bin/git" | "/bin/git"))
-            || matches!(
-                canon.as_deref().and_then(std::path::Path::to_str),
-                Some("/usr/bin/git" | "/bin/git")
-            )
-        {
+        if matches!(resolved.to_str(), Some("/usr/bin/git" | "/bin/git")) {
             out.push(std::path::PathBuf::from("/etc/gitconfig"));
             return true;
         }
         #[cfg(target_os = "macos")]
         {
-            let is_arm_brew = git_bin == std::path::Path::new("/opt/homebrew/bin/git")
-                || canon
-                    .as_deref()
-                    .and_then(std::path::Path::to_str)
-                    .is_some_and(|s| s.starts_with("/opt/homebrew/Cellar/git/"));
+            let is_arm_brew = resolved == std::path::Path::new("/opt/homebrew/bin/git")
+                || resolved.to_str().is_some_and(|s| s.starts_with("/opt/homebrew/Cellar/git/"));
             if is_arm_brew {
                 out.push(std::path::PathBuf::from("/opt/homebrew/etc/gitconfig"));
                 return true;
             }
-            let is_intel_brew = canon
-                .as_deref()
-                .and_then(std::path::Path::to_str)
-                .is_some_and(|s| s.starts_with("/usr/local/Cellar/git/"));
+            let is_intel_brew =
+                resolved.to_str().is_some_and(|s| s.starts_with("/usr/local/Cellar/git/"));
             if is_intel_brew {
                 out.push(std::path::PathBuf::from("/usr/local/etc/gitconfig"));
                 return true;
