@@ -2309,6 +2309,18 @@ fn round3_whole_repo_audit_regressions() {
                     &["-C", ".", "rev-parse", "--short", "HEAD"],
                     &[("PWD", sym_repo.to_str().unwrap())],
                 );
+                assert_dir_parity(
+                    &sym_repo,
+                    &r.cache,
+                    &["-C", "src", "rev-parse", "--short", "HEAD"],
+                    &[("PWD", sym_repo.to_str().unwrap())],
+                );
+                assert_dir_parity(
+                    &sym_repo,
+                    &r.cache,
+                    &["-C", "src", "log", "-1", "--oneline"],
+                    &[("PWD", sym_repo.to_str().unwrap())],
+                );
                 git_in_ok(&r.root, &["config", "--unset", &cond_key]);
                 let _ = fs::remove_file(&sym_inc);
                 let _ = fs::remove_dir_all(&sym_parent);
@@ -2353,6 +2365,9 @@ fn round3_whole_repo_audit_regressions() {
                 "diff.drv.funcname",
                 "diff.drv.algorithm",
                 "diff.drv.trustExitCode=bogus",
+                "diff.color=bogus",
+                "diff.color.meta=bogus",
+                "diff.color.meta",
             ] {
                 assert_dir_parity(&r.root, &r.cache, &["-c", bad_spec, "log", "-1"], &[]);
             }

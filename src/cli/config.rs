@@ -148,7 +148,7 @@ fn expand_tilde_utf8(val_raw: &[u8], allow_bare_tilde: bool) -> Option<PathBuf> 
     Some(PathBuf::from(s))
 }
 
-fn is_nonbool_config_key(section: &[u8], has_subsec: bool, key: &[u8]) -> bool {
+fn is_nonbool_config_key(section: &[u8], subsec: Option<&[u8]>, key: &[u8]) -> bool {
     const CORE_NONBOOL: &str = "
         abbrev editor pager askpass excludesfile attributesfile hookspath notesref commentchar
         commentstring whitespace worktree checkstat checkroundtripencoding createobject disambiguate
@@ -161,7 +161,9 @@ fn is_nonbool_config_key(section: &[u8], has_subsec: bool, key: &[u8]) -> bool {
         dirstat renamelimit context statgraphwidth statnamewidth interhunkcontext ignoresubmodules
         wordregex
     ";
+    let has_subsec = subsec.is_some();
     match (section, has_subsec, key) {
+        (b"diff", true, _) if subsec == Some(b"color") => true,
         (b"core", false, k) => in_words(k, CORE_NONBOOL),
         (b"diff", false, k) => in_words(k, DIFF_NONBOOL),
         (
@@ -285,7 +287,7 @@ impl ConfigFacts {
         };
 
         // `config_error_nonbool`: valueless non-boolean keys fail with exit 128 in Git.
-        if is_vless && is_nonbool_config_key(sec, has_sub, key) {
+        if is_vless && is_nonbool_config_key(sec, subsec, key) {
             self.passthrough_only = true;
             return;
         }
@@ -493,6 +495,10 @@ impl ConfigFacts {
                         b"ui" => 1,
                         b"diff" => 2,
                         b"showbranch" => 4,
+                        b"decorate" => 8,
+                        b"grep" => 16,
+                        b"status" => 32,
+                        b"branch" => 64,
                         _ => 0,
                     };
                     self.apply_color_slot(bit, val);
@@ -680,6 +686,7 @@ impl ConfigFacts {
                 }
                 _ => {}
             },
+            b"diff" if subsec == Some(b"color") => self.require(is_valid_git_color_spec(val_raw)),
             b"diff" if has_sub => match key {
                 b"command" if !val.is_empty() => self.passthrough_only = true,
                 b"binary" | b"cachetextconv" | b"trustexitcode" => {

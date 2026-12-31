@@ -275,6 +275,7 @@ impl RepoContext {
             });
 
         let mut base = env::current_dir().ok()?;
+        let initial_base = base.clone();
         for step in cwd_overrides.iter().filter(|s| !s.is_empty()) {
             let p = Path::new(step);
             base = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
@@ -322,7 +323,9 @@ impl RepoContext {
 
         let common_raw = resolve_common_dir(&git_dir);
         let same_common = common_raw == git_dir;
-        let has_symlink_pwd = pwd_is_symlink_alias(&canon_base);
+        let has_symlink_pwd = pwd_is_symlink_alias(&initial_base)
+            || pwd_is_symlink_alias(&canon_base)
+            || worktree_root.as_deref().is_some_and(pwd_is_symlink_alias);
         let git_canon =
             strip_win_verbatim(fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone()));
         let has_symlink_gitdir = has_symlink_pwd || git_dir != git_canon;
