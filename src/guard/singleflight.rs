@@ -1836,8 +1836,12 @@ fn compute_full_state_stamp_inner(
     for rel in &inp.probe_paths {
         hash_meta_full_into(&mut acc, &inp.start_dir.join(rel));
     }
-    // Hash the whole index: its SHA-1 trailer is all zeros under `index.skipHash`.
+    // Hash index metadata (catching atomic A->B->A rewrites during a leader run) plus full contents
+    // (its SHA-1 trailer is all zeros under `index.skipHash`, and content hashing needs no 2 s margin).
+    let newest_before_idx = acc.newest_secs;
+    hash_git_meta_into(&mut acc, &inp.idx_path);
     let idx_bytes = read_bounded_regular_file(&inp.idx_path, 32 * 1024 * 1024).ok()?;
+    acc.newest_secs = newest_before_idx;
     acc.extend_from_slice(&fast_hash64(&idx_bytes).to_le_bytes());
     let check_settled = |acc: &StampBuf, flag: &mut bool| -> Option<()> {
         if acc.newest_secs.saturating_add(2) <= now_secs {

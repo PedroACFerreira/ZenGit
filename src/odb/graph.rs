@@ -1238,6 +1238,18 @@ impl GitOdb {
     }
 }
 
+fn resolve_midx_offset(mmap: &[u8], loff_off: Option<(usize, usize)>, raw_off: u32) -> Option<u64> {
+    let Some((loff_s, loff_e)) = loff_off else {
+        // Git writes `LOFF` only when an offset exceeds `u32::MAX`, so 2..4 GiB offsets are plain `u32`.
+        return Some(u64::from(raw_off));
+    };
+    if (raw_off & 0x8000_0000) == 0 {
+        return Some(u64::from(raw_off));
+    }
+    let p = loff_s.checked_add(((raw_off & 0x7fff_ffff) as usize).checked_mul(8)?)?;
+    (p.checked_add(8)? <= loff_e).then(|| be_u64_at(mmap, p))?
+}
+
 impl MultiPackIdx {
     pub(super) fn open(
         pack_dir: &Path,
@@ -1312,12 +1324,7 @@ impl MultiPackIdx {
         let midx_pid = be_u32_at(&self.mmap, row_off)? as usize;
         let pack_id = (*self.pack_map.get(midx_pid)?)?;
         let raw_off = be_u32_at(&self.mmap, row_off + 4)?;
-        if (raw_off & 0x8000_0000) == 0 {
-            return Some((pack_id, raw_off as u64));
-        }
-        let (loff_s, loff_e) = self.loff_off?;
-        let p = loff_s.checked_add(((raw_off & 0x7fff_ffff) as usize).checked_mul(8)?)?;
-        (p.checked_add(8)? <= loff_e).then(|| Some((pack_id, be_u64_at(&self.mmap, p)?)))?
+        Some((pack_id, resolve_midx_offset(&self.mmap, self.loff_off, raw_off)?))
     }
 }
 
@@ -1536,5 +1543,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn midx_offset_allows_2_to_4_gib_without_loff_chunk() {
+        let mut buf = [0u8; 16];
+        buf[8..16].copy_from_slice(&0x0000_0001_5000_0000u64.to_be_bytes());
+        assert_eq!(resolve_midx_offset(&buf, None, 0x9000_0000), Some(0x9000_0000));
+        assert_eq!(resolve_midx_offset(&buf, Some((0, 16)), 0x7fff_ffff), Some(0x7fff_ffff));
+        assert_eq!(resolve_midx_offset(&buf, Some((0, 16)), 0x8000_0001), Some(0x1_5000_0000));
+        assert_eq!(resolve_midx_offset(&buf, Some((0, 16)), 0x8000_0002), None);
     }
 }

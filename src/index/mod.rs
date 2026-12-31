@@ -249,6 +249,8 @@ pub(super) fn push_system_config_paths(
                 .filter(|p| !matches!(p.to_str(), Some("" | "/" | "/usr")))
             {
                 push_unique(prefix.join("etc/gitconfig"));
+                #[cfg(target_os = "macos")]
+                push_unique(prefix.join("share/git-core/gitconfig"));
             }
         }
         #[cfg(target_os = "macos")]
@@ -260,6 +262,8 @@ pub(super) fn push_system_config_paths(
                 || canon.as_deref() == Some(std::path::Path::new("/usr/bin/git"))
             {
                 for p in [
+                    "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+                    "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
                     "/Library/Developer/CommandLineTools/usr/etc/gitconfig",
                     "/Applications/Xcode.app/Contents/Developer/usr/etc/gitconfig",
                 ] {

@@ -416,6 +416,11 @@ impl RepoContext {
         if !need_git_cfg && !cfg.repo_fmt_ver.is_some_and(|v| v <= 1) {
             need_git_cfg = true;
         }
+        let sys_may_explain_bare = missing_win_sys_etc
+            && file_bare_mask == 0
+            && (cli_cfg.set_mask & crate::cli::CFG_SET_BARE) == 0
+            && !has_cfg_params
+            && (git_canon == common_canon || repo_wt_cfg);
         if need_git_cfg {
             if !hydrate_odb {
                 return None;
@@ -434,9 +439,7 @@ impl RepoContext {
             }
             let sub_bare_differs = sub_cfg.is_bare != file_is_bare
                 || (sub_cfg.set_mask & crate::cli::CFG_SET_BARE) != file_bare_mask;
-            if sub_bare_differs
-                && !(missing_win_sys_etc && (git_canon == common_canon || repo_wt_cfg))
-            {
+            if sub_bare_differs && !sys_may_explain_bare {
                 cfg.passthrough_only = true;
             }
             cfg.merge_from(&sub_cfg);
@@ -444,7 +447,7 @@ impl RepoContext {
         }
         cfg.merge_from(cli_cfg);
         cfg.worktree_config = repo_wt_cfg;
-        if !(missing_win_sys_etc && (git_canon == common_canon || repo_wt_cfg)) {
+        if !sys_may_explain_bare {
             cfg.is_bare = file_is_bare;
             cfg.set_mask = (cfg.set_mask & !crate::cli::CFG_SET_BARE) | file_bare_mask;
         }
