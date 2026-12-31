@@ -403,14 +403,14 @@ pub(crate) fn collect_ancestor_wrapper_bins(seen: &mut Vec<PathBuf>) {
         let (me, mut p) = (env::current_exe().ok(), std::process::id());
         for _ in 0..8 {
             let Some((ppid, exe_opt)) = sysctl_parent_and_exe(p) else { break };
-            if let Some(exe) = exe_opt {
-                if is_git_exe_name(&exe) {
-                    if !record_wrapper_exe(exe, me.as_deref(), seen) {
-                        break;
-                    }
-                } else {
-                    sysctl_collect_argv_git_scripts(ppid, seen);
+            if let Some(exe) = exe_opt
+                && is_git_exe_name(&exe)
+            {
+                if !record_wrapper_exe(exe, me.as_deref(), seen) {
+                    break;
                 }
+            } else {
+                sysctl_collect_argv_git_scripts(ppid, seen);
             }
             p = ppid;
         }

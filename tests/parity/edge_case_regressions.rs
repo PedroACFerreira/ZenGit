@@ -1954,6 +1954,41 @@ fn round3_whole_repo_audit_regressions() {
             &["log", "-3", "--format=%H", "--author=Mapped"],
             &[],
         );
+
+        // 8. Round 8: `--bare` before `-C`, untracked `.gitattributes` `astextplain` under `--git-dir`,
+        //    and `extensions.worktreeConfig=true` honoring `core.bare=true` in a linked worktree.
+        assert_dir_parity(
+            &inner_bare,
+            &r.cache,
+            &["--bare", "-C", r.root.to_str().unwrap(), "log", "-1", "--format=%H"],
+            &[],
+        );
+        git_in_ok(&r.root, &["config", "diff.astextplain.textconv", "tr a-z A-Z <"]);
+        r.write_file(".gitattributes", b"*.txt diff=astextplain\n");
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["--git-dir=.git", "log", "-3", "--format=%H", "-S", "L39"],
+            &[],
+        );
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["log", "-3", "--format=%H", "-S", "L39"],
+            &[("GIT_DIR", ".git")],
+        );
+        let _ = fs::remove_file(r.root.join(".gitattributes"));
+        git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
+
+        git_in_ok(&inner_bare, &["config", "extensions.worktreeConfig", "true"]);
+        for q in [
+            &["rev-parse", "--is-bare-repository"][..],
+            &["rev-parse", "--is-inside-work-tree"],
+            &["diff"],
+        ] {
+            assert_dir_parity(&bare_wt, &r.cache, q, &[]);
+        }
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }

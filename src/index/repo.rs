@@ -251,7 +251,25 @@ impl RepoContext {
         }
         let canon_base = strip_win_verbatim(fs::canonicalize(&base).ok()?);
 
-        let dash_bare = global_args.iter().any(|a| a.as_encoded_bytes() == b"--bare");
+        let (mut dash_bare, mut dash_c_after_bare, mut gi_b) = (false, false, 0usize);
+        while gi_b < global_args.len() {
+            let ab = global_args[gi_b].as_encoded_bytes();
+            if ab == b"--bare" {
+                dash_bare = true;
+                gi_b += 1;
+            } else if ab == b"-C" {
+                dash_c_after_bare |= dash_bare;
+                gi_b += 2;
+            } else if matches!(ab, b"-c" | b"--git-dir" | b"--work-tree" | b"--namespace") {
+                gi_b += 2;
+            } else {
+                dash_c_after_bare |= dash_bare && ab.starts_with(b"-C") && ab.len() > 2;
+                gi_b += 1;
+            }
+        }
+        if dash_c_after_bare {
+            return None;
+        }
         let eff_gd_ov = git_dir_override
             .cloned()
             .or_else(|| env::var_os("GIT_DIR"))
@@ -329,6 +347,8 @@ impl RepoContext {
             cfg.passthrough_only |= worktree_root
                 .as_ref()
                 .is_some_and(|wt| broken(wt.join(".gitattributes")) || broken(wt.join(".mailmap")))
+                || broken(canon_base.join(".gitattributes"))
+                || broken(canon_base.join(".mailmap"))
                 || broken(common_canon.join("info/attributes"))
                 || fs::read_dir(common_canon.join("objects/pack")).is_ok_and(|rd| {
                     rd.flatten().any(|e| e.file_name().as_encoded_bytes().ends_with(b".promisor"))
@@ -357,7 +377,11 @@ impl RepoContext {
             extra_cfg = sub_extra;
         }
         cfg.merge_from(cli_cfg);
-        if !dash_bare && git_canon != common_canon && worktree_root.is_some() {
+        if !dash_bare
+            && !cfg.worktree_config
+            && git_canon != common_canon
+            && worktree_root.is_some()
+        {
             cfg.is_bare = false;
         }
         let mut gi = 0usize;
@@ -634,12 +658,21 @@ impl RepoContext {
         }
     }
 
+    #[inline]
+    fn effective_worktree_dir(&self) -> Option<&Path> {
+        if self.cfg.is_bare || self.cfg.has_custom_worktree {
+            None
+        } else {
+            Some(self.worktree_root.as_deref().unwrap_or(&self.work_base))
+        }
+    }
+
     pub fn has_warn_worktree_gitattributes(&self) -> bool {
         *self.warn_wt_gitattr_cache.get_or_init(|| {
             let check = |p: &Path, nested: bool| {
                 check_attr_path(p, 2 * 1024 * 1024, |b| gitattributes_has_warn_syntax(b, nested))
             };
-            let wt_root = self.worktree_root.as_deref();
+            let wt_root = self.effective_worktree_dir();
             if check(&self.common_git_dir.join("info/attributes"), false)
                 || check(&self.git_dir.join("info/attributes"), false)
                 || wt_root.is_some_and(|wt| check(&wt.join(".gitattributes"), false))
@@ -703,11 +736,14 @@ impl RepoContext {
         if !self.cfg.has_astextplain_textconv {
             return false;
         }
+        if self.cfg.has_custom_worktree {
+            return true;
+        }
         let check = |p: &Path| {
             check_attr_path(p, 8 * 1024 * 1024, gitattributes_mentions_astextplain_or_macro)
         };
         if check(&self.common_git_dir.join("info/attributes"))
-            || self.worktree_root.as_ref().is_some_and(|wt| check(&wt.join(".gitattributes")))
+            || self.effective_worktree_dir().is_some_and(|wt| check(&wt.join(".gitattributes")))
         {
             return true;
         }
@@ -973,9 +1009,10 @@ impl RepoContext {
     }
 
     fn any_dircache_gitattributes(&self, mut pred: impl FnMut(&Path) -> bool) -> bool {
+        let wt_dir = self.effective_worktree_dir();
         self.scan_dircache(|p, _, _, _, _| {
             is_gitattributes_path(p)
-                && match (&self.worktree_root, path_from_os_bytes(p)) {
+                && match (wt_dir, path_from_os_bytes(p)) {
                     (Some(wt), Some(rel)) => pred(&wt.join(rel)),
                     _ => true,
                 }
