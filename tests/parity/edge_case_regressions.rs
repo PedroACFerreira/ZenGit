@@ -3039,10 +3039,8 @@ base
                     fs::remove_file(&shallow_p).unwrap();
 
                     let mut bad_tree_raw = b"100644 \0".to_vec();
-                    for pair in p0.as_bytes().chunks_exact(2) {
-                        bad_tree_raw.push(
-                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
-                        );
+                    for i in 0..20 {
+                        bad_tree_raw.push(u8::from_str_radix(&p0[i * 2..i * 2 + 2], 16).unwrap());
                     }
                     let mut ho = Command::new(stock_git())
                         .current_dir(&miss_r.root)
