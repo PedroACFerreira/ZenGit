@@ -108,7 +108,13 @@ fn cfg_pre_exec_tty(cmd: &mut Command, own_pgrp: bool, r_int: bool, r_quit: bool
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                let _ = libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGTERM as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
                 if libc::getppid() != expected_ppid {
                     libc::_exit(143);
                 }
@@ -988,7 +994,13 @@ pub(super) fn propagate_exit_status(status: ExitStatus) -> i32 {
         if let Some(sig) = status.signal() {
             #[cfg(target_os = "linux")]
             unsafe {
-                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+                libc::prctl(
+                    libc::PR_SET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
             }
             #[cfg(all(unix, not(target_os = "linux")))]
             unsafe {

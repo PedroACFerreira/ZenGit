@@ -1656,7 +1656,7 @@ fn repo_scope_hash(git_bin: &Path, args: &[OsString]) -> Option<(u64, RepoStampI
     }
     let idx_path = env::var_os("GIT_INDEX_FILE")
         .filter(|v| !v.is_empty())
-        .map(|os| if Path::new(&os).is_absolute() { PathBuf::from(os) } else { orig_cwd.join(os) })
+        .map(|os| if Path::new(&os).is_absolute() { PathBuf::from(os) } else { start_dir.join(os) })
         .unwrap_or_else(|| canon_gd.join("index"));
     let spec = stamp_scope(args, &cur, &start_dir);
     let (stamp_scope, is_diff, probe_paths, extra_trees, scoped_diff_paths) = match spec {

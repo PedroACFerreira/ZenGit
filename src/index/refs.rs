@@ -2,12 +2,12 @@
 //! resolver (`HEAD`, tags, `~N`, `^N`, `^{type}`), and multi-worktree tip enumerator.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(not(windows))]
@@ -159,6 +159,7 @@ struct ReftableCtx {
     git_bin: PathBuf,
     global_args: Vec<OsString>,
     work_base: PathBuf,
+    memo: Mutex<HashMap<(String, bool), Option<Oid20>>>,
 }
 
 pub(super) const AMBIG_HEAD_REFS: [&str; 5] = [
@@ -424,26 +425,47 @@ impl PackedRefsCache {
                 git_bin: git_bin.to_path_buf(),
                 global_args: global_args.to_vec(),
                 work_base: work_base.to_path_buf(),
+                memo: Mutex::new(HashMap::new()),
             })),
             ..Self::default()
         };
         (cache, head_oid, has_replace)
     }
 
-    /// `Ok(())` only when stock `git` confirms the `reftable` holds no ref called `name`
-    /// (including root-level pseudorefs and dangling symbolic refs omitted by `show-ref --head`).
-    fn confirm_no_reftable_ref(&self, name: &str) -> Result<(), ()> {
-        let ctx = self.reftable_ctx.as_deref().ok_or(())?;
+    /// Resolves `name` via stock `git rev-parse --verify` on `reftable` repositories,
+    /// memoizing per `(name, peel_tags)` and rejecting any warning (`ambiguous`, `dangling symref`).
+    fn resolve_reftable_dwim(&self, name: &str, peel_tags: bool) -> Option<Oid20> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || name.starts_with(':')
+            || ["..", "\\", "@{", "^{", "~", "^"].iter().any(|p| name.contains(p))
+        {
+            return None;
+        }
+        let ctx = self.reftable_ctx.as_deref()?;
+        let key = (name.to_string(), peel_tags);
+        if let Ok(guard) = ctx.memo.lock()
+            && let Some(&cached) = guard.get(&key)
+        {
+            return cached;
+        }
+        let spec = if peel_tags { format!("{name}^{{}}") } else { format!("{name}^{{object}}") };
         let mut cmd = Command::new(&ctx.git_bin);
         apply_git_context(&mut cmd, &ctx.global_args, &ctx.work_base);
-        let status = cmd
-            .args(["show-ref", "--exists", "--", name])
+        let res = cmd
+            .args(["rev-parse", "--verify", &spec])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| ())?;
-        (status.code() == Some(2)).then_some(()).ok_or(())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .ok()
+            .filter(|out| out.status.success() && out.stderr.is_empty())
+            .and_then(|out| parse_hex_oid(out.stdout.trim_ascii_end()))
+            .filter(|&o| o != ZERO_OID);
+        if let Ok(mut guard) = ctx.memo.lock() {
+            guard.insert(key, res);
+        }
+        res
     }
 }
 
@@ -564,9 +586,6 @@ fn resolve_packed_only(env: &RefResolveEnv<'_>, ref_name: &str) -> Result<Option
         (!env.is_reftable).then(|| reload_packed_if_changed(env.common, env.packed_refs)).flatten();
     let pr = fresh.as_ref().unwrap_or(env.packed_refs);
     let Some((oid, peeled)) = pr.lookup(ref_name.as_bytes())? else {
-        if env.is_reftable {
-            pr.confirm_no_reftable_ref(ref_name)?;
-        }
         return Ok(None);
     };
     if !env.peel_tags {
@@ -633,10 +652,7 @@ fn resolve_dwim_candidate(
             return Ok(None);
         }
         if repo.cfg.is_reftable {
-            if is_valid_git_ref_name(cand) {
-                return Err(());
-            }
-            return repo.packed_refs.confirm_no_reftable_ref(cand).map(|()| None);
+            return Err(());
         }
         let is_git_meta = ["config", "config.worktree", "index", "description"].contains(&cand)
             || ["packed-refs", "commondir", "gitdir"].contains(&cand)
@@ -689,6 +705,12 @@ pub(super) fn resolve_unique_dwim(
     mut hit_oid: Option<Oid20>,
     peel_tags: bool,
 ) -> Option<Oid20> {
+    if repo.cfg.is_reftable {
+        if name == "HEAD" && !repo.has_ambiguous_head_ref() {
+            return repo.head_oid.filter(|&o| o != ZERO_OID);
+        }
+        return repo.packed_refs.resolve_reftable_dwim(name, peel_tags);
+    }
     let mut ambig_err = false;
     for_each_dwim_candidate(name, |cand, r0| {
         match resolve_dwim_candidate(repo, cand, r0, peel_tags) {
@@ -874,6 +896,9 @@ impl RepoContext {
     }
 
     pub fn has_any_dwim_ref_for(&self, base: &str) -> bool {
+        if self.cfg.is_reftable {
+            return true;
+        }
         let mut any = false;
         for_each_dwim_candidate(base, |cand, r0| {
             any = !matches!(resolve_dwim_candidate(self, cand, r0, true), Ok(None));
@@ -998,6 +1023,9 @@ impl RepoContext {
     /// `git symbolic-ref --short HEAD` and `git rev-parse --abbrev-ref HEAD`), or `None` if
     /// another ref namespace collides with `<bname>`.
     pub fn unambiguous_short_head_branch(&self, full: &str) -> Option<String> {
+        if self.cfg.is_reftable {
+            return None;
+        }
         let short = full.strip_prefix("refs/heads/").filter(|s| !s.is_empty() && *s != "HEAD")?;
         let collides = |c: &str, r0| !matches!(resolve_dwim_candidate(self, c, r0, true), Ok(None));
         (!collides(short, true)

@@ -8,12 +8,16 @@ use std::{
     ffi::OsString,
     io::IsTerminal,
     path::Path,
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
     cli::LogPlan,
-    guard::{self, arm_process_orphan_guard, direct_exec_git, run_git_supervised},
+    guard::{
+        self, arm_process_orphan_guard, direct_exec_git, run_git_supervised,
+        scrub_internal_zgit_env,
+    },
     index::{
         self, MappedIndex, PathSet, PathWalkResult, QueryPolicy, RepoContext, ensure_oids_indexed,
         load_or_update_index, open_pending_head_window,
@@ -303,7 +307,31 @@ fn execute_indexed_walk(
     }
 }
 
-fn compile_meta(plan: &LogPlan, repo: &RepoContext, eff_mode: u8) -> (NeedlePlan, bool, bool) {
+fn git_at_least_2_35(git_bin: &Path) -> bool {
+    let mut cmd = Command::new(git_bin);
+    scrub_internal_zgit_env(&mut cmd);
+    let Ok(out) = cmd.arg("--version").stdin(Stdio::null()).output() else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&out.stdout) else {
+        return false;
+    };
+    let Some(rest) = s.trim().strip_prefix("git version ") else {
+        return false;
+    };
+    let mut nums = rest.split('.').map(|p| {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    matches!((nums.next().flatten(), nums.next().flatten()), (Some(maj), Some(min)) if (maj, min) >= (2, 35))
+}
+
+fn compile_meta(
+    plan: &LogPlan,
+    repo: &RepoContext,
+    eff_mode: u8,
+    git_bin: &Path,
+) -> (NeedlePlan, bool, bool) {
     let mode = match eff_mode {
         2 => MetaPatternMode::Ere,
         3 => MetaPatternMode::Fixed,
@@ -321,11 +349,14 @@ fn compile_meta(plan: &LogPlan, repo: &RepoContext, eff_mode: u8) -> (NeedlePlan
         || plan.explicit_no_mailmap
         || (repo.cfg.log_mailmap_off && !plan.explicit_use_mailmap)
         || (!repo.cfg.has_mailmap_cfg && !repo.has_mailmap_file());
+    let inv_hdr_ok = !plan.invert_grep
+        || (plan.author_patterns.is_empty() && plan.committer_patterns.is_empty())
+        || git_at_least_2_35(git_bin);
     let (mut meta_icase, mut parts, mut all_ok) = (base_ic, Vec::new(), true);
     for (pats, safe, all_m) in [
         (&plan.grep_patterns, !plan.invert_grep && notes_ok, plan.all_match),
-        (&plan.author_patterns, mm_ok, false),
-        (&plan.committer_patterns, mm_ok, false),
+        (&plan.author_patterns, inv_hdr_ok && mm_ok, false),
+        (&plan.committer_patterns, inv_hdr_ok && mm_ok, false),
     ] {
         if !pats.is_empty() {
             if safe {
@@ -552,7 +583,7 @@ pub(crate) fn execute_accelerated_log(git_bin: &Path, raw: &[OsString], mut plan
         NeedlePlan::Unindexed
     };
     let (meta_plan, meta_all_indexed, meta_icase) =
-        compile_meta(&plan, &repo, plan.effective_grep_mode(&repo.cfg));
+        compile_meta(&plan, &repo, plan.effective_grep_mode(&repo.cfg), git_bin);
 
     let copies_blocks = plan.cli_copy_count >= 2
         || (plan.cli_copy_count >= 1 && (repo.cfg.renames_copies || plan.has_reverse_diff))

@@ -1759,6 +1759,8 @@ fn round3_whole_repo_audit_regressions() {
                 git_in_ok(&repo, &["add", "f.txt"]);
                 git_in_ok(&repo, &["commit", "-q", "-m", &format!("c{k}")]);
             }
+            git_in_ok(&repo, &["tag", "-a", "rt_v1", "-m", "annotated v1", "HEAD~1"]);
+            git_in_ok(&repo, &["branch", "clean_br", "HEAD~2"]);
             git_in_ok(&repo, &["update-ref", "FOO_HEAD", "HEAD~1"]);
             git_in_ok(&repo, &["branch", "FOO_HEAD", "HEAD~2"]);
             git_in_ok(&repo, &["update-ref", "config", "HEAD~1"]);
@@ -1777,6 +1779,11 @@ fn round3_whole_repo_audit_regressions() {
                 &["log", "-1", "--format=%H", "config", "--"],
                 &["rev-parse", "dangling_br"],
                 &["rev-parse", "HEAD"],
+                &["rev-parse", "rt_v1"],
+                &["rev-parse", "rt_v1^{}"],
+                &["log", "-1", "--format=%H", "rt_v1", "--"],
+                &["rev-parse", "clean_br"],
+                &["show", "-s", "--format=%H", "clean_br"],
             ] {
                 assert_dir_parity(&repo, &cache, q, &[]);
             }
@@ -1842,5 +1849,27 @@ fn round3_whole_repo_audit_regressions() {
             &["grep", "NEVER_PRESENT_R4_999", "HEAD", "HEAD~1"],
             &[("GIT_GLOB_PATHSPECS", "1"), ("GIT_NOGLOB_PATHSPECS", "1")],
         );
+        assert_dir_parity(
+            &r.root,
+            &r.cache,
+            &["grep", "NEVER_PRESENT_R5_999", "HEAD", "HEAD~1"],
+            &[("GIT_ICASE_PATHSPECS", "1"), ("GIT_LITERAL_PATHSPECS", "1")],
+        );
+        r.par(&["log", "--oneline", "--author=ZenGit", "--invert-grep", "--grep=NEVER_R5_MATCH"]);
+        fs::copy(r.root.join(".git/index"), r.root.join("alt.idx")).unwrap();
+        assert_dir_parity(
+            &r.root.join("a/b"),
+            &r.cache,
+            &["-C", "../..", "status", "--porcelain"],
+            &[("GIT_INDEX_FILE", "alt.idx")],
+        );
+        git_in(&r.root, &["rm", "--cached", "-q", "sub/lin.txt"], &[("GIT_INDEX_FILE", "alt.idx")]);
+        assert_dir_parity(
+            &r.root.join("a/b"),
+            &r.cache,
+            &["-C", "../..", "status", "--porcelain"],
+            &[("GIT_INDEX_FILE", "alt.idx")],
+        );
+        let _ = fs::remove_file(r.root.join("alt.idx"));
     }
 }

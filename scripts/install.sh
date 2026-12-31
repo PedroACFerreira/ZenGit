@@ -132,7 +132,7 @@ resolve_safe_abs_dir() {
   for _chk in "$norm_dir" "$resolved_dir"; do
     case "$_chk" in
       /) [[ "$strict_mode" == "soft" ]] && return 1; die2 "refusing $label '$raw_dir' (resolves to '/')" ;;
-      /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/run/shm|/run/shm/*)
+      /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/tmp|/var/tmp/*|/private/var/tmp|/private/var/tmp/*|/dev/shm|/dev/shm/*|/run/shm|/run/shm/*)
         [[ "$strict_mode" == "soft" ]] && return 1
         die2 "refusing $label '$raw_dir' (resolves to '$_chk' under volatile RAM tmpfs)" ;;
     esac

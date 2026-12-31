@@ -352,8 +352,7 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
         --decorate-refs-exclude --format -n --max-count --skip -U --since --since-as-filter --after
         --until --before --max-age --min-age --diff-filter --date --encoding
     ";
-    const SAFE_COMBINED_SHORT: &str =
-        "-sb -bs -sbn -rn -nr -in -ni -rin -rni -irn -sn -ns -sne -snc -stat -vv";
+    const SAFE_COMBINED_SHORT: &str = "-sb -bs -sbn -rn -nr -in -ni -rin -rni -irn -sn -ns -sne -snc -stat -vv -uno -unormal -uall";
     const ALLOWED_SUBCMDS: &str = "
         status diff diff-tree diff-index diff-files range-diff log shortlog whatchanged
         last-modified rev-parse rev-list merge-base describe symbolic-ref name-rev show cat-file
@@ -447,6 +446,9 @@ pub fn classify_and_sanitize_args(args: &[OsString]) -> ParsedShape {
                 || ab.starts_with(b"--batch=")
                 || ab == b"--batch-check"
                 || ab.starts_with(b"--batch-check=")
+                || ab == b"--batch-command"
+                || ab.starts_with(b"--batch-command=")
+                || ab == b"--batch-all-objects"
         }));
 
     let (mut summary, mut summary_len) = ([0u8; 128], 0usize);

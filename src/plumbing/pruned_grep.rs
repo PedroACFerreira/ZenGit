@@ -495,11 +495,15 @@ pub(super) fn try_accel_git_grep(
     (kept_count < rev_rel_indices.len()).then_some(())?;
 
     if kept_count == 0 {
-        let pathspec_env_n =
-            ["GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS"]
-                .iter()
-                .filter(|&&k| env::var_os(k).is_some())
-                .count();
+        let pathspec_env_n = [
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ]
+        .iter()
+        .filter(|&&k| env::var_os(k).is_some())
+        .count();
         if pathspec_env_n >= 2 {
             return None;
         }
