@@ -2916,16 +2916,18 @@ base
                     let _ = fs::remove_file(sub_r.root.join("big.txt"));
 
                     let hb_root = sub_r.cache.join("r32_homebrew");
-                    let cellar_bin = hb_root.join("Cellar/zengit/0.1.6/bin");
-                    let opt_bin = hb_root.join("opt/zengit/bin");
+                    let cellar_pkg = hb_root.join("Cellar/zengit/0.1.6");
+                    let cellar_bin = cellar_pkg.join("bin");
+                    let opt_dir = hb_root.join("opt");
                     let install_dir = hb_root.join("local_bin");
                     fs::create_dir_all(&cellar_bin).unwrap();
-                    fs::create_dir_all(&opt_bin).unwrap();
+                    fs::create_dir_all(&opt_dir).unwrap();
                     fs::create_dir_all(&install_dir).unwrap();
                     let cellar_zgit = cellar_bin.join("zgit");
                     fs::copy(zgit_bin(), &cellar_zgit).unwrap();
-                    let opt_zgit = opt_bin.join("zgit");
-                    std::os::unix::fs::symlink(&cellar_zgit, &opt_zgit).unwrap();
+                    let opt_pkg = opt_dir.join("zengit");
+                    std::os::unix::fs::symlink("../Cellar/zengit/0.1.6", &opt_pkg).unwrap();
+                    let opt_zgit = opt_pkg.join("bin/zgit");
                     std::os::unix::fs::symlink(
                         hb_root.join("Cellar/zengit/0.1.5/bin/zgit"),
                         install_dir.join("zgit"),
@@ -2945,13 +2947,13 @@ base
                     );
                     assert_eq!(
                         fs::read_link(install_dir.join("git")).unwrap(),
-                        fs::canonicalize(&opt_bin).unwrap().join("zgit")
+                        fs::canonicalize(&hb_root).unwrap().join("opt/zengit/bin/zgit")
                     );
                     assert!(install_dir.join("zgit").exists());
                 }
 
-                // Round 32: `log -1` must fail when a walked parent commit object is missing from
-                // `.git/objects`, while `--first-parent` only walks `p0`.
+                // Round 32/33: `log -1` must fail when a walked parent commit object is truncated
+                // or missing, and `show -s` must fail when a root tree object is truncated.
                 {
                     let miss_r = TempRepo::new("r32_missing_parent_log1");
                     fs::write(miss_r.root.join("a.txt"), "1\n").unwrap();
@@ -2970,6 +2972,16 @@ base
                     fs::write(miss_r.root.join("a.txt"), "2\n").unwrap();
                     git_in_ok(&miss_r.root, &["add", "a.txt"]);
                     git_in_ok(&miss_r.root, &["commit", "-q", "-m", "tip"]);
+                    let tree_hex = String::from_utf8(
+                        Command::new(stock_git())
+                            .current_dir(&miss_r.root)
+                            .args(["rev-parse", "HEAD^{tree}"])
+                            .output()
+                            .unwrap()
+                            .stdout,
+                    )
+                    .unwrap();
+                    let tip_tree = tree_hex.trim();
                     let obj_p = miss_r.root.join(".git/objects").join(&p0[..2]).join(&p0[2..]);
                     #[cfg(unix)]
                     if let Ok(m) = fs::metadata(&obj_p) {
@@ -2978,11 +2990,38 @@ base
                         perms.set_mode(0o644);
                         let _ = fs::set_permissions(&obj_p, perms);
                     }
+                    let orig_p0 = fs::read(&obj_p).unwrap();
+                    fs::write(&obj_p, &orig_p0[..orig_p0.len() - 6]).unwrap();
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["log", "-1", "--format=%H"],
+                        &[],
+                    );
                     fs::remove_file(&obj_p).unwrap();
                     assert_dir_parity(
                         &miss_r.root,
                         &miss_r.cache,
                         &["log", "-1", "--format=%H"],
+                        &[],
+                    );
+                    fs::write(&obj_p, &orig_p0).unwrap();
+
+                    let tree_p =
+                        miss_r.root.join(".git/objects").join(&tip_tree[..2]).join(&tip_tree[2..]);
+                    #[cfg(unix)]
+                    if let Ok(m) = fs::metadata(&tree_p) {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mut perms = m.permissions();
+                        perms.set_mode(0o644);
+                        let _ = fs::set_permissions(&tree_p, perms);
+                    }
+                    let orig_tree = fs::read(&tree_p).unwrap();
+                    fs::write(&tree_p, &orig_tree[..orig_tree.len() - 6]).unwrap();
+                    assert_dir_parity(
+                        &miss_r.root,
+                        &miss_r.cache,
+                        &["show", "-s", "--format=%H"],
                         &[],
                     );
                 }

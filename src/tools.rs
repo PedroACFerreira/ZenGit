@@ -695,7 +695,10 @@ fn install_agent_shim(bin: &Path, exe: &Path, git_nm: &str, zgit_nm: &str) -> Re
 fn preferred_shim_target(self_exe: &Path, canon_local: &Path, zgit_name: &str) -> PathBuf {
     let resolves_to_self = |cand: &Path| {
         cand.is_absolute()
-            && cand.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+            && cand != self_exe
+            && cand.components().all(|c| {
+                !matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir)
+            })
             && fs::canonicalize(cand).map(strip_win_verbatim).ok().as_deref() == Some(self_exe)
     };
     for anc in self_exe.ancestors() {

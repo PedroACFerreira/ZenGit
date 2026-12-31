@@ -1048,13 +1048,14 @@ pub(super) fn try_accel_commit_show_or_log1(
         }
     }
 
-    // Stock `git` refuses to show a commit whose root tree is gone; `show` also opens every
-    // parent's tree, even under `-s`, and `log` calls `process_parents` on every emitted commit.
+    // Stock `git` refuses to show a commit whose root tree is gone; `show` also parses the root
+    // tree and every parent's tree (even under `-s`), and `log` calls `process_parents` on every
+    // emitted commit.
     let parent_trees_exist = |oid: &odb::Oid20| {
         odb.read_all_parents_and_tree(oid).is_some_and(|(_, parents)| {
             parents
                 .iter()
-                .all(|p| odb.read_tree_oid_fast(p).is_some_and(|t| is_present_tree(&odb, &t)))
+                .all(|p| odb.read_tree_oid_fast(p).is_some_and(|t| is_valid_tree(&odb, &t)))
         })
     };
     let walked_parents_exist = |oid: &odb::Oid20, raw: &[u8]| {
@@ -1067,10 +1068,7 @@ pub(super) fn try_accel_commit_show_or_log1(
             }
             if let Some(hex) = line.strip_prefix(b"parent ") {
                 let Some(p_oid) = odb::parse_hex_oid(hex) else { return false };
-                if !odb
-                    .read_object_header_info(&p_oid)
-                    .is_some_and(|(k, _)| k == odb::ObjKind::Commit)
-                {
+                if odb.read_commit_meta_only(&p_oid).is_none() {
                     return false;
                 }
                 if first_parent {
@@ -1081,7 +1079,7 @@ pub(super) fn try_accel_commit_show_or_log1(
         true
     };
     if !commits.iter().all(|(oid, raw)| {
-        commit_root_tree_exists(&odb, raw)
+        commit_root_tree_ok(&odb, raw, !is_log)
             && if is_log { walked_parents_exist(oid, raw) } else { parent_trees_exist(oid) }
     }) {
         return None;
@@ -1422,17 +1420,24 @@ pub(super) fn try_accel_blob_show(
     finish_with_odb(odb, res)
 }
 
-/// Whether a raw commit's root tree is present as a tree (stock `git` hard-codes the empty one).
-fn commit_root_tree_exists(odb: &odb::GitOdb, raw_commit: &[u8]) -> bool {
-    raw_commit
-        .strip_prefix(b"tree ")
-        .and_then(|r| odb::parse_hex_oid(r.get(..40)?))
-        .is_some_and(|t| is_present_tree(odb, &t))
+/// Whether a raw commit's root tree is present (and fully parseable when `full_parse` is set, as
+/// required by `git show`). Stock `git` hard-codes the empty tree.
+fn commit_root_tree_ok(odb: &odb::GitOdb, raw_commit: &[u8], full_parse: bool) -> bool {
+    raw_commit.strip_prefix(b"tree ").and_then(|r| odb::parse_hex_oid(r.get(..40)?)).is_some_and(
+        |t| {
+            if full_parse {
+                is_valid_tree(odb, &t)
+            } else {
+                t == odb::EMPTY_TREE_OID
+                    || matches!(odb.read_object_header_info(&t), Some((odb::ObjKind::Tree, _)))
+            }
+        },
+    )
 }
 
-fn is_present_tree(odb: &odb::GitOdb, oid: &odb::Oid20) -> bool {
+fn is_valid_tree(odb: &odb::GitOdb, oid: &odb::Oid20) -> bool {
     *oid == odb::EMPTY_TREE_OID
-        || matches!(odb.read_object_header_info(oid), Some((odb::ObjKind::Tree, _)))
+        || matches!(odb.read_object(oid), Some((odb::ObjKind::Tree, ref b)) if parse_sorted_tree(b).is_some())
 }
 
 struct RawTreeEntry<'a> {
