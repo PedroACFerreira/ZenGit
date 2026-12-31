@@ -8,13 +8,7 @@ mod zero_hit;
 
 pub(crate) use zero_hit::try_accel_rev_list_count;
 
-use std::{
-    env,
-    ffi::OsString,
-    io::IsTerminal,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::{env, ffi::OsString, io::IsTerminal, path::Path, sync::OnceLock};
 
 use crate::{
     cli,
@@ -539,15 +533,10 @@ pub(super) fn verify_clean_wt_file(
                 return Some(false);
             }
         }
-        let user_attr = match &repo.cfg.attributes_file {
-            Some(af) => Some(if af.is_absolute() { af.clone() } else { repo.work_base.join(af) }),
-            None => env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| crate::sys::user_home_dir().map(|d| d.join(".config")))
-                .map(|uc| uc.join("git/attributes")),
-        };
-        if user_attr.is_some_and(|p| attr_file_mentions_clean_conversion(&p)) {
+        let user_attr = repo.global_attributes_path();
+        if user_attr.is_some_and(|p| attr_file_mentions_clean_conversion(&p))
+            || repo.system_attributes_paths().iter().any(|p| attr_file_mentions_clean_conversion(p))
+        {
             return Some(false);
         }
         Some(!m.has_corrupt_block() && odb::hash_blob_oid(&wt_bytes) == head_blob_oid)

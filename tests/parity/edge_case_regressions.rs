@@ -2111,6 +2111,67 @@ fn round3_whole_repo_audit_regressions() {
             }
             let _ = fs::remove_file(r.root.join("sub_sym/.gitattributes"));
             let _ = fs::remove_file(&ext_attr);
+
+            // Round 12: dangling symlink `.gitattributes`, symlinked directory, global
+            // `core.attributesFile` negative-pattern warnings on `diff -S` & `log -S`, `.odt`
+            // `astextplain` extension, and true `diff.astextplain.textconv = astextplain` binary.
+            std::os::unix::fs::symlink(
+                "/nonexistent_zgit_attr_target",
+                r.root.join("sub_sym/.gitattributes"),
+            )
+            .unwrap();
+            for q in [
+                &["log", "-1", "--format=%H", "-S", "nope_never_matches"][..],
+                &["diff", "--stat", "HEAD~1", "HEAD", "-S", "nope_never_matches"],
+            ] {
+                r.par(q);
+            }
+            let _ = fs::remove_file(r.root.join("sub_sym/.gitattributes"));
+
+            r.write_file("hist_dir/h.txt", b"hist_dir_lower_tok\n");
+            r.commit_all("r12_hist_dir_add");
+            git_in_ok(&r.root, &["rm", "-rf", "hist_dir"]);
+            git_in_ok(&r.root, &["commit", "-m", "r12_hist_dir_rm"]);
+            r.write_file("docs/spec.odt", b"odt_lower_tok\n");
+            r.commit_all("r12_odt_add");
+            r.rebuild();
+
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = r.cache.join("astextplain_bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let helper = bin_dir.join("astextplain");
+            fs::write(&helper, b"#!/bin/sh\ntr a-z A-Z < \"$1\"\n").unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env =
+                format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+            git_in_ok(&r.root, &["config", "diff.astextplain.textconv", "astextplain"]);
+
+            let real_dir = r.cache.join("real_hist_attr_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::write(real_dir.join(".gitattributes"), b"*.txt diff=astextplain\n").unwrap();
+            std::os::unix::fs::symlink(&real_dir, r.root.join("hist_dir")).unwrap();
+            assert_dir_parity(
+                &r.root,
+                &r.cache,
+                &["log", "-5", "--format=%H", "-S", "HIST_DIR_LOWER_TOK"],
+                &[("PATH", &path_env)],
+            );
+            let _ = fs::remove_file(r.root.join("hist_dir"));
+            let _ = fs::remove_dir_all(&real_dir);
+
+            let global_attr = r.cache.join("global_gitattributes");
+            fs::write(&global_attr, b"*.odt diff=astextplain\n!global_bad diff\n").unwrap();
+            git_in_ok(&r.root, &["config", "core.attributesFile", global_attr.to_str().unwrap()]);
+            for q in [
+                &["log", "-3", "--format=%H", "-S", "ODT_LOWER_TOK"][..],
+                &["log", "-3", "--format=%H", "-S", "nope_never_matches"],
+                &["diff", "--stat", "HEAD~1", "HEAD", "-S", "nope_never_matches"],
+            ] {
+                assert_dir_parity(&r.root, &r.cache, q, &[("PATH", &path_env)]);
+            }
+            git_in_ok(&r.root, &["config", "--unset", "core.attributesFile"]);
+            let _ = fs::remove_file(&global_attr);
+            let _ = fs::remove_dir_all(&bin_dir);
         }
         git_in_ok(&r.root, &["config", "--unset", "diff.astextplain.textconv"]);
 

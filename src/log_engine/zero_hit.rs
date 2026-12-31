@@ -123,6 +123,9 @@ fn append_setup_key_prefix(rk: &mut Vec<u8>, e: LogEnv<'_>, include_locale: bool
         rk.push(0);
         push_meta_stamp(rk, np);
     });
+    for sp in repo.system_attributes_paths() {
+        push_meta_stamp(rk, sp);
+    }
     for p in [&repo.cfg.attributes_file, &repo.cfg.mailmap_file].into_iter().flatten() {
         push_meta_stamp(rk, &if p.is_absolute() { p.clone() } else { repo.work_base.join(p) });
     }

@@ -27,7 +27,7 @@ use super::{
     COMMIT_FLAG_SHORT_SKIP, DIFF_LINE_BYTE_BUDGET, FAST_DEDUP_LIMIT, MAX_BLOOM_WORDS,
     MAX_CHANGED_FILES_PER_COMMIT, MAX_COMMIT_CONTENT_BYTES, MAX_INDEXED_BLOB_BYTES,
     MAX_MERGE_CONTENT_BYTES, REPO_FLAG_HAS_GITLINKS, REPO_FLAG_MAY_NEED_ASTEXTPLAIN,
-    REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
+    REPO_FLAG_TOUCHES_HEAVY_DIR, REPO_FLAG_WARN_GITATTR, SHORT_GRAM_BYTE_BUDGET,
     probe::{SHORT_DUAL_BIT, compile_query_gram, is_print_ws_byte, is_short_gram, path_payloads4},
 };
 
@@ -36,8 +36,10 @@ const SAT_HEAVY_FLAGS: u16 = COMMIT_FLAG_SATURATED
     | COMMIT_FLAG_HAS_RENAMES
     | COMMIT_FLAG_COPY_HEAVY
     | COMMIT_FLAG_HAS_COPIES;
-const SAT_REPO_FLAGS: u32 =
-    REPO_FLAG_HAS_GITLINKS | REPO_FLAG_WARN_GITATTR | REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
+const SAT_REPO_FLAGS: u32 = REPO_FLAG_HAS_GITLINKS
+    | REPO_FLAG_WARN_GITATTR
+    | REPO_FLAG_MAY_NEED_ASTEXTPLAIN
+    | REPO_FLAG_TOUCHES_HEAVY_DIR;
 
 pub(super) struct BuiltCommit {
     pub oid: Oid20,
@@ -723,6 +725,14 @@ pub(super) fn gitattributes_has_warn_syntax(buf: &[u8], is_nested: bool) -> bool
     })
 }
 
+const DEFAULT_ASTEXTPLAIN_EXTS: [&[u8]; 11] =
+    [b"doc", b"docx", b"dot", b"docm", b"dotx", b"dotm", b"pdf", b"rtf", b"ods", b"odf", b"odt"];
+
+#[inline]
+fn is_default_astextplain_ext(ext: &[u8]) -> bool {
+    DEFAULT_ASTEXTPLAIN_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 #[inline]
 pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
     buf.split(|&b| b == b'\n').any(|raw| {
@@ -734,13 +744,45 @@ pub(super) fn gitattributes_mentions_astextplain_or_macro(buf: &[u8]) -> bool {
     })
 }
 
+pub(super) fn gitattributes_has_custom_astextplain_or_macro(buf: &[u8]) -> bool {
+    buf.split(|&b| b == b'\n').any(|raw| {
+        let t = raw.trim_ascii();
+        if t.is_empty() || t.starts_with(b"#") {
+            return false;
+        }
+        if t.starts_with(b"[attr]") || t.starts_with(b"\"") {
+            return true;
+        }
+        if !t.windows(11).any(|w| w.eq_ignore_ascii_case(b"astextplain")) {
+            return false;
+        }
+        let Some(ws) = t.iter().position(u8::is_ascii_whitespace) else {
+            return true;
+        };
+        let (pat, attrs) = (&t[..ws], &t[ws..]);
+        if attrs.windows(6).any(|w| w == b"[attr]") {
+            return true;
+        }
+        !pat.strip_prefix(b"*.").is_some_and(|ext| {
+            !ext.iter().any(|b| matches!(b, b'.' | b'/' | b'\\' | b'*' | b'?' | b'['))
+                && is_default_astextplain_ext(ext)
+        })
+    })
+}
+
 #[inline]
 fn path_has_astextplain_ext(path: &[u8]) -> bool {
-    path.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
-        let ext = &path[dot + 1..];
-        [b"doc".as_slice(), b"docx", b"dot", b"pdf", b"rtf"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
+    path.iter()
+        .rposition(|&b| b == b'.')
+        .is_some_and(|dot| is_default_astextplain_ext(&path[dot + 1..]))
+}
+
+#[inline]
+pub(super) fn path_touches_heavy_dir(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').rev().skip(1).any(|seg| {
+        seg.eq_ignore_ascii_case(b"node_modules")
+            || seg.eq_ignore_ascii_case(b"target")
+            || seg.eq_ignore_ascii_case(b".venv")
     })
 }
 
@@ -897,6 +939,9 @@ fn build_single_commit(odb: &GitOdb, oid: Oid20) -> Option<BuiltCommit> {
     for pc in &changes {
         if path_has_astextplain_ext(&pc.path) {
             repo_flag_bits |= REPO_FLAG_MAY_NEED_ASTEXTPLAIN;
+        }
+        if path_touches_heavy_dir(&pc.path) {
+            repo_flag_bits |= REPO_FLAG_TOUCHES_HEAVY_DIR;
         }
         match pc.change {
             FileChange::Added { mode, new_oid } => {

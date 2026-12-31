@@ -31,7 +31,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ZGITIDX1";
 pub(crate) const WALK_MAGIC: &[u8; 8] = b"ZGITWLK5";
 pub(super) const META_MAGIC: &[u8; 8] = b"ZGITMET2";
 pub(super) const FP_MAGIC: &[u8; 8] = b"ZGITFPV1";
-pub const FORMAT_VERSION: u32 = 41;
+pub const FORMAT_VERSION: u32 = 42;
 pub(super) const HEADER_LEN: usize = 80;
 pub(super) const TS34_MASK: u64 = (1u64 << 34) - 1;
 pub(super) const GEN_MAX: u32 = (1u32 << 30) - 1;
@@ -67,6 +67,7 @@ pub const REPO_FLAG_HAD_COMMIT_GRAPH: u32 = 1 << 5;
 pub const REPO_FLAG_MAY_NEED_ASTEXTPLAIN: u32 = 1 << 6;
 pub const REPO_FLAG_MAIN_WALK_LINEAR: u32 = 1 << 7;
 pub const REPO_FLAG_COMPLETE_DAG: u32 = 1 << 8;
+pub const REPO_FLAG_TOUCHES_HEAVY_DIR: u32 = 1 << 9;
 
 pub(super) const SHORT_GRAM_BYTE_BUDGET: usize = 8_192;
 pub(super) const DIFF_LINE_BYTE_BUDGET: usize = 131_072;

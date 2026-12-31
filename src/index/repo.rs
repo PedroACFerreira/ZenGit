@@ -17,7 +17,8 @@ use crate::{
     auth::fnv1a_128,
     cli::{ConfigFacts, has_invalid_git_bool_env, is_truthy, mix_config_bytes},
     odb::{
-        GitOdb, Oid20, ZERO_OID, compute_odb_and_shallow_fingerprints, compute_shallow_fingerprint,
+        GitOdb, Oid20, PathFileChange, TreeDiffOutcome, ZERO_OID,
+        compute_odb_and_shallow_fingerprints, compute_shallow_fingerprint,
         has_commit_graph_changed_paths, has_missing_alternates,
     },
     sys::{
@@ -27,17 +28,20 @@ use crate::{
 };
 
 use super::{
-    FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex,
+    FORMAT_VERSION, HEADER_LEN, MAGIC, MappedIndex, REPO_FLAG_COMPLETE_DAG,
+    REPO_FLAG_TOUCHES_HEAVY_DIR,
     build::pending_head_tips_for_index,
     cache::{
         has_verified_fp_sidecar, is_autowarm_eligible, maybe_spawn_background_autowarm,
         write_verified_fp_sidecar,
     },
     extract::{
-        gitattributes_has_warn_syntax, gitattributes_mentions_astextplain_or_macro,
-        is_gitattributes_path,
+        gitattributes_has_custom_astextplain_or_macro, gitattributes_has_warn_syntax,
+        gitattributes_mentions_astextplain_or_macro, is_gitattributes_path, path_touches_heavy_dir,
     },
-    refs::{AMBIG_HEAD_REFS, PackedRefsCache, resolve_worktree_head_raw},
+    refs::{
+        AMBIG_HEAD_REFS, PackedRefsCache, for_each_other_worktree_head, resolve_worktree_head_raw,
+    },
 };
 
 #[inline]
@@ -52,6 +56,30 @@ fn check_attr_path(p: &Path, max_len: usize, pred: impl FnOnce(&[u8]) -> bool) -
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
+}
+
+#[inline]
+fn check_in_tree_attr_path(p: &Path, max_len: usize, pred: impl FnOnce(&[u8]) -> bool) -> bool {
+    match p.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(_) => {}
+    }
+    check_attr_path(p, max_len, pred)
+}
+
+#[inline]
+fn check_dircache_tracked_attr_path(
+    p: &Path,
+    max_len: usize,
+    pred: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    match p.symlink_metadata() {
+        Ok(m) if !m.file_type().is_symlink() => {}
+        _ => return true,
+    }
+    read_bounded_regular_file(p, max_len).map_or(true, |b| pred(&b))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +112,6 @@ struct ExtraConfigFacts {
     log_decorate: LogDecorate,
     log_abbrev_commit: Option<bool>,
     has_diff_external: bool,
-    #[cfg(unix)]
     has_attr_tree: bool,
 }
 
@@ -145,7 +172,6 @@ impl ExtraConfigFacts {
             (b"diff", true, b"command") if val_opt.is_some_and(|v| !v.is_empty()) => {
                 self.has_diff_external = true;
             }
-            #[cfg(unix)]
             (b"attr", false, b"tree") => self.has_attr_tree = true,
             _ => {}
         }
@@ -172,6 +198,7 @@ pub struct RepoContext {
     pub cfg: ConfigFacts,
     extra_cfg: ExtraConfigFacts,
     pub packed_refs: Arc<PackedRefsCache>,
+    system_gitattributes: Vec<PathBuf>,
     ambiguous_head_loose: bool,
     fp_cache: OnceLock<Option<(u32, u32)>>,
     warn_wt_gitattr_cache: OnceLock<bool>,
@@ -444,6 +471,21 @@ impl RepoContext {
             (pr, hd, ambig)
         };
 
+        let mut sys_cfg_paths = Vec::new();
+        super::push_system_config_paths(git_bin, &mut sys_cfg_paths);
+        if let Ok(real_bin) = fs::canonicalize(git_bin)
+            && real_bin != git_bin
+        {
+            super::push_system_config_paths(&real_bin, &mut sys_cfg_paths);
+        }
+        let mut system_gitattributes = Vec::with_capacity(sys_cfg_paths.len());
+        for p in sys_cfg_paths {
+            let ga = p.with_file_name("gitattributes");
+            if !system_gitattributes.contains(&ga) {
+                system_gitattributes.push(ga);
+            }
+        }
+
         Some(Self {
             work_base: canon_base,
             worktree_root,
@@ -453,6 +495,7 @@ impl RepoContext {
             cfg,
             extra_cfg,
             packed_refs,
+            system_gitattributes,
             ambiguous_head_loose,
             fp_cache: OnceLock::new(),
             warn_wt_gitattr_cache: OnceLock::new(),
@@ -647,8 +690,8 @@ impl RepoContext {
             visit(cand);
             false
         });
-        for (heavy_dir, rel_bytes) in skipped_heavy {
-            if self.history_may_touch_dir(&rel_bytes) {
+        if !skipped_heavy.is_empty() && self.history_may_touch_heavy_dir() {
+            for heavy_dir in skipped_heavy {
                 let _ = scan_nested_gitattributes_root(&heavy_dir, false, &mut |cand| {
                     visit(cand);
                     false
@@ -666,55 +709,97 @@ impl RepoContext {
         }
     }
 
-    fn history_may_touch_dir(&self, dir_rel: &[u8]) -> bool {
+    fn history_may_touch_heavy_dir(&self) -> bool {
+        if self.common_git_dir.join("shallow").exists() {
+            return true;
+        }
+        let Some(sh_fp) = self.cached_shallow_fp() else { return true };
         let Some(cp) = self.cache_path() else { return true };
         let Some(idx) = MappedIndex::open(&cp) else { return true };
+        if idx.shallow_fp != sh_fp
+            || (idx.repo_flags & REPO_FLAG_COMPLETE_DAG) == 0
+            || idx.has_corrupt_block()
+        {
+            return true;
+        }
+        if (idx.repo_flags & REPO_FLAG_TOUCHES_HEAVY_DIR) != 0 {
+            return true;
+        }
         let Some(refs) = self.list_refs_under_prefix("refs/").filter(|r| r.len() <= 512) else {
             return true;
         };
         let mut unindexed_tips: Vec<Oid20> = Vec::new();
-        if let Some(h) = self.non_zero_head().filter(|o| idx.lookup_oid(o).is_none()) {
-            unindexed_tips.push(h);
-        }
-        for (name, oid) in refs {
-            if !["refs/bisect/", "refs/rewritten/", "refs/worktree/"]
-                .iter()
-                .any(|p| name.starts_with(p))
-                && oid != ZERO_OID
-                && idx.lookup_oid(&oid).is_none()
-            {
+        let mut push_tip = |oid: Oid20| {
+            if oid != ZERO_OID && idx.lookup_oid(&oid).is_none() && !unindexed_tips.contains(&oid) {
                 unindexed_tips.push(oid);
             }
+        };
+        if let Some(h) = self.non_zero_head() {
+            push_tip(h);
         }
-        if !unindexed_tips.is_empty() {
-            let Some(odb) = GitOdb::open_fast(&self.common_git_dir) else { return true };
-            let comps: Vec<&[u8]> =
-                dir_rel.split(|&b| b == b'/').filter(|s| !s.is_empty()).collect();
-            let mut stack: Vec<Oid20> = Vec::with_capacity(unindexed_tips.len());
-            for tip in unindexed_tips {
-                let Some(peeled) = odb.peel_any_tag(&tip) else { return true };
-                if idx.lookup_oid(&peeled).is_none() && odb.read_commit(&peeled).is_some() {
-                    stack.push(peeled);
-                }
-            }
-            let mut seen: HashSet<Oid20> = HashSet::new();
-            while let Some(c) = stack.pop() {
-                if !seen.insert(c) || idx.lookup_oid(&c).is_some() {
-                    continue;
-                }
-                if seen.len() > 64 {
-                    return true;
-                }
-                let Some((tree_oid, parents)) = odb.read_all_parents_and_tree(&c) else {
-                    return true;
-                };
-                if !matches!(odb.lookup_tree_path_entry(&tree_oid, &comps, false), Some(None)) {
-                    return true;
-                }
-                stack.extend(parents);
+        if for_each_other_worktree_head(self, false, |hd| {
+            push_tip(hd);
+            Some(())
+        })
+        .is_none()
+        {
+            return true;
+        }
+        for pseudo in ["ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_HEAD"]
+        {
+            match self.resolve_exact_ref_unpeeled(pseudo) {
+                Ok(Some(oid)) => push_tip(oid),
+                Ok(None) => {}
+                Err(()) => return true,
             }
         }
-        idx.any_commit_touches_dir_prefix(dir_rel)
+        for (_, oid) in refs {
+            push_tip(oid);
+        }
+        if unindexed_tips.is_empty() {
+            return false;
+        }
+        let Some(odb) = GitOdb::open_fast(&self.common_git_dir) else { return true };
+        let mut stack: Vec<Oid20> = Vec::with_capacity(unindexed_tips.len());
+        for tip in unindexed_tips {
+            let Some(peeled) = odb.peel_any_tag(&tip) else { return true };
+            if idx.lookup_oid(&peeled).is_none() && odb.read_commit(&peeled).is_some() {
+                stack.push(peeled);
+            }
+        }
+        let mut seen: HashSet<Oid20> = HashSet::new();
+        let mut changes: Vec<PathFileChange> = Vec::new();
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c) || idx.lookup_oid(&c).is_some() {
+                continue;
+            }
+            if seen.len() > 64 {
+                return true;
+            }
+            let Some((tree_oid, parents)) = odb.read_all_parents_and_tree(&c) else {
+                return true;
+            };
+            let p0_tree = match parents.first() {
+                Some(p0) => match odb.read_tree_oid_fast(p0) {
+                    Some(pt) => Some(pt),
+                    None => return true,
+                },
+                None => None,
+            };
+            changes.clear();
+            if odb.diff_trees_with_paths_checked(
+                p0_tree.as_ref(),
+                Some(&tree_oid),
+                4096,
+                &mut changes,
+            ) != TreeDiffOutcome::Ok
+                || changes.iter().any(|pc| path_touches_heavy_dir(&pc.path))
+            {
+                return true;
+            }
+            stack.extend(parents);
+        }
+        false
     }
 
     fn any_nested_worktree_gitattributes(&self, mut check: impl FnMut(&Path) -> bool) -> bool {
@@ -741,8 +826,8 @@ impl RepoContext {
         if matched || truncated {
             return true;
         }
-        for (heavy_dir, rel_bytes) in skipped_heavy {
-            if self.history_may_touch_dir(&rel_bytes) {
+        if !skipped_heavy.is_empty() && self.history_may_touch_heavy_dir() {
+            for heavy_dir in skipped_heavy {
                 let (h_match, h_trunc, _) =
                     scan_nested_gitattributes_root(&heavy_dir, false, &mut check);
                 if h_match || h_trunc {
@@ -755,17 +840,32 @@ impl RepoContext {
 
     pub fn has_warn_worktree_gitattributes(&self) -> bool {
         *self.warn_wt_gitattr_cache.get_or_init(|| {
+            if self.extra_cfg.has_attr_tree || env::var_os("GIT_ATTR_SOURCE").is_some() {
+                return true;
+            }
             let check = |p: &Path, nested: bool| {
                 check_attr_path(p, 2 * 1024 * 1024, |b| gitattributes_has_warn_syntax(b, nested))
+            };
+            let check_in_tree = |p: &Path, nested: bool| {
+                check_in_tree_attr_path(p, 2 * 1024 * 1024, |b| {
+                    gitattributes_has_warn_syntax(b, nested)
+                })
             };
             let wt_root = self.effective_worktree_dir();
             check(&self.common_git_dir.join("info/attributes"), false)
                 || check(&self.git_dir.join("info/attributes"), false)
-                || wt_root.is_some_and(|wt| check(&wt.join(".gitattributes"), false))
+                || self.global_attributes_path().is_some_and(|p| check(&p, false))
+                || self.system_gitattributes.iter().any(|p| check(p, false))
+                || wt_root.is_some_and(|wt| check_in_tree(&wt.join(".gitattributes"), false))
                 || self.any_dircache_gitattributes(|wt_file| {
-                    check(wt_file, wt_root.is_none_or(|r| wt_file.parent() != Some(r)))
+                    check_dircache_tracked_attr_path(wt_file, 2 * 1024 * 1024, |b| {
+                        gitattributes_has_warn_syntax(
+                            b,
+                            wt_root.is_none_or(|r| wt_file.parent() != Some(r)),
+                        )
+                    })
                 })
-                || self.any_nested_worktree_gitattributes(|c| check(c, true))
+                || self.any_nested_worktree_gitattributes(|c| check_in_tree(c, true))
         })
     }
 
@@ -818,25 +918,49 @@ impl RepoContext {
             return false;
         }
         *self.live_astextplain_cache.get_or_init(|| {
-            if self.cfg.has_custom_worktree {
+            if self.cfg.has_custom_worktree
+                || self.extra_cfg.has_attr_tree
+                || env::var_os("GIT_ATTR_SOURCE").is_some()
+            {
                 return true;
             }
             let check = |p: &Path| {
                 check_attr_path(p, 8 * 1024 * 1024, gitattributes_mentions_astextplain_or_macro)
             };
+            let check_in_tree = |p: &Path| {
+                check_in_tree_attr_path(
+                    p,
+                    8 * 1024 * 1024,
+                    gitattributes_mentions_astextplain_or_macro,
+                )
+            };
+            let check_sys = |p: &Path| {
+                check_attr_path(p, 8 * 1024 * 1024, gitattributes_has_custom_astextplain_or_macro)
+            };
             check(&self.common_git_dir.join("info/attributes"))
                 || check(&self.git_dir.join("info/attributes"))
-                || self.effective_worktree_dir().is_some_and(|wt| check(&wt.join(".gitattributes")))
                 || self.global_attributes_path().is_some_and(|p| check(&p))
+                || self.system_gitattributes.iter().any(|p| check_sys(p))
+                || self
+                    .effective_worktree_dir()
+                    .is_some_and(|wt| check_in_tree(&wt.join(".gitattributes")))
                 || self.any_dircache_gitattributes(|wt_file| {
-                    read_bounded_regular_file(wt_file, 8 * 1024 * 1024)
-                        .map_or(true, |b| gitattributes_mentions_astextplain_or_macro(&b))
+                    check_dircache_tracked_attr_path(
+                        wt_file,
+                        8 * 1024 * 1024,
+                        gitattributes_mentions_astextplain_or_macro,
+                    )
                 })
-                || self.any_nested_worktree_gitattributes(check)
+                || self.any_nested_worktree_gitattributes(check_in_tree)
         })
     }
 
-    fn global_attributes_path(&self) -> Option<PathBuf> {
+    #[inline]
+    pub(crate) fn system_attributes_paths(&self) -> &[PathBuf] {
+        &self.system_gitattributes
+    }
+
+    pub(crate) fn global_attributes_path(&self) -> Option<PathBuf> {
         match self.cfg.attributes_file {
             Some(ref af) => {
                 Some(if af.is_absolute() { af.clone() } else { self.work_base.join(af) })
@@ -1030,7 +1154,7 @@ impl RepoContext {
     #[cfg(unix)]
     fn racy_entry_content_matches(
         &self,
-        git_bin: &Path,
+        _git_bin: &Path,
         wt_root: &Path,
         path: &[u8],
         is_link: bool,
@@ -1066,14 +1190,7 @@ impl RepoContext {
         let risky_in_tree = |p: &Path, nested: bool| {
             p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) || risky(p, nested)
         };
-        let system_risky = || {
-            let mut system = Vec::new();
-            super::push_system_config_paths(git_bin, &mut system);
-            if let Ok(real_bin) = fs::canonicalize(git_bin) {
-                super::push_system_config_paths(&real_bin, &mut system);
-            }
-            system.iter().any(|p| risky(&p.with_file_name("gitattributes"), false))
-        };
+        let system_risky = || self.system_gitattributes.iter().any(|p| risky(p, false));
         if checked_dirs.insert(Vec::new())
             && (self.extra_cfg.has_attr_tree
                 || env::var_os("GIT_ATTR_SOURCE").is_some()
@@ -1988,24 +2105,26 @@ fn query_git_config_list(
 }
 
 #[inline]
-fn is_file_or_symlink(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+fn has_cand_or_err(p: &Path) -> bool {
+    match p.symlink_metadata() {
+        Ok(m) => m.is_file() || m.file_type().is_symlink(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn scan_nested_gitattributes_root(
     root: &Path,
     skip_heavy: bool,
     visit: &mut impl FnMut(&Path) -> bool,
-) -> (bool, bool, Vec<(PathBuf, Vec<u8>)>) {
+) -> (bool, bool, Vec<PathBuf>) {
     const HEAVY_DIRS: [&[u8]; 3] = [b"node_modules", b"target", b".venv"];
-    let mut q: VecDeque<(PathBuf, Vec<u8>, u8)> =
-        VecDeque::from([(root.to_path_buf(), Vec::new(), 0)]);
+    let mut q: VecDeque<(PathBuf, u8)> = VecDeque::from([(root.to_path_buf(), 0)]);
     let (mut dirs_scanned, mut entries_scanned, mut truncated) = (0usize, 0usize, false);
-    let mut skipped_heavy: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    while let Some((dir, rel, depth)) = q.pop_front() {
+    let mut skipped_heavy: Vec<PathBuf> = Vec::new();
+    while let Some((dir, depth)) = q.pop_front() {
         if depth > 0 {
             let cand = dir.join(".gitattributes");
-            if is_file_or_symlink(&cand) && visit(&cand) {
+            if has_cand_or_err(&cand) && visit(&cand) {
                 return (true, truncated, skipped_heavy);
             }
         }
@@ -2033,7 +2152,9 @@ fn scan_nested_gitattributes_root(
             }
             let fname = ent.file_name();
             let fb = fname.as_encoded_bytes();
-            if fb == b".git" {
+            if fb == b".git"
+                || (cfg!(any(target_os = "macos", windows)) && fb.eq_ignore_ascii_case(b".git"))
+            {
                 continue;
             }
             let Ok(ft) = ent.file_type() else {
@@ -2041,26 +2162,22 @@ fn scan_nested_gitattributes_root(
                 continue;
             };
             if !ft.is_dir() {
+                if !ft.is_file() && ent.path().is_dir() {
+                    truncated = true;
+                }
                 continue;
             }
             let child = ent.path();
-            let mut child_rel =
-                Vec::with_capacity(rel.len() + usize::from(!rel.is_empty()) + fb.len());
-            if !rel.is_empty() {
-                child_rel.extend_from_slice(&rel);
-                child_rel.push(b'/');
-            }
-            child_rel.extend_from_slice(fb);
-            if skip_heavy && HEAVY_DIRS.contains(&fb) {
+            if skip_heavy && HEAVY_DIRS.iter().any(|h| fb.eq_ignore_ascii_case(h)) {
                 let cand = child.join(".gitattributes");
-                if is_file_or_symlink(&cand) && visit(&cand) {
+                if has_cand_or_err(&cand) && visit(&cand) {
                     return (true, truncated, skipped_heavy);
                 }
-                skipped_heavy.push((child, child_rel));
+                skipped_heavy.push(child);
             } else if depth >= 32 || q.len() >= 1024 {
                 truncated = true;
             } else {
-                q.push_back((child, child_rel, depth + 1));
+                q.push_back((child, depth + 1));
             }
         }
     }
@@ -2129,5 +2246,30 @@ mod tests {
         assert!(!dircache_matches_clean_tree(&base, &[0x11; 20]));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_default_system_gitattributes_and_heavy_dir_segments() {
+        let win_default = b"# Git for Windows default\n\
+            *.doc\tdiff=astextplain\n*.DOC\tdiff=astextplain\n\
+            *.docx\tdiff=astextplain\n*.DOCX\tdiff=astextplain\n\
+            *.dot\tdiff=astextplain\n*.DOT\tdiff=astextplain\n\
+            *.pdf\tdiff=astextplain\n*.PDF\tdiff=astextplain\n\
+            *.rtf\tdiff=astextplain\n*.RTF\tdiff=astextplain\n\
+            *.docm\tdiff=astextplain\n*.DOCM\tdiff=astextplain\n\
+            *.dotx\tdiff=astextplain\n*.DOTX\tdiff=astextplain\n\
+            *.dotm\tdiff=astextplain\n*.DOTM\tdiff=astextplain\n\
+            *.ods\tdiff=astextplain\n*.ODS\tdiff=astextplain\n\
+            *.odf\tdiff=astextplain\n*.ODF\tdiff=astextplain\n\
+            *.odt\tdiff=astextplain\n*.ODT\tdiff=astextplain\n";
+        assert!(!gitattributes_has_custom_astextplain_or_macro(win_default));
+        assert!(gitattributes_has_custom_astextplain_or_macro(b"*.txt diff=astextplain\n"));
+        assert!(gitattributes_has_custom_astextplain_or_macro(b"sub/*.doc diff=astextplain\n"));
+        assert!(gitattributes_has_custom_astextplain_or_macro(b"[attr]foo diff=astextplain\n"));
+        assert!(path_touches_heavy_dir(b"node_modules/pkg/a.js"));
+        assert!(path_touches_heavy_dir(b"Target/debug/out"));
+        assert!(path_touches_heavy_dir(b"apps/web/.VENV/bin/py"));
+        assert!(!path_touches_heavy_dir(b"src/target.rs"));
+        assert!(!path_touches_heavy_dir(b"node_modules"));
     }
 }
