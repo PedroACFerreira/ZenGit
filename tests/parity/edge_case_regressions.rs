@@ -3298,6 +3298,32 @@ base
         git_in_ok(&r.root, &["config", "--unset", "branch.sort"]);
         git_in_ok(&r.root, &["tag", "-d", "r49_sort_tag"]);
 
+        // Round 51: `git log -L '^:<funcname>:<file>' A..B` anchored funcname range &
+        // case-sensitive `extensions.objectformat` / `extensions.refstorage` validation.
+        r.write_file("r51_fn.c", b"int r51_target(void) {\n    return 1;\n}\n");
+        r.commit_all("r51 fn v1");
+        r.write_file("r51_fn.c", b"int r51_target(void) {\n    return 2;\n}\n");
+        r.commit_all("r51 fn v2");
+        r.rebuild();
+        r.assert_parity(&["log", "-L", "^:r51_target:r51_fn.c", "HEAD~1..HEAD"]);
+        r.assert_parity(&["log", "-L", "^:r51_target:r51_fn.c", "HEAD..HEAD"]);
+        r.assert_parity(&[
+            "-c",
+            "core.repositoryformatversion=1",
+            "-c",
+            "extensions.objectformat=SHA1",
+            "branch",
+            "--show-current",
+        ]);
+        r.assert_parity(&[
+            "-c",
+            "core.repositoryformatversion=1",
+            "-c",
+            "extensions.refstorage=FILES",
+            "branch",
+            "--show-current",
+        ]);
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }

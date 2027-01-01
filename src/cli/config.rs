@@ -326,9 +326,9 @@ impl ConfigFacts {
                 self.require(self.repo_fmt_ver != Some(0));
                 match key {
                     _ if has_sub => self.passthrough_only = true,
-                    b"objectformat" if val == b"sha1" => {}
-                    b"refstorage" if val == b"files" => {}
-                    b"refstorage" if val == b"reftable" => self.is_reftable = true,
+                    b"objectformat" if val_raw == b"sha1" => {}
+                    b"refstorage" if val_raw == b"files" => {}
+                    b"refstorage" if val_raw == b"reftable" => self.is_reftable = true,
                     b"relativeworktrees" | b"preciousobjects" => {
                         self.require(is_valid_git_bool(val))
                     }

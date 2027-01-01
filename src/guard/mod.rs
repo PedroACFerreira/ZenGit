@@ -1168,6 +1168,14 @@ pub fn try_write_stdout_raw_or_fallback(bytes: &[u8]) -> Option<i32> {
                 Some(libc::EAGAIN) => return (written > 0).then_some(128),
                 Some(libc::EPIPE) => return Some(141),
                 _ if written == 0 => return None,
+                Some(libc::EFBIG) => {
+                    restore_file_size_signal();
+                    unsafe {
+                        libc::raise(libc::SIGXFSZ);
+                    }
+                    let _ = writeln!(io::stderr(), "fatal: write error: File too large");
+                    return Some(128);
+                }
                 _ => {
                     let full = err.to_string();
                     let msg = full.split(" (os error ").next().unwrap_or(&full);

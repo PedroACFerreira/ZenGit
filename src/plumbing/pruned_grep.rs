@@ -37,6 +37,7 @@ fn run_zero_hit_val(mut cmd: Command, expect_code: i32, check_empty_out: bool) -
         return finish_accel_code(stats::ROUTE_ZERO_HIT_FAST, expect_code);
     }
     reset_sigpipe_default();
+    crate::guard::restore_file_size_signal();
     let _ = std::io::stderr().write_all(&out.stderr);
     let _ = std::io::stdout().write_all(&out.stdout);
     Some(out.status.code().unwrap_or(128))
@@ -144,6 +145,7 @@ pub(super) fn try_accel_blame(bin: &Path, raw: &[OsString], sp: &ReadonlySplit<'
 }
 
 fn parse_dash_l_file_part(spec: &[u8]) -> Option<&[u8]> {
+    let spec = spec.strip_prefix(b"^").filter(|s| s.starts_with(b":")).unwrap_or(spec);
     if spec.first()? == &b':' {
         // `:<funcname>:<file>`
         let mut esc = false;
@@ -270,6 +272,9 @@ pub(super) fn try_accel_log_line_range(
     };
     let out = (|| -> Option<i32> {
         let (stop_cid, start_cid, base_prefix) = resolve_fp_jump_revs(&mapped, &repo, rev_str)?;
+        if !verify_start_regular_file(&repo, &mapped, start_cid, &exact[0].0) {
+            return None;
+        }
         let (jumped_cid, hit_stop_anc) =
             mapped.jump_untouched_p0_chain_no_merges(start_cid, stop_cid, &ps)?;
         if hit_stop_anc {
@@ -290,9 +295,7 @@ pub(super) fn try_accel_log_line_range(
             val_cmd.args(["--max-count=0", start_hex.as_str()]);
             return run_zero_hit_val(val_cmd, 0, false);
         }
-        if jumped_cid == start_cid
-            || !verify_start_regular_file(&repo, &mapped, start_cid, &exact[0].0)
-        {
+        if jumped_cid == start_cid {
             return None;
         }
         let j_oid = mapped.checked_oid_at(jumped_cid)?;
