@@ -467,7 +467,7 @@ impl ConfigFacts {
                 ),
                 b"sort" => {
                     (self.has_branch_sort, self.set_mask) =
-                        (!val_raw.is_empty(), self.set_mask | CFG_SET_BRANCH_SORT)
+                        (true, self.set_mask | CFG_SET_BRANCH_SORT)
                 }
                 _ => {}
             },
@@ -595,8 +595,7 @@ impl ConfigFacts {
             b"notes" if key == b"displayref" && !val_raw.is_empty() => self.has_notes_cfg = true,
             b"tag" if !has_sub => match key {
                 b"sort" => {
-                    (self.has_tag_sort, self.set_mask) =
-                        (!val_raw.is_empty(), self.set_mask | CFG_SET_TAG_SORT)
+                    (self.has_tag_sort, self.set_mask) = (true, self.set_mask | CFG_SET_TAG_SORT)
                 }
                 b"gpgsign" | b"forcesignannotated" => self.require(is_valid_git_bool(val)),
                 _ => {}

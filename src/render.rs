@@ -962,12 +962,7 @@ pub(crate) fn verify_chunk_with_git(
     if let Some(mut sin) = child.stdin.take() {
         let _ = sin.write_all(&serialize_oids_hex_lines(chunk));
     }
-    let exact = child.wait_with_output().ok().filter(|o| {
-        o.status.success()
-            && (o.stderr.is_empty()
-                || split_worker_rename_warning(&o.stderr)
-                    .is_some_and(|(other, _, _)| other.iter().all(u8::is_ascii_whitespace)))
-    });
+    let exact = child.wait_with_output().ok().filter(|o| o.status.success() && o.stderr.is_empty());
     match exact.and_then(|o| parse_oid_lines_strict(&o.stdout)) {
         Some(mut v) => {
             v.dedup();

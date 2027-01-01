@@ -1771,6 +1771,7 @@ pub(crate) fn history_overridden_loose(common: &Path) -> bool {
         || fs::read_dir(common.join("refs/replace")).is_ok_and(|mut r| r.next().is_some())
 }
 
+#[cfg(any(not(windows), test))]
 fn is_nonbenign_system_gitconfig(
     path: &Path,
     git_dir_canon: &Path,
@@ -2413,6 +2414,13 @@ mod tests {
         let active_sys = base.join("active_gitconfig");
         fs::write(&active_sys, b"[core]\n\tabbrev = 15\n").unwrap();
         assert!(is_nonbenign_system_gitconfig(&active_sys, &base, false));
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::super::brew_cellar_etc_gitconfig(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/git/2.56.1/bin/git"
+            )),
+            Some(PathBuf::from("/home/linuxbrew/.linuxbrew/etc/gitconfig"))
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

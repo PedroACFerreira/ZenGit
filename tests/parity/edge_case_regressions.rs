@@ -3287,6 +3287,17 @@ base
             "untracked_dir/[x]/../../a.txt",
         ]);
 
+        // Round 49: empty `tag.sort =` / `branch.sort =` in `.git/config` must defer to stock Git
+        // (`fatal: malformed field name:`, exit 128) rather than being treated as unset.
+        git_in_ok(&r.root, &["tag", "r49_sort_tag"]);
+        git_in_ok(&r.root, &["config", "tag.sort", ""]);
+        git_in_ok(&r.root, &["config", "branch.sort", ""]);
+        r.assert_parity(&["tag", "--contains", "HEAD"]);
+        r.assert_parity(&["branch", "--no-merged", "HEAD"]);
+        git_in_ok(&r.root, &["config", "--unset", "tag.sort"]);
+        git_in_ok(&r.root, &["config", "--unset", "branch.sort"]);
+        git_in_ok(&r.root, &["tag", "-d", "r49_sort_tag"]);
+
         let _ = fs::remove_dir_all(&bare_wt);
         let _ = fs::remove_dir_all(&inner_bare);
     }

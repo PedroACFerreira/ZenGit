@@ -190,6 +190,16 @@ pub(crate) fn cached_canonical_git_bin(git_bin: &std::path::Path) -> Option<std:
     if cached_in == git_bin { cached_out.clone() } else { compute(git_bin) }
 }
 
+#[cfg(not(windows))]
+fn brew_cellar_etc_gitconfig(bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    let bin_dir = bin.parent().filter(|d| d.file_name().is_some_and(|n| n == "bin"))?;
+    let git_pkg =
+        bin_dir.parent()?.parent().filter(|d| d.file_name().is_some_and(|n| n == "git"))?;
+    let cellar = git_pkg.parent().filter(|d| d.file_name().is_some_and(|n| n == "Cellar"))?;
+    let brew_prefix = cellar.parent().filter(|p| !p.as_os_str().is_empty())?;
+    Some(brew_prefix.join("etc/gitconfig"))
+}
+
 pub(super) fn push_unambiguous_system_config_paths(
     git_bin: &std::path::Path,
     out: &mut Vec<std::path::PathBuf>,
@@ -198,6 +208,10 @@ pub(super) fn push_unambiguous_system_config_paths(
     {
         let canon = cached_canonical_git_bin(git_bin);
         let resolved = canon.as_deref().unwrap_or(git_bin);
+        if let Some(brew_etc) = brew_cellar_etc_gitconfig(resolved) {
+            out.push(brew_etc);
+            return true;
+        }
         #[cfg(not(target_os = "macos"))]
         if matches!(resolved.to_str(), Some("/usr/bin/git" | "/bin/git")) {
             out.push(std::path::PathBuf::from("/etc/gitconfig"));
@@ -205,15 +219,11 @@ pub(super) fn push_unambiguous_system_config_paths(
         }
         #[cfg(target_os = "macos")]
         {
-            let is_arm_brew = resolved == std::path::Path::new("/opt/homebrew/bin/git")
-                || resolved.to_str().is_some_and(|s| s.starts_with("/opt/homebrew/Cellar/git/"));
-            if is_arm_brew {
+            if resolved == std::path::Path::new("/opt/homebrew/bin/git") {
                 out.push(std::path::PathBuf::from("/opt/homebrew/etc/gitconfig"));
                 return true;
             }
-            let is_intel_brew = resolved == std::path::Path::new("/usr/local/bin/git")
-                || resolved.to_str().is_some_and(|s| s.starts_with("/usr/local/Cellar/git/"));
-            if is_intel_brew {
+            if resolved == std::path::Path::new("/usr/local/bin/git") {
                 out.push(std::path::PathBuf::from("/usr/local/etc/gitconfig"));
                 return true;
             }
@@ -240,6 +250,9 @@ pub(super) fn push_system_config_paths(
         push_unique(std::path::PathBuf::from("/etc/gitconfig"));
         let canon = cached_canonical_git_bin(git_bin);
         for bin in [Some(git_bin), canon.as_deref()].into_iter().flatten() {
+            if let Some(brew_etc) = brew_cellar_etc_gitconfig(bin) {
+                push_unique(brew_etc);
+            }
             if let Some(prefix) = bin
                 .parent()
                 .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
@@ -251,6 +264,8 @@ pub(super) fn push_system_config_paths(
                 push_unique(prefix.join("share/git-core/gitconfig"));
             }
         }
+        #[cfg(target_os = "linux")]
+        push_unique(std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/etc/gitconfig"));
         #[cfg(target_os = "macos")]
         {
             for p in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig"] {
