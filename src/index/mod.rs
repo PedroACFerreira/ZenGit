@@ -211,16 +211,14 @@ pub(super) fn push_unambiguous_system_config_paths(
                 out.push(std::path::PathBuf::from("/opt/homebrew/etc/gitconfig"));
                 return true;
             }
-            let is_intel_brew =
-                resolved.to_str().is_some_and(|s| s.starts_with("/usr/local/Cellar/git/"));
+            let is_intel_brew = resolved == std::path::Path::new("/usr/local/bin/git")
+                || resolved.to_str().is_some_and(|s| s.starts_with("/usr/local/Cellar/git/"));
             if is_intel_brew {
                 out.push(std::path::PathBuf::from("/usr/local/etc/gitconfig"));
                 return true;
             }
         }
-        let mut cands = Vec::with_capacity(6);
-        push_system_config_paths(git_bin, &mut cands);
-        !cands.iter().any(|p| p.exists())
+        false
     }
     #[cfg(windows)]
     {

@@ -106,7 +106,7 @@ enum LogDecorate {
     On,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ExtraConfigFacts {
     core_abbrev: CoreAbbrev,
     log_decorate: LogDecorate,
@@ -341,7 +341,8 @@ impl RepoContext {
         if dash_bare {
             cfg.set_bare(true);
         }
-        let (cfg_paths, missing_win_sys_etc) = candidate_config_paths(git_bin, &common_canon);
+        let (cfg_paths, missing_win_sys_etc) =
+            candidate_config_paths(git_bin, &git_canon, has_symlink_gitdir, &common_canon);
         let mut extra_cfg = ExtraConfigFacts::default();
         let has_cfg_params = env::var_os("GIT_CONFIG_PARAMETERS").is_some();
         let mut need_git_cfg = cli_cfg.saw_include || has_cfg_params || missing_win_sys_etc;
@@ -1770,7 +1771,24 @@ pub(crate) fn history_overridden_loose(common: &Path) -> bool {
         || fs::read_dir(common.join("refs/replace")).is_ok_and(|mut r| r.next().is_some())
 }
 
-fn candidate_config_paths(git_bin: &Path, common: &Path) -> (Vec<PathBuf>, bool) {
+fn is_nonbenign_system_gitconfig(
+    path: &Path,
+    git_dir_canon: &Path,
+    has_symlink_gitdir: bool,
+) -> bool {
+    let mut tc = ConfigFacts::default();
+    let mut te = ExtraConfigFacts::default();
+    let need = scan_git_config_file(path, git_dir_canon, has_symlink_gitdir, &mut tc, &mut te, 0);
+    tc.config_hash = 0;
+    need || tc != ConfigFacts::default() || te != ExtraConfigFacts::default()
+}
+
+fn candidate_config_paths(
+    git_bin: &Path,
+    git_dir_canon: &Path,
+    has_symlink_gitdir: bool,
+    common: &Path,
+) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::with_capacity(8);
     let mut missing_win_sys_etc = false;
     if !env::var_os("GIT_CONFIG_NOSYSTEM")
@@ -1778,8 +1796,25 @@ fn candidate_config_paths(git_bin: &Path, common: &Path) -> (Vec<PathBuf>, bool)
     {
         if let Some(sys) = env::var_os("GIT_CONFIG_SYSTEM") {
             out.push(PathBuf::from(sys));
-        } else {
-            missing_win_sys_etc = !super::push_unambiguous_system_config_paths(git_bin, &mut out);
+        } else if !super::push_unambiguous_system_config_paths(git_bin, &mut out) {
+            #[cfg(windows)]
+            {
+                let _ = (git_dir_canon, has_symlink_gitdir);
+                missing_win_sys_etc = true;
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cands = Vec::with_capacity(8);
+                super::push_system_config_paths(git_bin, &mut cands);
+                if cands
+                    .iter()
+                    .any(|p| is_nonbenign_system_gitconfig(p, git_dir_canon, has_symlink_gitdir))
+                {
+                    missing_win_sys_etc = true;
+                } else {
+                    out.extend(cands);
+                }
+            }
         }
     }
     if let Some(gl) = env::var_os("GIT_CONFIG_GLOBAL") {
@@ -2366,6 +2401,18 @@ mod tests {
         fs::write(base.join("index"), &optional).unwrap();
         assert!(dircache_matches_clean_tree(&base, &tree_oid));
         assert!(!dircache_matches_clean_tree(&base, &[0x11; 20]));
+
+        let benign_sys = base.join("benign_gitconfig");
+        fs::write(
+            &benign_sys,
+            b"[credential]\n\thelper = osxkeychain\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+        assert!(!is_nonbenign_system_gitconfig(&benign_sys, &base, false));
+
+        let active_sys = base.join("active_gitconfig");
+        fs::write(&active_sys, b"[core]\n\tabbrev = 15\n").unwrap();
+        assert!(is_nonbenign_system_gitconfig(&active_sys, &base, false));
 
         let _ = fs::remove_dir_all(&base);
     }

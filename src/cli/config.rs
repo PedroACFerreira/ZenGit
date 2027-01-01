@@ -27,7 +27,7 @@ impl ColDelta {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigFacts {
     pub passthrough_only: bool,
     pub index_off: bool,
