@@ -261,6 +261,7 @@ impl SharedStats {
         if seq_atom.compare_exchange(cur, odd, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
         }
+        fence(Ordering::Release);
 
         let mut payload = [0u8; SLOT_BYTES - 8];
         let (rl, sl) = (repo_s.len().min(32), summary.len().min(128));

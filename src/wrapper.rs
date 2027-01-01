@@ -544,7 +544,7 @@ fn clean_bin_cache_slot(p: &Path, meta: &fs::Metadata, domain: u8) -> Option<(Pa
         raw.extend_from_slice(&ts_ns(meta.created()).to_le_bytes());
     }
     let key = keyed_fast_hash64(&secret, &raw) | 1;
-    Some((table, key, (key % 256) * 8))
+    Some((table, key, ((key >> 1) % 256) * 8))
 }
 
 /// Keyed `(dev, ino, size, mtime, ctime)` cache (`256` 8-byte slots) for verified stock `git` bins.

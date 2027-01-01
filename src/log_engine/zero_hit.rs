@@ -247,7 +247,7 @@ fn lookup_or_populate_rename_warns(e: LogEnv<'_>, warn_oids: &[Oid20]) -> Option
         rk.extend_from_slice(&(warn_oids.len() as u32).to_le_bytes());
         warn_oids.iter().for_each(|oid| rk.extend_from_slice(oid));
     })?;
-    let slot_idx = (key % 256) as u8;
+    let slot_idx = ((key >> 1) % 256) as u8;
     let at = u64::from(slot_idx) * (SLOT_BYTES as u64);
     let slot_mac = |k: u64, msg: &[u8]| -> u64 {
         let mut t = [0u8; 18];
@@ -299,7 +299,7 @@ fn git_accepts_setup_silently(e: LogEnv<'_>, probe_oid: Option<&Oid20>) -> bool 
     }) else {
         return false;
     };
-    let (at, mut seen) = ((key % 4096) * 8, [0u8; 8]);
+    let (at, mut seen) = (((key >> 1) % 4096) * 8, [0u8; 8]);
     if let Some(f) = open_private_ro(&table)
         && read_exact_at_file(&f, &mut seen, at).is_ok()
         && u64::from_le_bytes(seen) == key
