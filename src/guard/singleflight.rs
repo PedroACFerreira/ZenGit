@@ -1763,6 +1763,15 @@ fn compute_full_state_stamp(inp: &RepoStampInputs, last_run_ns: u64) -> StampOut
     }
 }
 
+const EXTERNAL_GIT_REPO_OVERRIDE_ENVS: &[&str] = &[
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REFERENCE_BACKEND",
+];
+
 fn compute_full_state_stamp_inner(
     inp: &RepoStampInputs,
     last_run_ns: u64,
@@ -1775,6 +1784,9 @@ fn compute_full_state_stamp_inner(
     const COMMON_FILES: &str = "packed-refs reftable/tables.list info/attributes info/grafts \
         shallow logs/refs/stash objects/pack";
     let scope = inp.stamp_scope?;
+    if EXTERNAL_GIT_REPO_OVERRIDE_ENVS.iter().any(|k| env::var_os(k).is_some()) {
+        return None;
+    }
     let scoped = !inp.scoped_diff_paths.is_empty();
     let budget = StampBudget::for_run(scope, last_run_ns);
     // The 12-byte header rules out large repos in microseconds, before any other file is read.
@@ -2498,6 +2510,11 @@ mod tests {
         assert!(!is_global_paged(&["diff", "-p"]));
         assert!(!is_global_paged(&["grep", "-p", "needle"]));
         assert!(!is_global_paged(&["-C", ".", "diff", "-p", "--", "f.txt"]));
+        assert!(EXTERNAL_GIT_REPO_OVERRIDE_ENVS.contains(&"GIT_GRAFT_FILE"));
+        assert!(EXTERNAL_GIT_REPO_OVERRIDE_ENVS.contains(&"GIT_REPLACE_REF_BASE"));
+        assert!(EXTERNAL_GIT_REPO_OVERRIDE_ENVS.contains(&"GIT_SHALLOW_FILE"));
+        assert!(EXTERNAL_GIT_REPO_OVERRIDE_ENVS.contains(&"GIT_OBJECT_DIRECTORY"));
+        assert!(!EXTERNAL_GIT_REPO_OVERRIDE_ENVS.contains(&"GIT_INDEX_FILE"));
     }
 
     #[cfg(unix)]
